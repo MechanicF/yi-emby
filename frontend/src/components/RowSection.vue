@@ -31,7 +31,7 @@ function scrollBy(dir) {
     </div>
     <div ref="scroller" class="row-scroll" :class="{ dock: wide }">
       <PosterCard
-        v-for="(it, i) in items" :key="it.id" :item="it" :wide="wide"
+        v-for="(it, i) in items" :key="`${it.server_id || ''}-${it.id}`" :item="it" :wide="wide"
         :index="i" :anime4k="it.is_anime ? anime4k : ''"
         @open="emit('open', $event)"
       />

@@ -290,12 +290,12 @@ const homeCacheKey = () => activeServer()?.id || ''
 function readHomeCache() {
   const key = homeCacheKey()
   if (!key) return null
-  return store.homeCache?.serverId === key ? store.homeCache.data : null
+  return store.homeCache?.[key]?.data || null
 }
 function writeHomeCache(data) {
   const key = homeCacheKey()
   if (!key || !data) return
-  store.homeCache = { serverId: key, data, at: Date.now() }
+  store.homeCache = { ...store.homeCache, [key]: { data, at: Date.now() } }
 }
 
 function applyHome(data, { keepHero = false, anchor = true } = {}) {
@@ -340,7 +340,7 @@ async function load() {
   error.value = ''
   const cached = readHomeCache()
   // 0.5.5 请求合并：60s 内回首页直接用缓存，不重复打五请求
-  if (cached && store.homeCache?.at && Date.now() - store.homeCache.at < 60_000) {
+  if (cached && store.homeCache?.[homeCacheKey()]?.at && Date.now() - store.homeCache[homeCacheKey()].at < 60_000) {
     applyHome(cached)
     loading.value = false
     /* 单服首页：无聚合/TMDB hero */
@@ -510,7 +510,7 @@ const isEmpty = computed(() =>
       >
         <div class="hero-imgs">
           <img decoding="async"
-            v-for="(it, i) in heroItems" :key="it.id" class="bg"
+            v-for="(it, i) in heroItems" :key="`${it.server_id || ''}-${it.id}`" class="bg"
             :class="{ on: i === heroIdx }"
             :src="it.backdrop_url || it.poster_url || ''" :alt="it.name"
             @error="$event.target.style.display = 'none'"

@@ -429,12 +429,16 @@ export const mock = {
       '葬送的芙莉莲', '聊斋艳谭之五通神', '邪', '星际穿越', '沙丘2', '繁花',
       '一个非常非常长的电影标题用来验证卡片两行截断与悬停提示是否正常工作', '无海报的纪录片', '咒术回战', '奥本海默']
     const latest = latestNames.map((n) => items.find((i) => i.name === n)).filter(Boolean)
+    // 双服切服验收：第二台服内容顺序/来源不同，同 id 跨服复用场景
+    const act = servers.find((s) => s.active)
+    const tag = (list) => list.map((i) => ({ ...i, server_id: act?.id }))
+    if (act?.id === 'srv-2') latest.reverse()
     return {
-      views: views.map(pub),
+      views: views.map((v) => ({ ...pub(v), server_id: act?.id })),
       // 真形态：继续观看 30 部（种鬼打头，含缺图/长标题）
-      resume: [pub(zhonggui), ep, jjk, ...resumePool.map(pub)].slice(0, 30),
-      latest: latest.map(pub),
-      favorites: items.filter((i) => i.is_favorite).map(pub),
+      resume: tag([pub(zhonggui), ep, jjk, ...resumePool.map(pub)].slice(0, 30)),
+      latest: tag(latest.map(pub)),
+      favorites: tag(items.filter((i) => i.is_favorite).map(pub)),
       upcoming: upcomingList(),
       warnings: [],
     }
@@ -603,8 +607,17 @@ export const mock = {
       anime_title: title, episode_title: episode != null ? `第 ${episode} 集` : title,
     }
   },
-  async danmu_comments() {
+  async danmu_match_candidates({ title, episode = null }) {
     await delay(200)
+    // 首候选 0 条，验收自动换源
+    return [
+      { episode_id: 'mock-danmu-empty', anime_title: title, episode_title: '空源' },
+      { episode_id: `mock-danmu-${episode ?? 'movie'}`, anime_title: title, episode_title: episode != null ? `第 ${episode} 集` : title },
+    ]
+  },
+  async danmu_comments({ episode_id } = {}) {
+    await delay(200)
+    if (episode_id === 'mock-danmu-empty') return []
     const texts = [
       '前方高能', '名场面来了', '这段绝了', '哈哈哈哈哈', '爷青回', '泪目',
       '作画好强', 'BGM 起！', '经典永流传', '弹幕护体', '这谁顶得住啊',

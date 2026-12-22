@@ -32,7 +32,10 @@ const imgCandidates = computed(() => {
 })
 const img = computed(() => imgCandidates.value[imgStage.value] || '')
 const showImg = computed(() => !!img.value && !imgFailed.value)
-watch(() => props.item.id, () => { imgStage.value = 0; imgFailed.value = false })
+// 切服后同 id 不同服/同卡换图都必须重置（0.6.3）：只看 id 时
+// imgFailed/imgStage 残留会让新服图片整卡空白。
+watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.item.backdrop_url],
+  () => { imgStage.value = 0; imgFailed.value = false; imgLoaded.value = imageCached(img.value) })
 watch(img, (u) => { imgLoaded.value = imageCached(u) }, { immediate: true })
 function onImgError() {
   if (imgStage.value < imgCandidates.value.length - 1) {
@@ -46,6 +49,8 @@ function onImgRef(el) {
   if (el && el.complete && el.naturalWidth > 0 && !imgLoaded.value) {
     imgLoaded.value = true
     rememberImage(img.value)
+  } else if (el && el.complete && el.naturalWidth === 0 && el.src) {
+    onImgError() // pre-attach 已失败，error 事件不会再来
   }
 }
 const progress = computed(() =>
@@ -86,7 +91,7 @@ function open() {
       </div>
       <div v-else-if="!imgLoaded" class="poster-ph skel" />
       <img decoding="async"
-        v-if="showImg" :ref="onImgRef" :src="img" :alt="item.name" loading="lazy"
+        v-if="showImg" :key="img" :ref="onImgRef" :src="img" :alt="item.name" loading="lazy"
         :class="{ loaded: imgLoaded }"
         @load="imgLoaded = true; rememberImage(img)" @error="onImgError"
       />

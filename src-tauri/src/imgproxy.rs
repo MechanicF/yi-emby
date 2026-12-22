@@ -89,7 +89,8 @@ fn evict(dir: &PathBuf) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             if let Ok(m) = e.metadata() {
-                if m.is_file() {
+                // 不误删其他线程正在写的 tmp-*
+                if m.is_file() && !e.file_name().to_string_lossy().contains(".tmp-") {
                     total += m.len();
                     files.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), e.path()));
                 }
@@ -142,9 +143,19 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 
 fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    while buf.len() < 65536 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            Err(_) => break,
+        }
+    }
+    let req = String::from_utf8_lossy(&buf).to_string();
     let target = req.split_whitespace().nth(1).unwrap_or("");
     let encoded = target.split("u=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
     let url = b64url_decode(encoded)
@@ -155,16 +166,22 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
         return;
     };
     let file = cache_file(dir, &url);
+    // 0.6.3：命中不再整文件重写刷 mtime——并发读/写截断竞态会
+    // 给浏览器 0 字节/半截图，切服批量加载时整排空白。
     let data: Option<Vec<u8>> = if fresh(&file) {
-        // 命中刷新 mtime 作为 LRU 时间戳
-        let _ = filetime_touch(&file);
-        std::fs::read(&file).ok()
+        std::fs::read(&file).ok().filter(|b| is_image(b))
     } else {
         match fetch(&url) {
             Some(bytes) => {
-                let tmp = file.with_extension("tmp");
+                // 并发同 URL 各写各的 tmp，避免互相截断/rename 抢跑
+                let uniq = format!("tmp-{}-{:?}", std::process::id(), std::thread::current().id());
+                let tmp = file.with_extension(uniq.replace(['(', ')', ' '], ""));
                 if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, &file);
+                    // Windows rename 不覆盖已存在文件：先删旧再换，失败清 tmp
+                    let _ = std::fs::remove_file(&file);
+                    if std::fs::rename(&tmp, &file).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
                     evict(dir);
                 }
                 Some(bytes)
@@ -189,11 +206,8 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
     }
 }
 
-fn filetime_touch(path: &PathBuf) -> std::io::Result<()> {
-    // 无 filetime 依赖：打开追加写 0 字节不改 mtime，改用重命名往返更新目录项时间不可靠；
-    // 这里直接读后原样写回仅当文件小（海报级），代价可接受且 mtime 真更新。
-    let data = std::fs::read(path)?;
-    std::fs::write(path, data)
+fn is_image(b: &[u8]) -> bool {
+    sniff(b) != "application/octet-stream"
 }
 
 fn fetch(url: &str) -> Option<Vec<u8>> {
@@ -207,7 +221,8 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
     let resp = agent.get(url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36").call().ok()?;
     let mut bytes = Vec::new();
     resp.into_reader().take(32 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
-    if bytes.is_empty() {
+    // 网关拦截页等非图片响应不落缓存、不回给浏览器（否则裂图被缓存 7 天）
+    if bytes.is_empty() || !is_image(&bytes) {
         None
     } else {
         Some(bytes)

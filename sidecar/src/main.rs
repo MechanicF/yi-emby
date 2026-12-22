@@ -119,6 +119,7 @@ fn dispatch(st: &AppState, cmd: &str, args: &Value) -> Result<Value, String> {
         "test_proxy" => ok!(block_on(commands::test_proxy(state, so(args, "proxyUrl", "proxy_url")))?),
         "ducklog_login" => ok!(block_on(commands::ducklog_login(state))?),
         "ducklog_logout" => ok!(commands::ducklog_logout(state)?),
+        "danmu_match_candidates" => ok!(block_on(commands::danmu_match_candidates(state, s(args, "title", "title"), arg(args, "episode", "episode").and_then(|v| v.as_i64())))?),
         "danmu_match" => ok!(block_on(commands::danmu_match(state, s(args, "title", "title"), arg(args, "episode", "episode").and_then(|v| v.as_i64())))?),
         "danmu_comments" => ok!(block_on(commands::danmu_comments(state, i(args, "episodeId", "episode_id")))?),
         "check_update" => ok!(block_on(commands::check_update(app))?),

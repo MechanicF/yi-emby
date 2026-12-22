@@ -159,7 +159,7 @@ onBeforeUnmount(() => {
         <div :style="{ height: topSpacer + 'px' }" aria-hidden="true" />
         <div class="grid">
           <PosterCard
-            v-for="(it, i) in visibleItems" :key="it.id" :item="it"
+            v-for="(it, i) in visibleItems" :key="`${it.server_id || ''}-${it.id}`" :item="it"
             :index="Math.min(i, 18)" @open="openItem"
           />
         </div>

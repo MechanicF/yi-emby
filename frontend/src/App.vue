@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, defineAsyncComponent } from 'vue'
+import { useDebounceFn } from '@vueuse/core'
 import { api } from './api/client.js'
 import { store, navigate, toast } from './store.js'
 import { setImageCacheMb } from './utils/imageCache.js'
@@ -39,10 +40,10 @@ const viewKey = computed(() => {
   const r = effectiveRoute.value
   switch (r.name) {
     case 'home': return `home-${store.homeEpoch}`
-    case 'library': return `library-${r.params.parentId}`
-    case 'detail': return `detail-${r.params.itemId}`
+    case 'library': return `library-${store.homeEpoch}-${r.params.parentId}`
+    case 'detail': return `detail-${store.homeEpoch}-${r.params.itemId}`
     case 'search': return 'search'
-    default: return r.name
+    default: return `${r.name}-${store.homeEpoch}`
   }
 })
 
@@ -70,15 +71,15 @@ function setupReveal() {
       if (e.isIntersecting) { e.target.classList.add('in'); revealIO.unobserve(e.target) }
     }
   }, { root, rootMargin: '0px 0px -6% 0px', threshold: 0.04 })
-  let scanQueued = false
-  const scan = () => {
-    if (scanQueued) return
-    scanQueued = true
-    requestAnimationFrame(() => {
-      scanQueued = false
-      root.querySelectorAll('.reveal:not(.in)').forEach((el) => revealIO.observe(el))
-    })
-  }
+  const scan = useDebounceFn(() => {
+      root.querySelectorAll('.reveal:not(.in)').forEach((el) => {
+        // 已在视口内直接显形，不等 IO 回调（切服/返回时防整段空白）
+        const r = el.getBoundingClientRect()
+        const rr = root.getBoundingClientRect()
+        if (r.top < rr.bottom && r.bottom > rr.top) el.classList.add('in')
+        else revealIO.observe(el)
+      })
+  }, 16)
   scan()
   revealMO = new MutationObserver(scan)
   revealMO.observe(root, { childList: true, subtree: true })

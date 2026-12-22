@@ -15,3 +15,4 @@
 - vue-sonner — MIT (https://github.com/xiaoluoboding/vue-sonner), toast (shadcn-vue Sonner).
 - cmdk-vue — MIT (https://github.com/unovue/cmdk-vue), command palette filtering.
 - Lucide icons (@lucide/vue) — ISC (https://lucide.dev).
+- electron-log (MIT), zod (MIT), @vueuse/core (MIT) — 0.6.3 引入，日志/ IPC 校验/防抖。

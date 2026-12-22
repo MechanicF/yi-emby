@@ -5,6 +5,7 @@
 // (parent_id -> parentId, item_id -> itemId, ...). Nested structs
 // (settings) keep their serde snake_case field names.
 import { mock } from './mock.js'
+import { parseDanmuCandidates, parseDanmuComments } from '../utils/schemas.js'
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 export const isElectron = typeof window !== 'undefined' && !!window.yiemby?.invoke
@@ -76,7 +77,8 @@ export const api = {
   // 0.4.0 弹幕：按片名（剧集传剧名）+ 集数匹配 -> { episode_id, ... } | null；
   // 再按 episode_id 取 [{ time_sec, text, color, mode }]
   danmuMatch: (title, episode = null) => call('danmu_match', { title, episode }),
-  danmuComments: (episodeId) => call('danmu_comments', { episodeId }),
+  danmuMatchCandidates: async (title, episode = null) => parseDanmuCandidates(await call('danmu_match_candidates', { title, episode })),
+  danmuComments: async (episodeId) => parseDanmuComments(await call('danmu_comments', { episodeId }, { episode_id: episodeId })),
   setVideoRect: ({ x, y, width, height }) => call('set_video_rect', { x, y, width, height }),
   getSettings: () => call('get_settings'),
   setSettings: (settings) => call('set_settings', { settings }),

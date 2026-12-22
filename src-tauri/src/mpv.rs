@@ -1370,7 +1370,7 @@ fn ipc_reader_loop(
                                     }
                                     if player.danmu_wanted {
                                         drop(player);
-                                        let _ = set_property(state, "secondary-sid", json!(id));
+                                        let _ = set_property(&state, "secondary-sid", json!(id));
                                         // 重新取锁恢复后续统一处理
                                         player = state.player.lock().unwrap();
                                     }

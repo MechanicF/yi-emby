@@ -348,7 +348,7 @@ async function flushCmdQueue() {
   }
 }
 
-const togglePause = () => { paused.value = !paused.value; cmd('toggle'); pokeUi() }
+const togglePause = () => { paused.value = !paused.value; cmd(paused.value ? 'pause' : 'resume'); pokeUi() }
 const seekBy = (s) => {
   position.value = Math.max(0, Math.min(position.value + s, duration.value || position.value + s))
   resetDanmuClock(position.value)
@@ -398,7 +398,7 @@ function toggleA4kOpt(kind, value) {
   }
   pokeUi()
 }
-function toggleMenu(name) { openMenu.value = openMenu.value === name ? null : name; pokeUi() }
+function toggleMenu(name) { openMenu.value = openMenu.value === name ? null : name; if (openMenu.value) queueOpen.value = false; pokeUi() }
 
 async function screenshot() {
   if (screenshotBusy.value) return
@@ -569,6 +569,7 @@ const danmuOn = ref(true)
 let danmuOnTouched = false // 用户在播放页手动切换后，不再被 settings 迟到加载覆盖
 const danmuStatus = ref('idle') // idle | loading | ok | none | error
 const danmuCount = ref(0)
+const danmuSource = ref('')
 const danmuLayerEl = ref(null)
 let danmuList = [] // 已排序 [{time_sec,text,color,mode}]，非响应式
 let danmuClock = position.value // 媒体时钟（秒），rAF 推进、player-state 校准
@@ -682,11 +683,24 @@ async function loadDanmu(item) {
   const titleForMatch = item.type === 'Episode' ? (item.series_name || item.name) : item.name
   const episode = item.type === 'Episode' ? (item.episode_number ?? null) : null
   try {
-    const match = await api.danmuMatch(titleForMatch, episode)
-    if (seq !== danmuSeq || disposed) return // 切集/关闭后旧响应作废
-    if (!match?.episode_id) { danmuStatus.value = 'none'; return }
-    const comments = await api.danmuComments(match.episode_id)
+    // 候选链：首选源 0 条自动换下一个（真机错源 0 条实锤）
+    let candidates = []
+    if (typeof api.danmuMatchCandidates === 'function') {
+      candidates = await api.danmuMatchCandidates(titleForMatch, episode).catch(() => [])
+    }
+    if (!candidates?.length) {
+      const m = await api.danmuMatch(titleForMatch, episode)
+      if (m?.episode_id) candidates = [m]
+    }
     if (seq !== danmuSeq || disposed) return
+    if (!candidates.length) { danmuStatus.value = 'none'; danmuSource.value = ''; return }
+    let comments = []
+    for (const cand of candidates.slice(0, 5)) {
+      danmuSource.value = cand.anime_title || ''
+      comments = await api.danmuComments(cand.episode_id).catch(() => [])
+      if (seq !== danmuSeq || disposed) return
+      if (comments?.length) break
+    }
     danmuList = (Array.isArray(comments) ? comments : [])
       .filter((c) => c && Number.isFinite(c.time_sec) && c.text)
       .sort((a, b) => a.time_sec - b.time_sec)
@@ -727,6 +741,22 @@ function toggleDanmu() {
   pokeUi()
 }
 
+function adjustDanmu(kind) {
+  if (!store.settings) return
+  const s = { ...store.settings }
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v))
+  if (kind === 'danmu-opacity-down') s.danmu_opacity = clamp((s.danmu_opacity ?? 0.85) - 0.1, 0.1, 1)
+  if (kind === 'danmu-opacity-up') s.danmu_opacity = clamp((s.danmu_opacity ?? 0.85) + 0.1, 0.1, 1)
+  if (kind === 'danmu-font-down') s.danmu_font_size = clamp((s.danmu_font_size ?? 22) - 2, 12, 48)
+  if (kind === 'danmu-font-up') s.danmu_font_size = clamp((s.danmu_font_size ?? 22) + 2, 12, 48)
+  if (kind === 'danmu-speed-down') s.danmu_speed = clamp((s.danmu_speed ?? 1) - 0.25, 0.5, 2.5)
+  if (kind === 'danmu-speed-up') s.danmu_speed = clamp((s.danmu_speed ?? 1) + 0.25, 0.5, 2.5)
+  store.settings = s
+  api.setSettings(s).catch(() => {})
+  if (danmuList.length && danmuOn.value) buildDanmaku()
+  pokeUi()
+}
+
 // rAF 推进媒体时钟（暂停/缓冲冻结，seek 由 resetDanmuClock 重排），
 // Danmaku 库读 fakeMedia.currentTime 渲染，天然同步倍速。
 let danmuRaf = 0
@@ -746,10 +776,10 @@ const bottomEl = ref(null)
 const useOverlayMenu = typeof window !== 'undefined' && !!window.yiemby?.menu
 function menuModel(name) {
   const sub = (tr, kind) => [tr.codec, tr.channels ? tr.channels + ' 声道' : '', tr.is_external ? '外挂' : ''].filter(Boolean).join(' · ')
-  if (name === 'speed') return { title: '播放速度', width: 420, items: [
+  if (name === 'speed') return { title: '播放速度', width: 420, layout: 'chips', items: [
     ...SPEEDS.map((v) => ({ label: `${v}×`, value: ['speed', v], active: speed.value === v })),
   ] }
-  if (name === 'audio') return { title: '音轨', width: 480, items: [
+  if (name === 'audio') return { title: '音轨', width: 480, layout: 'list', items: [
     ...(mediaSource.value?.audio_tracks || []).map((tr) => ({
       label: trackLabel(tr, '音轨'), sub: sub(tr), value: ['audio', tr.index], active: curAudio.value === tr.index,
     })),
@@ -763,10 +793,31 @@ function menuModel(name) {
         label: trackLabel(tr, '字幕'), sub: sub(tr), value: [kind, tr.index], active: cur === tr.index, keepOpen: true,
       })),
     ]
-    return { title: '字幕', width: 540, items: [
+    return { title: '字幕', width: 480, layout: 'list', items: [
       { header: true, label: '主字幕' }, ...group('subtitle', curSubtitle.value),
       { header: true, label: '副字幕' }, ...group('secondary', curSecondary.value),
       { label: '完成', value: ['close'] },
+    ] }
+  }
+  if (name === 'danmu') {
+    const s = danmuSettings.value
+    const status = !danmuOn.value ? '已关闭'
+      : danmuStatus.value === 'loading' ? '匹配中…'
+      : danmuStatus.value === 'ok' ? `已匹配 ${danmuCount.value} 条${danmuSource.value ? ' · ' + danmuSource.value : ''}`
+      : danmuStatus.value === 'none' ? '未匹配到弹幕'
+      : danmuStatus.value === 'error' ? '匹配失败' : '待匹配'
+    const step = (label, val, kind) => ({ label, sub: val, value: [kind], keepOpen: true })
+    return { title: '弹幕', width: 440, layout: 'list', items: [
+      { header: true, label: '状态', sub: status },
+      { label: danmuOn.value ? '关闭弹幕' : '开启弹幕', value: ['danmu-toggle'], active: danmuOn.value, keepOpen: true },
+      { label: '重新匹配', sub: '换候选源重试', value: ['danmu-rematch'], keepOpen: true },
+      { header: true, label: '样式（即时生效）' },
+      step('透明度 −', `${Math.round(s.opacity * 100)}%`, 'danmu-opacity-down'),
+      step('透明度 ＋', `${Math.round(s.opacity * 100)}%`, 'danmu-opacity-up'),
+      step('字号 −', `${s.fontSize}px`, 'danmu-font-down'),
+      step('字号 ＋', `${s.fontSize}px`, 'danmu-font-up'),
+      step('速度 −', `${s.speed.toFixed(2)}×`, 'danmu-speed-down'),
+      step('速度 ＋', `${s.speed.toFixed(2)}×`, 'danmu-speed-up'),
     ] }
   }
   // anime4k
@@ -780,18 +831,18 @@ function menuModel(name) {
     ['降噪修复', '降噪 + 修复 · C+A', ['ca-fast', 'ca-hq']],
   ]
   const byV = Object.fromEntries(ANIME4K_OPTIONS.map((a) => [a.v, a]))
-  const items = [{ label: '关闭', sub: '原始画面', value: ['anime4k', 'off'], active: cur === 'off' }]
+  const items = [{ header: true, label: '基础' }, { label: '关闭', sub: '原始画面', span: 2, value: ['anime4k', 'off'], active: cur === 'off' }]
   for (const [label, hint, vs] of groups) {
     items.push({ header: true, label, sub: hint })
-    for (const v of vs) items.push({ label: byV[v].label, sub: byV[v].desc, value: ['anime4k', v], active: cur === v })
+    for (const v of vs) items.push({ label: byV[v].label.split(' · ')[1] || byV[v].label, value: ['anime4k', v], active: cur === v })
   }
   items.push(
     { header: true, label: '选项' },
-    { label: `线条修复：${a4kRestore.value ? '开' : '关'}`, sub: 'Restore · 修复压缩糊掉的线条', value: ['a4k-restore'], active: a4kRestore.value, keepOpen: true },
-    { label: `线条增强：${a4kEnhance.value ? '开' : '关'}`, sub: 'Darken+Thin · 线条加深变细', value: ['a4k-enhance'], active: a4kEnhance.value, keepOpen: true },
+    { label: `线条修复：${a4kRestore.value ? '开' : '关'}`, value: ['a4k-restore'], active: a4kRestore.value, keepOpen: true },
+    { label: `线条增强：${a4kEnhance.value ? '开' : '关'}`, value: ['a4k-enhance'], active: a4kEnhance.value, keepOpen: true },
     { note: true, label: '快速 = 性能优先，高质量 = 画质优先（更吃显卡）；双段连跑两遍最强也最吃性能。1080p 只修复不放大，4K 自动关闭。' },
   )
-  return { title: 'ANIME4K 超分', width: 560, items }
+  return { title: 'ANIME4K 超分', width: 520, layout: 'a4k', items }
 }
 async function showOverlayMenu() {
   if (!useOverlayMenu || !openMenu.value) return
@@ -816,6 +867,9 @@ function onMenuAction(payload) {
   else if (kind === 'anime4k') setAnime4k(v)
   else if (kind === 'a4k-restore') { toggleA4kOpt('restore'); showOverlayMenu() }
   else if (kind === 'a4k-enhance') { toggleA4kOpt('enhance'); showOverlayMenu() }
+  else if (kind === 'danmu-toggle') { toggleDanmu(); showOverlayMenu() }
+  else if (kind === 'danmu-rematch') { danmuOn.value = true; loadDanmu(current.value).then(() => showOverlayMenu()); showOverlayMenu() }
+  else if (kind?.startsWith('danmu-')) { adjustDanmu(kind); showOverlayMenu() }
   else if (kind === 'close') { openMenu.value = null; pokeUi() }
 }
 function onDocPointerDown(e) {
@@ -1075,7 +1129,7 @@ onBeforeUnmount(() => {
 
         <button
           class="p-chip" :class="{ on: danmuOn }" :title="danmuChipTitle"
-          aria-label="弹幕开关" :aria-pressed="danmuOn" @click="toggleDanmu"
+          aria-label="弹幕开关" :aria-pressed="danmuOn" @click="toggleMenu('danmu')"
         >弹幕 {{ danmuOn ? '开' : '关' }}</button>
         <button
           class="p-chip" :class="{ on: anime4kState !== 'off' && anime4kState !== 'auto' }"
@@ -1119,6 +1173,17 @@ onBeforeUnmount(() => {
             @update:restore="(v) => toggleA4kOpt('restore', v)"
             @update:enhance="(v) => toggleA4kOpt('enhance', v)"
           />
+        </template>
+        <template v-else-if="openMenu === 'danmu'">
+          <span class="ms-title">弹幕 · {{ danmuStatus === 'loading' ? '匹配中…' : danmuStatus === 'ok' ? `已匹配 ${danmuCount} 条` : danmuStatus === 'none' ? '未匹配' : danmuStatus }}</span>
+          <button :class="{ on: danmuOn }" @click="toggleDanmu">{{ danmuOn ? '关闭弹幕' : '开启弹幕' }}</button>
+          <button @click="loadDanmu(current)">重新匹配</button>
+          <button @click="adjustDanmu('danmu-opacity-down')">透明度 − {{ Math.round(danmuSettings.opacity * 100) }}%</button>
+          <button @click="adjustDanmu('danmu-opacity-up')">透明度 ＋</button>
+          <button @click="adjustDanmu('danmu-font-down')">字号 − {{ danmuSettings.fontSize }}px</button>
+          <button @click="adjustDanmu('danmu-font-up')">字号 ＋</button>
+          <button @click="adjustDanmu('danmu-speed-down')">速度 − {{ danmuSettings.speed.toFixed(2) }}×</button>
+          <button @click="adjustDanmu('danmu-speed-up')">速度 ＋</button>
         </template>
         <template v-else-if="openMenu === 'speed'">
           <span class="ms-title">播放速度</span>
@@ -1202,7 +1267,7 @@ onBeforeUnmount(() => {
   position: absolute; right: 22px; left: auto;
   width: min(560px, calc(100% - 44px));
   bottom: calc(100% + 10px); /* 向上展开覆盖视频区下沿 */
-  margin-top: 0; max-height: 46vh; padding: 12px 14px;
+  margin-top: 0; max-height: 72vh; overflow-y: auto; padding: 12px 14px;
   align-content: flex-start; z-index: 20;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
 }

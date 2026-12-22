@@ -20,7 +20,7 @@ export const store = reactive({
   favoritesCount: null,
   // Last getHome DTO { serverId, data } for stale-while-revalidate:
   // home renders cached content instantly, refresh replaces it.
-  homeCache: null,
+  homeCache: {}, // 按 serverId 分槽（0.6.3 切服互不覆盖）
   // Shared-element (poster FLIP) payload captured at click time:
   // { itemId, src, rect:{x,y,width,height}, t }
   shared: null,
@@ -62,6 +62,8 @@ export function goBack(fallback = 'home') {
   store.direction = 'back'
   store.shared = null
   store.route = prev && prev.name !== 'player' ? prev : { name: fallback, params: {} }
+  // 返回首页空白根因之一：.main 滚动位置残留在深处，内容在视口上方
+  requestAnimationFrame(() => document.querySelector('.main')?.scrollTo(0, 0))
 }
 
 export const activeServer = () => store.servers.find((s) => s.active) || null

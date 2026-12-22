@@ -20,6 +20,11 @@
 const path = require('node:path')
 const fs = require('node:fs')
 const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker } = require('electron')
+const log = require('electron-log/main')
+log.initialize()
+log.transports.file.level = 'info'
+log.transports.file.maxSize = 5 * 1024 * 1024
+log.errorHandler.startCatching({ showDialog: false })
 const { SidecarClient } = require('./sidecar')
 const { loadWindowState, trackWindowState } = require('./window-state')
 const { registerMenuOverlay, hideMenu } = require('./menu-overlay')
@@ -65,6 +70,8 @@ function frontendIndexHtml() {
 
 function windowIcon() {
   const candidates = [
+    // 打包后 icon.ico 在 resources/（asar 外，nativeImage 可直读）
+    ...(process.resourcesPath ? [path.join(process.resourcesPath, 'icon.ico')] : []),
     path.join(__dirname, '..', 'build', 'icon.ico'),
     path.join(__dirname, '..', '..', 'src-tauri', 'icons', 'icon.ico'),
   ]
@@ -112,7 +119,7 @@ function createSidecar(win) {
       const parsed = JSON.parse(process.env.YIEMBY_SIDECAR_ARGS)
       if (Array.isArray(parsed)) extraArgs = parsed.map(String)
     } catch {
-      console.error('[main] YIEMBY_SIDECAR_ARGS is not a JSON array, ignoring')
+      log.error('[main] YIEMBY_SIDECAR_ARGS is not a JSON array, ignoring')
     }
   }
   const timeoutMs = Number(process.env.YIEMBY_SIDECAR_TIMEOUT_MS || 0) || 0
@@ -148,7 +155,7 @@ function createSidecar(win) {
   client.on('exit', (info) => {
     sendEvent('sidecar-exit', info)
     if (!info.expected && !quitting) {
-      console.error(`[main] sidecar exited unexpectedly code=${info.code} signal=${info.signal}; will restart on next invoke`)
+      log.error(`[main] sidecar exited unexpectedly code=${info.code} signal=${info.signal}; will restart on next invoke`)
     }
   })
   return client
@@ -220,12 +227,12 @@ function createWindow() {
 
   const dev = devServerUrl()
   if (dev) {
-    console.log(`[main] loading dev server ${dev}`)
+    log.info(`[main] loading dev server ${dev}`)
     win.loadURL(dev)
     if (isDev) win.webContents.openDevTools({ mode: 'detach' })
   } else {
     const indexHtml = frontendIndexHtml()
-    console.log(`[main] loading ${indexHtml}`)
+    log.info(`[main] loading ${indexHtml}`)
     win.loadFile(indexHtml)
   }
   return win
@@ -270,6 +277,17 @@ function registerIpc() {
       autoUpdater.quitAndInstall()
       return null
     }
+    // powerSaveBlocker：播放中防息屏，暂停/停播释放
+    if (cmd === 'play' || (cmd === 'player_cmd' && args?.cmd === 'resume')) {
+      if (powerBlockerId == null || !powerSaveBlocker.isStarted(powerBlockerId)) {
+        powerBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+      }
+    } else if (cmd === 'stop_player' || (cmd === 'player_cmd' && args?.cmd === 'pause')) {
+      if (powerBlockerId != null && powerSaveBlocker.isStarted(powerBlockerId)) {
+        powerSaveBlocker.stop(powerBlockerId)
+      }
+      powerBlockerId = null
+    }
     return sidecar.invoke(cmd, args ?? {})
   })
 
@@ -310,7 +328,7 @@ if (!app.requestSingleInstanceLock()) {
     try {
       await session.defaultSession.setProxy({ mode: 'system' })
     } catch (err) {
-      console.error('[main] setProxy(system) failed:', err.message)
+      log.error('[main] setProxy(system) failed:', err.message)
     }
     // Deny device permissions by default; notifications are the only one
     // the frontend has any use for.
