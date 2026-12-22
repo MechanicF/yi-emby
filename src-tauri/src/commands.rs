@@ -289,22 +289,29 @@ pub async fn get_items(
     start: i64,
     limit: i64,
     sort: Option<String>,
+    collection_type: Option<String>,
 ) -> Result<ItemsPageDto, String> {
     let st = state.inner().clone();
     blocking(move || {
         let client = active_client(&st)?;
-        // 库名提示（is_anime 判断）：parent 是某个媒体库时取其名称；失败忽略
-        let library_hint = client
-            .views()
-            .ok()
-            .and_then(|views| views.into_iter().find(|v| v.id == parent_id))
-            .map(|v| v.name);
+        // 库名提示（is_anime 判断）+ CollectionType 分流（playlists 等）；
+        // 前端传了 collection_type 就不再多发 views 请求
+        let (library_hint, kind) = if collection_type.is_some() {
+            (None, collection_type.clone())
+        } else {
+            match client.views().ok()
+                .and_then(|views| views.into_iter().find(|v| v.id == parent_id)) {
+                Some(v) => (Some(v.name), v.collection_type),
+                None => (None, None),
+            }
+        };
         let (items, total) = client.items(
             &parent_id,
             start,
             limit,
             sort.as_deref(),
             library_hint.as_deref(),
+            kind.as_deref(),
         )?;
         Ok(ItemsPageDto { items, total })
     })
@@ -1096,9 +1103,9 @@ fn danmu_base_url(st: &AppState) -> Result<String, String> {
 fn danmu_get_json(url: &str, action: &str) -> Result<Value, String> {
     let agent = crate::util::with_current_proxy(
         ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .timeout_connect(std::time::Duration::from_secs(8))
-            .timeout_read(std::time::Duration::from_secs(15)),
+            .timeout(std::time::Duration::from_secs(6))
+            .timeout_connect(std::time::Duration::from_secs(4))
+            .timeout_read(std::time::Duration::from_secs(6)),
     )
     .build();
     let started = std::time::Instant::now();

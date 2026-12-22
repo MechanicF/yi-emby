@@ -1437,13 +1437,31 @@ impl EmbyClient {
 
     /// 即将播出（/Shows/Upcoming，旧服务器可能 404，调用方降级）。
     pub fn upcoming(&self) -> Result<Vec<ItemDto>, String> {
+        // 熔断：失败后 10 分钟内不再请求（okemby 必超时/emos 404 曾反复刷日志拖首页）
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        static BREAKER: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+        let breaker = BREAKER.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(until) = breaker.lock().unwrap().get(&self.base) {
+            if *until > Instant::now() {
+                return Ok(Vec::new());
+            }
+        }
         let path = format!(
             "/Shows/Upcoming?UserId={}&Limit=12&Fields={}",
             self.user_id,
             Self::HOME_FIELDS
         );
-        let v = self.get_json_policy(&path, "获取即将播出", POLICY_UPCOMING)?;
-        Ok(self.parse_items_envelope(&v))
+        match self.get_json_policy(&path, "获取即将播出", POLICY_UPCOMING) {
+            Ok(v) => Ok(self.parse_items_envelope(&v)),
+            Err(e) => {
+                breaker.lock().unwrap()
+                    .insert(self.base.clone(), Instant::now() + Duration::from_secs(600));
+                util::log("[upcoming] 失败熔断 10 分钟");
+                Err(e)
+            }
+        }
     }
 
     /// 收藏 / 取消收藏：POST 或 DELETE /Users/{uid}/FavoriteItems/{itemId}。
@@ -1583,25 +1601,59 @@ impl EmbyClient {
         limit: i64,
         sort: Option<&str>,
         library_hint: Option<&str>,
+        kind: Option<&str>,
     ) -> Result<(Vec<ItemDto>, i64), String> {
         let (sort_by, sort_order) = map_sort(sort);
-        let path = format!(
+        let lim = limit.clamp(1, 500);
+        let st = start.max(0);
+        let standard = format!(
             "/Users/{}/Items?ParentId={}&StartIndex={}&Limit={}&SortBy={}&SortOrder={}&Recursive=false&Fields={}",
-            self.user_id,
-            url_encode(parent_id),
-            start.max(0),
-            limit.clamp(1, 500),
-            sort_by,
-            sort_order,
-            Self::FIELDS
+            self.user_id, url_encode(parent_id), st, lim, sort_by, sort_order, Self::FIELDS
         );
-        let v = self.get_json(&path, "获取列表")?;
-        let total = i(&v, "TotalRecordCount").unwrap_or(0);
-        let items = arr(&v, "Items")
-            .iter()
-            .map(|item| self.map_item(item, library_hint))
-            .collect();
-        Ok((items, total))
+        // 查询形态按类型分流 + 500 降级链（标准参数重试）：
+        // playlists 库：IncludeItemTypes=Playlist；单个 Playlist：/Playlists/{id}/Items
+        let attempts: Vec<String> = match kind {
+            Some("playlists") => vec![
+                format!("/Users/{}/Items?ParentId={}&IncludeItemTypes=Playlist&Recursive=true&StartIndex={}&Limit={}&Fields={}",
+                    self.user_id, url_encode(parent_id), st, lim, Self::FIELDS),
+                format!("/Users/{}/Items?IncludeItemTypes=Playlist&Recursive=true&StartIndex={}&Limit={}&Fields={}",
+                    self.user_id, st, lim, Self::FIELDS),
+                standard.clone(),
+            ],
+            Some("Playlist") => vec![
+                format!("/Playlists/{}/Items?UserId={}&StartIndex={}&Limit={}&Fields={}",
+                    url_encode(parent_id), self.user_id, st, lim, Self::FIELDS),
+                standard.clone(),
+            ],
+            _ => vec![
+                standard,
+                format!("/Users/{}/Items?ParentId={}&StartIndex={}&Limit={}&SortBy=SortName&SortOrder=Ascending&Recursive=false&Fields={}",
+                    self.user_id, url_encode(parent_id), st, lim, Self::FIELDS),
+                format!("/Users/{}/Items?ParentId={}&StartIndex={}&Limit={}&Fields={}",
+                    self.user_id, url_encode(parent_id), st, lim, Self::FIELDS),
+            ],
+        };
+        let mut last_err = String::new();
+        for (attempt_idx, path) in attempts.iter().enumerate() {
+            match self.get_json(path, "获取列表") {
+                Ok(v) => {
+                    let total = i64::max(i(&v, "TotalRecordCount").unwrap_or(0), 0);
+                    let items = arr(&v, "Items").iter()
+                        .map(|item| self.map_item(item, library_hint)).collect::<Vec<_>>();
+                    let total = if total == 0 { items.len() as i64 } else { total };
+                    return Ok((items, total));
+                }
+                Err(e) => {
+                    util::log(&format!("[items] 第{}种查询形态失败 kind={kind:?}: {e}", attempt_idx + 1));
+                    last_err = e;
+                }
+            }
+        }
+        if matches!(kind, Some("playlists") | Some("Playlist")) {
+            Err("打开播放列表失败：该服务器不支持播放列表浏览".to_string())
+        } else {
+            Err(last_err)
+        }
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<ItemDto>, String> {
@@ -2043,11 +2095,11 @@ pub fn device_profile() -> Value {
 fn map_sort(sort: Option<&str>) -> (String, String) {
     match sort.unwrap_or("").trim().to_ascii_lowercase().as_str() {
         "" | "name" | "sortname" => ("SortName".into(), "Ascending".into()),
-        "date_added" | "dateadded" | "added" => ("DateCreated".into(), "Descending".into()),
+        "date" | "date_added" | "dateadded" | "added" => ("DateCreated".into(), "Descending".into()),
         "rating" => ("CommunityRating".into(), "Descending".into()),
         "year" | "premiere" => ("PremiereDate".into(), "Descending".into()),
         "date_played" | "played" => ("DatePlayed".into(), "Descending".into()),
-        other => (other.to_string(), "Ascending".into()),
+        _ => ("SortName".into(), "Ascending".into()), // 未知 sort 不透传：SortBy=date 小写曾触发 bangumi SQLite 500
     }
 }
 

@@ -38,8 +38,8 @@ export const api = {
   removeServer: (id) => call('remove_server', { id }),
   setActiveServer: (id) => call('set_active_server', { id }),
   getHome: () => call('get_home'),
-  getItems: ({ parentId, start = 0, limit = 60, sort = 'name' }) =>
-    call('get_items', { parentId, start, limit, sort }, { parent_id: parentId, start, limit, sort }),
+  getItems: ({ parentId, start = 0, limit = 60, sort = 'name', collectionType = null }) =>
+    call('get_items', { parentId, start, limit, sort, collectionType }, { parent_id: parentId, start, limit, sort }),
   searchItems: (query) => call('search_items', { query }),
   getDetail: (itemId) => call('get_detail', { itemId }, { item_id: itemId }),
   getSeasons: (seriesId) => call('get_seasons', { seriesId }, { series_id: seriesId }),

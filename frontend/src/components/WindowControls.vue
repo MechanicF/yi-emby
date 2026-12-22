@@ -1,0 +1,56 @@
+<script setup>
+// 沉浸式标题栏窗控（0.5.2）：decorations=false 后自绘最小化/最大化/关闭，
+// 原生手感：46px 宽、贴窗口右上角、关闭 hover 红底白图标。
+// mock（浏览器截图 QA）下只渲染不动作。
+import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { isTauri } from '../api/client.js'
+
+const maximized = ref(false)
+let win = null
+let unlistenResize = null
+
+async function refresh() {
+  if (win) { try { maximized.value = await win.isMaximized() } catch { /* noop */ } }
+}
+onMounted(async () => {
+  if (!isTauri) return
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    win = getCurrentWindow()
+    await refresh()
+    unlistenResize = await win.onResized(refresh)
+  } catch { /* 窗控不可用时静默，Alt+F4 仍可关 */ }
+})
+onBeforeUnmount(() => { try { unlistenResize?.() } catch { /* noop */ } })
+
+async function act(fn) {
+  if (!win) return
+  try { await fn(win) } catch { /* noop */ }
+  refresh()
+}
+</script>
+
+<template>
+  <div class="win-controls" role="group" aria-label="窗口控制">
+    <button class="win-btn" title="最小化" aria-label="最小化" @click="act((w) => w.minimize())">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" stroke="currentColor" stroke-width="1" /></svg>
+    </button>
+    <button
+      class="win-btn" :title="maximized ? '向下还原' : '最大化'"
+      :aria-label="maximized ? '向下还原' : '最大化'"
+      @click="act((w) => w.toggleMaximize())"
+    >
+      <svg v-if="!maximized" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+        <rect x="0.5" y="0.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1" />
+      </svg>
+      <svg v-else width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+        <path d="M2.5 2.5v-2h7v7h-2M0.5 2.5h7v7h-7z" fill="none" stroke="currentColor" stroke-width="1" />
+      </svg>
+    </button>
+    <button class="win-btn close" title="关闭" aria-label="关闭" @click="act((w) => w.close())">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+        <path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1" />
+      </svg>
+    </button>
+  </div>
+</template>

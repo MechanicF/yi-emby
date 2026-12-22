@@ -6,7 +6,7 @@
     },
     "windows": [
       {
-        "decorations": true,
+        "decorations": false,
         "height": 800,
         "label": "main",
         "minHeight": 600,
@@ -47,5 +47,5 @@
   },
   "identifier": "lol.1e.nepemby",
   "productName": "壹Emby",
-  "version": "0.5.1"
+  "version": "0.5.2"
 }

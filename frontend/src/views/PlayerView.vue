@@ -2,6 +2,7 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api } from '../api/client.js'
 import { goBack, toast, store } from '../store.js'
+import WindowControls from '../components/WindowControls.vue'
 import {
   fmtClock, episodeShort, epTitle, displayTitle,
   trackLabel, trackShort, ANIME4K_OPTIONS, anime4kLabelOf,
@@ -474,17 +475,37 @@ const previewVisible = computed(() =>
   hoverTime.value != null && duration.value > 0)
 // 时轴图可用性：tiles 预加载首张瓦片验活（emos 无 Trickplay 时
 // URL 404，旧版只剩黑框）；bif 解析成功才算有图。无图只显时间气泡。
-const tileImgOk = ref(false)
-watch(trickplay, (tp) => {
-  tileImgOk.value = false
-  if (tp?.kind !== 'tiles' || !tp.tile_url_template) return
+// 逐张瓦片验活：emos 等服 tile URL 可能回 200 空图/占位图，
+// 只认 naturalWidth/Height 达标的真图；未验活的 sheet 不渲染图片容器，
+// 只留时间小气泡（杜绝黑框）。
+const sheetState = ref({}) // sheetIndex -> true(真图) | false(坏图)
+watch(trickplay, () => { sheetState.value = {} })
+const currentSheet = computed(() => {
+  const tp = trickplay.value
+  if (!tp || tp.kind !== 'tiles' || hoverTime.value == null) return null
+  const perSheet = (tp.tile_width || 1) * (tp.tile_height || 1)
+  let idx = Math.floor((hoverTime.value * 1000) / (tp.interval_ms || 10_000))
+  if (tp.thumbnail_count) idx = Math.min(idx, tp.thumbnail_count - 1)
+  return Math.floor(Math.max(0, idx) / perSheet)
+})
+watch(currentSheet, (sheet) => {
+  const tp = trickplay.value
+  if (sheet == null || !tp?.tile_url_template) return
+  if (sheet in sheetState.value) return
   const img = new Image()
-  img.onload = () => { if (trickplay.value === tp) tileImgOk.value = true }
-  img.onerror = () => { if (trickplay.value === tp) tileImgOk.value = false }
-  img.src = tp.tile_url_template.replaceAll('{index}', '0')
+  img.onload = () => {
+    if (trickplay.value !== tp) return
+    sheetState.value = { ...sheetState.value, [sheet]: img.naturalWidth >= 40 && img.naturalHeight >= 20 }
+  }
+  img.onerror = () => {
+    if (trickplay.value !== tp) return
+    sheetState.value = { ...sheetState.value, [sheet]: false }
+  }
+  img.src = tp.tile_url_template.replaceAll('{index}', String(sheet))
 })
 const previewHasImg = computed(() =>
-  (trickplay.value?.kind === 'tiles' && tileImgOk.value && !!tilePreviewStyle.value) ||
+  (trickplay.value?.kind === 'tiles' && currentSheet.value != null &&
+    sheetState.value[currentSheet.value] === true && !!tilePreviewStyle.value) ||
   (trickplay.value?.kind === 'bif' && !!bifPreviewUrl.value))
 
 // tiles 预览：按 interval 算帧号，background-position 切格
@@ -870,15 +891,16 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="rootEl" class="player" :class="{ 'show-ui': showUi }" @mousemove="pokeUi">
+    <div class="p-top-hot" aria-hidden="true" @mouseenter="pokeUi" />
     <!-- 顶栏（布局空间，mpv 矩形之外） -->
-    <header class="p-top">
+    <header class="p-top" data-tauri-drag-region>
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
-      <span class="p-spacer" />
-      <span v-if="starting && !error" class="p-capsule static loading-pill">
-        <span class="spinner small" />正在加载 · {{ rateLabel }}
-      </span>
+      <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
-      <span class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
+      <span class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">
+        <span v-if="starting && !error" class="spinner small" />{{ starting && !error ? '正在加载 · ' : '' }}{{ rateLabel }}
+      </span>
+      <WindowControls class="on-dark" />
     </header>
 
     <div class="p-middle">

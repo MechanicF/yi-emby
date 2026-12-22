@@ -26,7 +26,7 @@ const form = ref({
   home_layout: '',
   theme: 'light',
   danmu_enabled: true,
-  danmu_api_url: 'https://dm.1e.lol',
+  danmu_api_url: '',
   danmu_opacity: 0.85,
   danmu_font_size: 22,
   danmu_speed: 1,
@@ -42,7 +42,7 @@ const clamp = (v, lo, hi, dflt) => {
 function normalize() {
   form.value.theme = form.value.theme === 'dark' ? 'dark' : 'light'
   form.value.danmu_enabled = form.value.danmu_enabled !== false
-  form.value.danmu_api_url = (form.value.danmu_api_url || '').trim() || 'https://dm.1e.lol'
+  form.value.danmu_api_url = (form.value.danmu_api_url || '').trim()
   form.value.danmu_opacity = clamp(form.value.danmu_opacity, 0.2, 1, 0.85)
   form.value.danmu_font_size = Math.round(clamp(form.value.danmu_font_size, 14, 36, 22))
   form.value.danmu_speed = clamp(form.value.danmu_speed, 0.5, 2, 1)
@@ -98,7 +98,7 @@ async function save(silent = false) {
         ]),
       theme: form.value.theme === 'dark' ? 'dark' : 'light',
       danmu_enabled: !!form.value.danmu_enabled,
-      danmu_api_url: (form.value.danmu_api_url || '').trim() || 'https://dm.1e.lol',
+      danmu_api_url: (form.value.danmu_api_url || '').trim(),
       danmu_opacity: clamp(form.value.danmu_opacity, 0.2, 1, 0.85),
       danmu_font_size: Math.round(clamp(form.value.danmu_font_size, 14, 36, 22)),
       danmu_speed: clamp(form.value.danmu_speed, 0.5, 2, 1),
@@ -185,7 +185,7 @@ onMounted(() => { resetAccent(); load() })
 
       <section class="setting-block glass">
         <h3>弹幕</h3>
-        <p>播放时从弹幕接口拉取并滚动显示。接口地址留空保存时恢复默认 https://dm.1e.lol。</p>
+        <p>播放时从弹幕接口拉取并滚动显示。接口地址留空使用内置默认，也可填自定义地址。</p>
         <div class="setting-row">
           <div class="sr-info">
             <b>启用弹幕</b>
@@ -200,12 +200,12 @@ onMounted(() => { resetAccent(); load() })
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
           <div class="sr-info">
             <b>接口地址</b>
-            <small>弹幕 API 服务根地址</small>
+            <small>自定义弹幕 API 服务根地址，留空用内置默认</small>
           </div>
           <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
             <input
               v-model="form.danmu_api_url" :disabled="!form.danmu_enabled"
-              placeholder="https://dm.1e.lol" autocomplete="off" spellcheck="false"
+              placeholder="留空使用内置默认" autocomplete="off" spellcheck="false"
               aria-label="弹幕接口地址"
             />
           </div>

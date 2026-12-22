@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { store, navigate, activeServer, serverDisplayName, toast } from '../store.js'
 import { api } from '../api/client.js'
+import WindowControls from './WindowControls.vue'
 
 // H 沉浸顶栏（0.5.0）：无侧栏。左 logo + 服务器切换下拉，中/左动态
 // 分类横排（store.views 动态生成，横向滚动 + 溢出「更多」收纳），
@@ -16,79 +17,7 @@ const searchText = ref('')
 const is = (name, params) =>
   route.value.name === name &&
   (!params || Object.entries(params).every(([k, v]) => route.value.params[k] === v))
-const activeLibId = computed(() =>
-  route.value.name === 'library' ? route.value.params.parentId : '')
 
-// ---- 分类溢出测量：先全渲染量 DOM 实际宽度，再决定收纳几个 ----
-// 放不下的进「更多」下拉；当前选中的分类若被收纳，换到最后一个
-// 可见位，保证选中态永远可见。行本身仍可横向滚动兜底。
-const navWrap = ref(null)
-const navScroll = ref(null)
-const visibleCount = ref(Infinity)
-const MORE_W = 76
-let measuring = false
-async function measureOverflow() {
-  if (measuring || !navWrap.value) return
-  measuring = true
-  try {
-    visibleCount.value = Infinity
-    await nextTick()
-    const wrap = navWrap.value
-    const scroll = navScroll.value
-    if (!wrap || !scroll) return
-    const items = [...scroll.querySelectorAll('[data-key]')]
-    if (!items.length) return
-    const gap = 4
-    const widths = items.map((el) => el.offsetWidth + gap)
-    const avail = wrap.clientWidth
-    const total = widths.reduce((a, b) => a + b, 0)
-    if (total <= avail) { moveBead(); return }
-    let used = widths[0] + MORE_W // 首页 + 更多
-    let n = 0
-    for (const w of widths.slice(1)) {
-      if (used + w > avail) break
-      used += w
-      n++
-    }
-    visibleCount.value = n
-    moveBead()
-  } finally {
-    measuring = false
-  }
-}
-const displayedViews = computed(() => {
-  const views = store.views
-  if (visibleCount.value >= views.length) return views
-  const shown = views.slice(0, Math.max(visibleCount.value, 0))
-  const active = views.find((v) => v.id === activeLibId.value)
-  if (active && !shown.some((v) => v.id === active.id)) {
-    if (shown.length) shown[shown.length - 1] = active
-    else shown.push(active)
-  }
-  return shown
-})
-const overflowViews = computed(() =>
-  store.views.filter((v) => !displayedViews.value.some((d) => d.id === v.id)))
-
-let resizeObserver = null
-watch(() => store.views, () => nextTick(measureOverflow), { deep: true })
-onMounted(() => {
-  measureOverflow()
-  moveBead()
-  if ('ResizeObserver' in window && navWrap.value) {
-    resizeObserver = new ResizeObserver(() => { measureOverflow(); moveBead() })
-    resizeObserver.observe(navWrap.value)
-  }
-  window.addEventListener('resize', measureOverflow)
-  document.addEventListener('click', onDocClick)
-  document.addEventListener('keydown', onEsc)
-})
-onBeforeUnmount(() => {
-  resizeObserver?.disconnect()
-  window.removeEventListener('resize', measureOverflow)
-  document.removeEventListener('click', onDocClick)
-  document.removeEventListener('keydown', onEsc)
-})
 function onDocClick(e) {
   if (openMenu.value && !e.target.closest('.topbar-menu-wrap')) openMenu.value = ''
 }
@@ -134,24 +63,6 @@ function submitSearch() {
   const q = searchText.value.trim()
   navigate('search', q ? { query: q } : {})
 }
-// ---- Bead 液态透镜：选中胶囊量测定位，CSS 过渡滑动+拉伸 ----
-const bead = ref({ left: 0, width: 0, visible: false })
-const activeKey = computed(() => {
-  if (is('home')) return 'home'
-  if (activeLibId.value) return `lib:${activeLibId.value}`
-  return ''
-})
-async function moveBead() {
-  await nextTick()
-  const wrap = navScroll.value
-  if (!wrap || !activeKey.value) { bead.value = { ...bead.value, visible: false }; return }
-  const el = wrap.querySelector(`[data-key="${CSS.escape(activeKey.value)}"]`)
-  if (!el) { bead.value = { ...bead.value, visible: false }; return }
-  bead.value = { left: el.offsetLeft, width: el.offsetWidth, visible: true }
-}
-watch([activeKey, displayedViews], moveBead)
-watch(visibleCount, moveBead)
-
 // ---- Barchan/Lumen 昼夜开关：即时切换并持久化（与设置页同一字段）----
 const themeBusy = ref(false)
 async function toggleTheme() {
@@ -175,7 +86,7 @@ const duckInitial = computed(() =>
 </script>
 
 <template>
-  <header class="topbar">
+  <header class="topbar" data-tauri-drag-region>
     <button class="top-logo" title="壹Emby 首页" aria-label="壹Emby 首页" @click="navigate('home')">
       壹<em>Emby</em>
     </button>
@@ -214,55 +125,19 @@ const duckInitial = computed(() =>
       </transition>
     </div>
 
-    <!-- 动态分类横排：严格按当前服务器 views 生成，绝不写死；
-         key 绑定服务器 id，切服整栏重入 -->
-    <nav ref="navWrap" class="topnav" aria-label="媒体库分类">
-      <div :key="server?.id || 'none'" ref="navScroll" class="topnav-scroll">
-        <span
-          class="bead" aria-hidden="true"
-          :style="{
-            width: bead.width + 'px', opacity: bead.visible ? 1 : 0,
-            transform: `translate(${bead.left}px, -50%)`,
-          }"
-        />
-        <button
-          class="topnav-item" data-key="home" :class="{ on: is('home') }"
-          :aria-current="is('home') ? 'page' : undefined"
-          @click="navigate('home')"
-        >首页</button>
-        <button
-          v-for="(v, i) in displayedViews" :key="v.id"
-          class="topnav-item view-item" :data-key="`lib:${v.id}`"
-          :class="{ on: activeLibId === v.id }"
-          :style="{ '--i': i }" :title="v.name"
-          :aria-current="activeLibId === v.id ? 'page' : undefined"
-          @click="navigate('library', { parentId: v.id, title: v.name })"
-        >
-          {{ v.name }}<span v-if="v.child_count != null" class="topnav-count">{{ v.child_count }}</span>
-        </button>
-        <div v-if="overflowViews.length" class="topbar-menu-wrap more-wrap">
-          <button
-            class="topnav-item more-btn" aria-haspopup="menu"
-            :aria-expanded="openMenu === 'more'"
-            :aria-label="`更多分类（${overflowViews.length} 个）`"
-            @click.stop="toggleMenu('more')"
-          >更多<span class="chev" :class="{ open: openMenu === 'more' }">▾</span></button>
-          <transition name="drop">
-            <div v-if="openMenu === 'more'" class="server-menu more-menu" role="menu" aria-label="更多分类">
-              <button
-                v-for="v in overflowViews" :key="v.id" class="server-menu-item" role="menuitem"
-                :class="{ on: activeLibId === v.id }" :title="v.name"
-                :aria-current="activeLibId === v.id ? 'page' : undefined"
-                @click="openMenu = ''; navigate('library', { parentId: v.id, title: v.name })"
-              >
-                <span class="sm-info"><span class="sm-nm">{{ v.name }}</span></span>
-                <span v-if="v.child_count != null" class="nav-count">{{ v.child_count }}</span>
-                <span v-if="activeLibId === v.id" class="sm-check">✓</span>
-              </button>
-            </div>
-          </transition>
-        </div>
-      </div>
+    <!-- C 分类单独页：顶栏只留四入口，分类去媒体库页卡片网格 -->
+    <nav class="topnav-pills" aria-label="主导航" data-tauri-drag-region>
+      <button class="top-pill" :class="{ on: is('home') }"
+        :aria-current="is('home') ? 'page' : undefined" @click="navigate('home')">首页</button>
+      <button class="top-pill" :class="{ on: is('categories') || is('library') }"
+        :aria-current="is('categories') ? 'page' : undefined" @click="navigate('categories')">媒体库</button>
+      <button class="top-pill" :class="{ on: is('favorites') }"
+        :aria-current="is('favorites') ? 'page' : undefined" @click="navigate('favorites')">
+        收藏<span v-if="store.favoritesCount != null" class="topnav-count">{{ store.favoritesCount }}</span>
+      </button>
+      <button class="top-pill" @click="goResume">
+        继续观看<span v-if="store.resumeCount != null" class="topnav-count">{{ store.resumeCount }}</span>
+      </button>
     </nav>
 
     <div class="topbar-right">
@@ -273,14 +148,6 @@ const duckInitial = computed(() =>
           aria-label="搜索片名、演员"
         />
       </form>
-      <button
-        class="top-action" :class="{ on: is('favorites') }"
-        :aria-current="is('favorites') ? 'page' : undefined"
-        @click="navigate('favorites')"
-      >收藏<span v-if="store.favoritesCount != null" class="topnav-count">{{ store.favoritesCount }}</span></button>
-      <button class="top-action" @click="goResume">
-        继续观看<span v-if="store.resumeCount != null" class="topnav-count">{{ store.resumeCount }}</span>
-      </button>
       <button
         class="top-duck" @click="navigate('settings')"
         :title="settings?.ducklog_logged_in
@@ -305,5 +172,6 @@ const duckInitial = computed(() =>
         @click="navigate('settings')"
       >⚙</button>
     </div>
+    <WindowControls />
   </header>
 </template>

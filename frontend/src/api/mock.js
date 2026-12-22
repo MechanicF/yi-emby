@@ -119,6 +119,9 @@ const views = [
   { id: 'view-default', name: '默认', collection_type: null, child_count: 128 },
   { id: 'view-movie', name: '电影', collection_type: 'movies', child_count: 86 },
   { id: 'view-tv', name: '电视', collection_type: 'tvshows', child_count: 42 },
+  { id: 'view-playlist', name: '播放列表', collection_type: 'playlists', child_count: 12 },
+  { id: 'view-anime', name: '动漫', collection_type: 'tvshows', child_count: 2317 },
+  { id: 'view-4k', name: '4K 专区', collection_type: 'movies', child_count: 1068 },
 ].map((v, i) => ({
   ...v, type: 'CollectionFolder', year: null, overview: '', rating: null, runtime_min: null,
   poster_url: svgURI(640, 360, (i * 61 + 160) % 360, (i * 61 + 205) % 360, v.name, '', { showTitle: false }),
@@ -149,7 +152,7 @@ let settings = {
   home_layout: DEFAULT_HOME_LAYOUT,
   theme: 'light',
   danmu_enabled: true,
-  danmu_api_url: 'https://dm.1e.lol',
+  danmu_api_url: '',
   danmu_opacity: 0.85,
   danmu_font_size: 22,
   danmu_speed: 1,

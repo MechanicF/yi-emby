@@ -4,8 +4,10 @@ import { api } from './api/client.js'
 import { store, navigate, toast } from './store.js'
 import { prefersReducedMotion } from './utils/color.js'
 import TopBar from './components/TopBar.vue'
+import WindowControls from './components/WindowControls.vue'
 import HomeView from './views/HomeView.vue'
 import LibraryView from './views/LibraryView.vue'
+import CategoriesView from './views/CategoriesView.vue'
 import SearchView from './views/SearchView.vue'
 import FavoritesView from './views/FavoritesView.vue'
 import DetailView from './views/DetailView.vue'
@@ -86,6 +88,7 @@ onMounted(async () => {
     }
     if (qaHash === '#detail') navigate('detail', { itemId: 'mock-1' }, { replace: true })
     else if (qaHash === '#detail-zhonggui') navigate('detail', { itemId: 'mock-zhonggui' }, { replace: true })
+    else if (qaHash === '#categories') navigate('categories', {}, { replace: true })
     else if (qaHash === '#library') navigate('library', { parentId: 'view-movie', title: '电影' }, { replace: true })
     else if (qaHash === '#search') navigate('search', { query: '鬼' }, { replace: true })
     else if (qaHash === '#favorites') navigate('favorites', {}, { replace: true })
@@ -164,7 +167,8 @@ watch(() => effectiveRoute.value.name, async (name) => {
 </script>
 
 <template>
-  <div v-if="booting" class="boot">
+  <div v-if="booting" class="boot" data-tauri-drag-region>
+    <WindowControls class="boot-controls" />
     <div>
       <div class="logo-mark boot-mark">壹</div>
       <div class="spinner" style="margin:0 auto" />
@@ -195,10 +199,12 @@ watch(() => effectiveRoute.value.name, async (name) => {
           :anchor-nonce="effectiveRoute.params.nonce || 0"
           :edit-nonce="effectiveRoute.params.editNonce || 0"
         />
+        <CategoriesView v-else-if="effectiveRoute.name === 'categories'" />
         <LibraryView
           v-else-if="effectiveRoute.name === 'library'"
           :parent-id="effectiveRoute.params.parentId"
           :title="effectiveRoute.params.title || '媒体库'"
+          :collection-type="effectiveRoute.params.collectionType || ''"
         />
         <SearchView
           v-else-if="effectiveRoute.name === 'search'"

@@ -1641,3 +1641,46 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
   .main { scroll-behavior: auto; }
 }
 .proxy-result { margin: 8px 0 0; font-size: 13px; color: var(--text-2); }
+
+/* ---------- 沉浸式标题栏窗控（0.5.2） ---------- */
+.win-controls { display: flex; align-self: stretch; flex: 0 0 auto; margin-left: 10px; }
+.win-btn {
+  width: 46px; display: grid; place-items: center;
+  color: var(--muted); border-radius: 0; transition: background 0.12s, color 0.12s;
+}
+.win-btn:hover { background: var(--hover); color: var(--text); }
+.win-btn:active { background: var(--surface-3); }
+.win-btn.close:hover { background: #e81123; color: #fff; }
+.win-btn.close:active { background: #c50f1f; color: #fff; }
+.win-controls.on-dark .win-btn { color: rgba(255,255,255,0.72); }
+.win-controls.on-dark .win-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+.win-controls.on-dark .win-btn.close:hover { background: #e81123; color: #fff; }
+.boot-controls { position: absolute; top: 0; right: 0; height: 40px; margin: 0; }
+.boot { position: relative; }
+/* 顶栏贴右上角：右内边距归零，窗控齐平窗口边缘 */
+.topbar { padding-right: 0; }
+@media (max-width: 1400px) { .topbar { padding-right: 0; } }
+@media (max-width: 1180px) { .topbar { padding-right: 0; } }
+.p-top { padding-right: 0; align-items: stretch; }
+.p-top .p-capsule { align-self: center; }
+.p-top .win-controls { margin-left: 6px; }
+/* 控件隐藏时顶部唤出热区（mpv 子窗口盖视频区，靠顶边条接鼠标） */
+.p-top-hot {
+  position: absolute; top: 0; left: 0; right: 0; height: 8px; z-index: 7;
+}
+.player { position: relative; }
+
+/* C 分类页顶栏四入口 pill */
+.topnav-pills { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+.top-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 40px; padding: 8px 18px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--muted);
+  font-size: 14.5px; white-space: nowrap;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+.top-pill:hover { color: var(--text); background: var(--hover); }
+.top-pill.on {
+  color: var(--text); font-weight: 600;
+  background: var(--accent-soft); border-color: var(--accent-line);
+}

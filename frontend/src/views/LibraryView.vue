@@ -10,6 +10,7 @@ import EmptyState from '../components/EmptyState.vue'
 const props = defineProps({
   parentId: { type: String, required: true },
   title: { type: String, default: '媒体库' },
+  collectionType: { type: String, default: '' },
 })
 
 const PAGE = 60
@@ -40,6 +41,7 @@ async function load(reset) {
       start: reset ? 0 : items.value.length,
       limit: PAGE,
       sort: sort.value,
+      collectionType: props.collectionType || null,
     })
     if (gen !== generation) return
     items.value = reset ? res.items : [...items.value, ...res.items]
@@ -52,7 +54,8 @@ async function load(reset) {
 }
 
 function openItem(item) {
-  if (item.type === 'CollectionFolder') navigate('library', { parentId: item.id, title: item.name })
+  if (item.type === 'CollectionFolder' || item.type === 'Playlist')
+    navigate('library', { parentId: item.id, title: item.name, collectionType: item.type === 'Playlist' ? 'Playlist' : (item.collection_type || '') })
   else navigate('detail', { itemId: item.id })
 }
 
