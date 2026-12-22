@@ -138,16 +138,6 @@ function onServerMenuSelect(it) {
         />
       </form>
       <button
-        class="top-duck" @click="navigate('settings')"
-        :title="settings?.ducklog_logged_in
-          ? `DuckLog 已登录（${settings.ducklog_username || ''}），同步中`
-          : 'DuckLog 未登录，点击登录同步观看记录'"
-        :aria-label="settings?.ducklog_logged_in ? 'DuckLog 已登录，打开设置' : 'DuckLog 未登录，打开设置登录'"
-      >
-        <span class="duck-avatar" :class="{ off: !settings?.ducklog_logged_in }">{{ duckInitial }}</span>
-        <span class="top-duck-txt">{{ settings?.ducklog_logged_in ? 'DuckLog 同步中' : 'DuckLog 未登录' }}</span>
-      </button>
-      <button
         class="theme-toggle" :disabled="themeBusy || !settings"
         :title="settings?.theme === 'dark' ? '切换到浅色' : '切换到深色'"
         :aria-label="settings?.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
