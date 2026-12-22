@@ -1,6 +1,6 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "壹Emby Electron shell (Vue frontend + Rust sidecar over JSON Lines)",
   "main": "src/main.js",
@@ -63,6 +63,10 @@
         ],
         "from": "../frontend/dist",
         "to": "frontend/dist"
+      },
+      {
+        "from": "../src-tauri/icons/icon.ico",
+        "to": "build/icon.ico"
       }
     ],
     "nsis": {
@@ -71,7 +75,10 @@
       "createStartMenuShortcut": true,
       "oneClick": false,
       "perMachine": false,
-      "shortcutName": "壹Emby"
+      "shortcutName": "壹Emby",
+      "installerIcon": "../src-tauri/icons/icon.ico",
+      "uninstallerIcon": "../src-tauri/icons/icon.ico",
+      "installerHeaderIcon": "../src-tauri/icons/icon.ico"
     },
     "portable": {
       "artifactName": "${productName}-${version}-portable-${arch}.${ext}"
@@ -93,7 +100,7 @@
           "target": "portable"
         }
       ],
-      "signAndEditExecutable": false
+      "signExecutable": false
     },
     "publish": [
       {
