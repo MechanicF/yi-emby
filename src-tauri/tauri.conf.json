@@ -43,9 +43,21 @@
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       }
-    }
+    },
+    "createUpdaterArtifacts": true
   },
   "identifier": "lol.1e.nepemby",
   "productName": "壹Emby",
-  "version": "0.5.2"
+  "version": "0.5.3",
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAyM0MzNTQ0NTI5NTAxMjMKUldRakFaVlNSRFU4QW9qZVgySW1BdnBFU0FLNTBoZnZnaStxakxpaXdIdC9sV2QzWk9mZUJUZUMK",
+      "endpoints": [
+        "https://github.com/MechanicF/yi-emby/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
 }

@@ -57,7 +57,7 @@ async function switchServer(srv) {
 }
 
 function goResume() {
-  navigate('home', { scrollTo: 'resume', nonce: Date.now() })
+  navigate('continue')
 }
 function submitSearch() {
   const q = searchText.value.trim()
@@ -135,7 +135,7 @@ const duckInitial = computed(() =>
         :aria-current="is('favorites') ? 'page' : undefined" @click="navigate('favorites')">
         收藏<span v-if="store.favoritesCount != null" class="topnav-count">{{ store.favoritesCount }}</span>
       </button>
-      <button class="top-pill" @click="goResume">
+      <button class="top-pill" :class="{ on: is('continue') }" :aria-current="is('continue') ? 'page' : undefined" @click="goResume">
         继续观看<span v-if="store.resumeCount != null" class="topnav-count">{{ store.resumeCount }}</span>
       </button>
     </nav>

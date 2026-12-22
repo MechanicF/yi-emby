@@ -10,6 +10,7 @@ import LibraryView from './views/LibraryView.vue'
 import CategoriesView from './views/CategoriesView.vue'
 import SearchView from './views/SearchView.vue'
 import FavoritesView from './views/FavoritesView.vue'
+import ContinueView from './views/ContinueView.vue'
 import DetailView from './views/DetailView.vue'
 import PlayerView from './views/PlayerView.vue'
 import ServersView from './views/ServersView.vue'
@@ -64,6 +65,18 @@ onMounted(async () => {
   }
   // 注意：不要在这里再发一次 getHome——HomeView 自己会加载并填充
   // store.views；双发重请求曾让慢服务器首页雪上加霜（2026-12-22 真机转圈）。
+  // 启动静默检查更新（失败不打扰）
+  if (!api.isMock) {
+    setTimeout(async () => {
+      try {
+        const u = await api.checkUpdate()
+        if (u && window.confirm(`壹Emby 有新版本 ${u.version}，现在下载安装并重启吗？`)) {
+          toast('正在下载更新…')
+          await api.installUpdate()
+        }
+      } catch { /* 静默 */ }
+    }, 4000)
+  }
   api.getSettings().then((s) => {
     store.settings = s
     applyTheme(s?.theme)
@@ -92,6 +105,7 @@ onMounted(async () => {
     else if (qaHash === '#library') navigate('library', { parentId: 'view-movie', title: '电影' }, { replace: true })
     else if (qaHash === '#search') navigate('search', { query: '鬼' }, { replace: true })
     else if (qaHash === '#favorites') navigate('favorites', {}, { replace: true })
+    else if (qaHash === '#continue') navigate('continue', {}, { replace: true })
     else if (qaHash === '#servers') navigate('servers', {}, { replace: true })
     else if (qaHash === '#welcome') { store.servers = []; navigate('servers', {}, { replace: true }) }
     else if (qaHash === '#detail-movie') {
@@ -211,6 +225,7 @@ watch(() => effectiveRoute.value.name, async (name) => {
           :initial-query="effectiveRoute.params.query || ''"
         />
         <FavoritesView v-else-if="effectiveRoute.name === 'favorites'" />
+        <ContinueView v-else-if="effectiveRoute.name === 'continue'" />
         <DetailView
           v-else-if="effectiveRoute.name === 'detail'"
           :item-id="effectiveRoute.params.itemId"

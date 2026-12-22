@@ -157,6 +157,7 @@ let unlisteners = []
 let hideTimer = null
 let resizeObserver = null
 let disposed = false
+let leaving = false
 
 function pokeUi() {
   showUi.value = true
@@ -388,6 +389,7 @@ async function playNext() {
 }
 
 async function exit() {
+  leaving = true // 主动退出：此后 player-error 不再 toast
   try { await api.stopPlayer() } catch { /* leaving anyway */ }
   if (document.fullscreenElement) { try { await document.exitFullscreen() } catch { /* noop */ } }
   goBack()
@@ -861,7 +863,7 @@ onMounted(async () => {
     else exit()
   }))
   unlisteners.push(await api.on('player-error', ({ payload }) => {
-    if (disposed) return
+    if (disposed || leaving) return
     error.value = payload?.message || '播放出错'
     toast(error.value, 'error')
     buffering.value = false
@@ -897,9 +899,7 @@ onBeforeUnmount(() => {
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
-      <span class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">
-        <span v-if="starting && !error" class="spinner small" />{{ starting && !error ? '正在加载 · ' : '' }}{{ rateLabel }}
-      </span>
+      <span v-if="!starting || error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
       <WindowControls class="on-dark" />
     </header>
 

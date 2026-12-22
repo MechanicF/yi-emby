@@ -80,6 +80,8 @@ pub struct SessionInfo {
     pub episode_number: Option<i64>,
     /// 已上报 Stopped，避免自然结束与手动停止重复上报
     pub stopped_reported: bool,
+    /// 主动停播（返回/换集/关窗）：mpv 退出属正常流程，读线程不报 player-error
+    pub intentional_stop: bool,
 }
 
 /// player-state 事件载荷（契约形状）

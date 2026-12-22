@@ -497,6 +497,17 @@ export const mock = {
     if (item) item.is_favorite = !!favorite
     return { item_id, is_favorite: !!favorite }
   },
+  async check_update() { await delay(200); return null },
+  async install_update() { await delay(200) },
+  async get_resume() {
+    await delay(140)
+    return items.filter((i) => i.progress_pct != null).map(pub)
+  },
+  async remove_resume({ item_id }) {
+    await delay(80)
+    const it = items.find((i) => i.id === item_id)
+    if (it) it.progress_pct = null
+  },
   async get_favorites() {
     await delay(140)
     return items.filter((i) => i.is_favorite).map(pub)

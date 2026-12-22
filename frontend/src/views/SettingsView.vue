@@ -13,6 +13,19 @@ const BUILTIN_DUCKLOG_CLIENT_ID = '1b8d2b871123b5fbdf2bfea3003bb42ff9f7de36e0d3d
 const loading = ref(true)
 const saving = ref(false)
 const duckBusy = ref(false)
+const updateBusy = ref(false)
+const updateMsg = ref('')
+async function checkUpdate() {
+  if (updateBusy.value) return
+  updateBusy.value = true; updateMsg.value = '正在检查…'
+  try {
+    const u = await api.checkUpdate()
+    if (!u) { updateMsg.value = '已是最新版本'; return }
+    updateMsg.value = `发现新版本 ${u.version}，正在下载安装，完成后自动重启…`
+    await api.installUpdate()
+  } catch (e) { updateMsg.value = e.message; toast(e.message, 'error') }
+  finally { updateBusy.value = false }
+}
 const duckAdvanced = ref(false)
 // 高级区输入框草稿：自定义时回填自定义值，用内置时为空（不回显内置值）。
 // 保存发送草稿：填了=覆盖，清空=后端恢复内置默认（原有逻辑保留）。
@@ -323,6 +336,17 @@ onMounted(() => { resetAccent(); load() })
             {{ duckBusy ? '等待浏览器授权…' : '登录 DuckLog' }}
           </button>
           <button v-else class="btn capsule danger" :disabled="duckBusy" @click="duckLogout">登出</button>
+        </div>
+      </section>
+
+      <section class="setting-block glass">
+        <h3>软件更新</h3>
+        <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
+        <div style="display:flex;align-items:center;gap:14px">
+          <button class="btn capsule" :disabled="updateBusy" @click="checkUpdate">
+            {{ updateBusy ? '处理中…' : '检查更新' }}
+          </button>
+          <span v-if="updateMsg" style="color:var(--muted);font-size:13px">{{ updateMsg }}</span>
         </div>
       </section>
 

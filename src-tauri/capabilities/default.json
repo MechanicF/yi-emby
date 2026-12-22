@@ -1,6 +1,6 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "description": "主窗口默认权限：核心 API（事件监听等）+ 全屏切换。自定义 commands 是 app 自有命令，不需要在此声明。本项目无 updater 插件。",
+  "description": "主窗口默认权限：核心 API + 全屏 + updater（热更新）。",
   "identifier": "default",
   "permissions": [
     "core:default",
@@ -16,7 +16,8 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "core:window:allow-start-dragging",
-    "core:window:allow-internal-toggle-maximize"
+    "core:window:allow-internal-toggle-maximize",
+    "updater:default"
   ],
   "platforms": [
     "windows",

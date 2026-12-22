@@ -16,6 +16,7 @@ use state::{AppState, PlayerShared};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -102,6 +103,8 @@ pub fn run() {
             commands::get_episodes,
             commands::set_favorite,
             commands::get_favorites,
+            commands::get_resume,
+            commands::remove_resume,
             commands::play,
             commands::player_cmd,
             commands::player_screenshot,
@@ -115,6 +118,8 @@ pub fn run() {
             commands::danmu_comments,
             commands::ducklog_login,
             commands::ducklog_logout,
+            commands::check_update,
+            commands::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("启动 壹Emby 失败");

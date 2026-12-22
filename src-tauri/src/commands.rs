@@ -383,6 +383,20 @@ pub async fn set_favorite(
     blocking(move || active_client(&st)?.set_favorite(&item_id, favorite)).await
 }
 
+/// 继续观看独立页列表。
+#[tauri::command]
+pub async fn get_resume(state: State<'_, AppState>) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || active_client(&st)?.resume()).await
+}
+
+/// 移除一条继续观看记录。
+#[tauri::command]
+pub async fn remove_resume(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    blocking(move || active_client(&st)?.remove_resume(&item_id)).await
+}
+
 /// 我的收藏列表（与首页 favorites 区块同一查询）。
 #[tauri::command]
 pub async fn get_favorites(state: State<'_, AppState>) -> Result<Vec<ItemDto>, String> {
@@ -541,6 +555,7 @@ pub async fn play(
             season_number: item.season_number,
             episode_number: item.episode_number,
             stopped_reported: false,
+            intentional_stop: false,
         };
         let start_sec = (start_ticks.max(0) as f64) / 10_000_000.0;
         let outcome = mpv::start(
@@ -1673,4 +1688,38 @@ mod danmu_tests {
         assert!(pick_danmu_match(&json!({"animes": []}), "某番", Some(1)).is_none());
         assert!(pick_danmu_match(&json!({}), "某番", None).is_none());
     }
+}
+
+// ---------------------------------------------------------------------------
+// 热更新（Tauri updater + GitHub Releases latest.json，签名校验）
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct UpdateInfoDto {
+    pub version: String,
+    pub notes: Option<String>,
+}
+
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfoDto>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| format!("更新器不可用：{e}"))?;
+    match updater.check().await {
+        Ok(Some(u)) => Ok(Some(UpdateInfoDto { version: u.version.clone(), notes: u.body.clone() })),
+        Ok(None) => Ok(None),
+        Err(e) => Err(format!("检查更新失败：{e}")),
+    }
+}
+
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| format!("更新器不可用：{e}"))?;
+    let update = updater.check().await
+        .map_err(|e| format!("检查更新失败：{e}"))?
+        .ok_or_else(|| "已是最新版本".to_string())?;
+    crate::util::log(&format!("[updater] 下载安装 {}", update.version));
+    update.download_and_install(|_, _| {}, || {}).await
+        .map_err(|e| format!("下载安装更新失败：{e}"))?;
+    app.restart();
 }

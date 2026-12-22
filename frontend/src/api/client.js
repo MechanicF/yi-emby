@@ -49,6 +49,8 @@ export const api = {
   setFavorite: (itemId, favorite) =>
     call('set_favorite', { itemId, favorite }, { item_id: itemId, favorite }),
   getFavorites: () => call('get_favorites'),
+  getResume: () => call('get_resume'),
+  removeResume: (itemId) => call('remove_resume', { itemId }, { item_id: itemId }),
   play: ({ itemId, mediaSourceId = null, startTicks = 0, anime4k = 'auto' }) =>
     call('play', { itemId, mediaSourceId, startTicks, anime4k },
       { item_id: itemId, media_source_id: mediaSourceId, start_ticks: startTicks, anime4k }),
@@ -66,6 +68,8 @@ export const api = {
   setSettings: (settings) => call('set_settings', { settings }),
   // 0.5.1 标题栏颜色跟随主题（light|dark|player），失败静默
   setCaptionColor: (mode) => call('set_caption_color', { mode }).catch(() => {}),
+  checkUpdate: () => call('check_update'),
+  installUpdate: () => call('install_update'),
   testProxy: (proxyUrl) => call('test_proxy', { proxyUrl: proxyUrl || null }),
   ducklogLogin: () => call('ducklog_login'),
   ducklogLogout: () => call('ducklog_logout'),

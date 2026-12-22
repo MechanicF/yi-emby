@@ -207,22 +207,36 @@ pub fn finalize_session(
 /// 手动停止（stop_player 命令 / 换集前 / 关窗）：先发 quit 让 mpv 优雅退出，
 /// 再走 finalize 上报。注意 finalize 会 kill 兜底。
 pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
-    // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
-    *state.suppress_close_until.lock().unwrap() =
-        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-    let has_session = state.player.lock().unwrap().session.is_some();
-    if !has_session {
-        // 没有会话也可能残留子进程，清掉
+    // DS review 0.5.3 P1：先锁定本代 generation，sleep 期间若已起新会话，
+    // finalize 只结束本代，不误杀新播放。
+    let generation = {
+        let mut player = state.player.lock().unwrap();
+        match player.session.as_mut() {
+            Some(s) => {
+                // 先标记主动停播再发 quit：读线程管道关闭时据此不报「mpv 进程已退出」
+                s.intentional_stop = true;
+                Some(s.generation)
+            }
+            None => None,
+        }
+    };
+    let Some(generation) = generation else {
+        // 没有会话也可能残留子进程，清掉（不武装关窗拦截，避免吞真关窗）
         let child = state.player.lock().unwrap().child.take();
         if let Some(mut child) = child {
+            *state.suppress_close_until.lock().unwrap() =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
             let _ = child.kill();
             let _ = child.wait();
         }
         return;
-    }
+    };
+    // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
+    *state.suppress_close_until.lock().unwrap() =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     let _ = send_command(state, json!(["quit"]));
     std::thread::sleep(std::time::Duration::from_millis(200));
-    finalize_session(state, app, None, None, false);
+    finalize_session(state, app, Some(generation), None, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,7 +1332,7 @@ fn ipc_reader_loop(
             player
                 .session
                 .as_ref()
-                .map(|s| s.generation == generation && !s.stopped_reported)
+                .map(|s| s.generation == generation && !s.stopped_reported && !s.intentional_stop)
                 .unwrap_or(false)
         };
         if still_current {

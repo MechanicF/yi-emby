@@ -1478,9 +1478,19 @@ impl EmbyClient {
         }
     }
 
+    /// 移除继续观看记录：DELETE PlayedItems 清除播放位置/已播标记。
+    pub fn remove_resume(&self, item_id: &str) -> Result<(), String> {
+        let path = format!(
+            "/Users/{}/PlayedItems/{}",
+            self.user_id,
+            url_encode(item_id)
+        );
+        self.request_no_body("DELETE", &path, "移除继续观看")
+    }
+
     pub fn resume(&self) -> Result<Vec<ItemDto>, String> {
         let path = format!(
-            "/Users/{}/Items/Resume?Limit=24&MediaTypes=Video&Fields={}",
+            "/Users/{}/Items/Resume?Limit=60&MediaTypes=Video&Fields={}",
             self.user_id,
             Self::HOME_FIELDS
         );
