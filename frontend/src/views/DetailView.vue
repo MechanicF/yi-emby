@@ -276,10 +276,7 @@ const resourceBadges = computed(() =>
     <div v-if="loading" class="detail-card">
       <div class="detail-stage skel" aria-hidden="true" />
       <div class="detail-band">
-        <div class="detail-poster" data-shared-target>
-          <img v-if="sharedPoster" :src="sharedPoster" alt="" />
-          <div v-else class="skel" style="aspect-ratio:2/3" />
-        </div>
+        <div class="detail-poster skel" data-shared-target aria-hidden="true" />
         <div class="detail-main">
           <div class="skel-line big" style="width:46%" />
           <div class="skel-line" style="width:62%" />

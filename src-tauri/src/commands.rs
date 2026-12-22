@@ -852,17 +852,22 @@ pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, Str
                 util::log(&format!("[screenshot] 发送截图命令失败: {e}"));
                 "截图失败：播放器未响应，请重试".to_string()
             })?;
-        for _ in 0..30 {
-            if std::fs::metadata(&path)
-                .map(|m| m.is_file() && m.len() > 0)
-                .unwrap_or(false)
-            {
-                util::log(&format!("[screenshot] 已保存 {path_str}"));
-                return Ok(path_str);
+        // 真机实测 mpv 约 5 秒才写完（高码率帧编码慢），等满 10 秒；
+        // 文件出现后等大小稳定再返回，避免拿到半截 PNG。
+        let mut last_len = 0u64;
+        for _ in 0..100 {
+            if let Ok(m) = std::fs::metadata(&path) {
+                if m.is_file() && m.len() > 0 {
+                    if m.len() == last_len {
+                        util::log(&format!("[screenshot] 已保存 {path_str}"));
+                        return Ok(path_str);
+                    }
+                    last_len = m.len();
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        util::log(&format!("[screenshot] 3 秒内未生成文件 {path_str}"));
+        util::log(&format!("[screenshot] 10 秒内未生成文件 {path_str}"));
         Err("截图失败：播放器未生成图片文件，请重试".to_string())
     })
     .await

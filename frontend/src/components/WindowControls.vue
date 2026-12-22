@@ -4,6 +4,7 @@
 // mock（浏览器截图 QA）下只渲染不动作。
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { isTauri } from '../api/client.js'
+import { store, goBack } from '../store.js'
 
 const maximized = ref(false)
 let win = null
@@ -23,6 +24,11 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { try { unlistenResize?.() } catch { /* noop */ } })
 
+// 播放页点关闭先返回详情/首页，不直接退出整个程序（真机反馈）
+function onClose() {
+  if (store.route?.name === 'player') { goBack(); return }
+  act((w) => w.close())
+}
 async function act(fn) {
   if (!win) return
   try { await fn(win) } catch { /* noop */ }
@@ -47,7 +53,7 @@ async function act(fn) {
         <path d="M2.5 2.5v-2h7v7h-2M0.5 2.5h7v7h-7z" fill="none" stroke="currentColor" stroke-width="1" />
       </svg>
     </button>
-    <button class="win-btn close" title="关闭" aria-label="关闭" @click="act((w) => w.close())">
+    <button class="win-btn close" :title="store.route?.name === 'player' ? '返回' : '关闭'" :aria-label="store.route?.name === 'player' ? '返回' : '关闭'" @click="onClose">
       <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
         <path d="M0 0l10 10M10 0L0 10" stroke="currentColor" stroke-width="1" />
       </svg>
