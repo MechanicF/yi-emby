@@ -5,6 +5,7 @@
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { isTauri } from '../api/client.js'
 import { store, goBack } from '../store.js'
+import { api } from '../api/client.js'
 
 const maximized = ref(false)
 let win = null
@@ -25,8 +26,10 @@ onMounted(async () => {
 onBeforeUnmount(() => { try { unlistenResize?.() } catch { /* noop */ } })
 
 // 播放页点关闭先返回详情/首页，不直接退出整个程序（真机反馈）
-function onClose() {
+async function onClose() {
   if (store.route?.name === 'player') { goBack(); return }
+  // 先告诉后端这是用户真关窗，否则播放中关窗拦截会把 X 当 mpv 异常退出吞掉
+  try { await api.requestClose() } catch { /* noop */ }
   act((w) => w.close())
 }
 async function act(fn) {

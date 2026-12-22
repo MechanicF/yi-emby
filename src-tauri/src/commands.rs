@@ -924,6 +924,13 @@ pub async fn stop_player(
     .await
 }
 
+/// 自绘关闭按钮关窗前先调此命令置位（0.5.6）：区分用户真关窗与
+/// mpv 异常退出向父窗口发的 WM_CLOSE，后者在播放中一律拦截。
+#[tauri::command]
+pub fn request_close(state: State<'_, AppState>) {
+    *state.user_close_requested.lock().unwrap() = true;
+}
+
 #[tauri::command]
 pub fn set_video_rect(
     window: WebviewWindow,

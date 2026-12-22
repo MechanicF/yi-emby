@@ -28,6 +28,10 @@ pub struct AppState {
     /// 用户真点了窗口关闭（CloseRequested 已放行）：此后 mpv 的
     /// WM_CLOSE 不再拦截，避免把真关窗吞掉。
     pub closing: Arc<Mutex<bool>>,
+    /// 用户经自绘关闭按钮显式请求关窗（request_close 命令置位，0.5.6）。
+    /// 播放中收到 CloseRequested 且此标志未置位 = mpv 异常退出发的
+    /// WM_CLOSE（或 Alt+F4），一律拦截回收会话，绝不整应用闪退。
+    pub user_close_requested: Arc<Mutex<bool>>,
 }
 
 impl AppState {
@@ -127,6 +131,9 @@ pub struct PlayerShared {
     /// mpv JSON IPC 写端（命名管道的克隆句柄）；非 Windows / 未播放时为 None
     pub ipc_writer: Option<std::fs::File>,
     pub child: Option<std::process::Child>,
+    /// mpv 的 Job Object 句柄（KILL_ON_JOB_CLOSE，0.5.6）：app 崩溃/
+    /// 被杀时 OS 关闭句柄，连带杀掉 mpv 与其 thumbfast 子进程，不留孤儿。
+    pub job_handle: Option<isize>,
     /// mpv 子窗口 HWND（以 isize 存，避免跨平台类型问题）；仅 Windows 有值
     pub mpv_hwnd: Option<isize>,
     /// 主窗口 HWND（mpv --wid 的父窗口）；仅 Windows 有值
@@ -162,6 +169,7 @@ impl Default for PlayerShared {
             state: PlayerStateEvent::default(),
             ipc_writer: None,
             child: None,
+            job_handle: None,
             mpv_hwnd: None,
             main_hwnd: None,
             last_rect: None,

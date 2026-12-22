@@ -161,7 +161,7 @@ pub fn finalize_session(
     *state.suppress_close_until.lock().unwrap() =
         Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     // 1) 锁内摘出会话与进程句柄，标记已上报，避免重复
-    let (session, position_sec, child) = {
+    let (session, position_sec, child, job) = {
         let mut player = state.player.lock().unwrap();
         let Some(session) = player.session.clone() else {
             return false;
@@ -179,9 +179,10 @@ pub fn finalize_session(
         }
         let position = final_position_sec.unwrap_or(player.state.position_sec);
         let child = player.child.take();
+        let job = player.job_handle.take();
         player.ipc_writer = None;
         player.mpv_hwnd = None;
-        (session, position, child)
+        (session, position, child, job)
     };
 
     // 2) 先发 ended 事件，前端可立即决定下一集（上报在后台不阻塞）
@@ -215,6 +216,7 @@ pub fn finalize_session(
         let _ = child.kill();
         let _ = child.wait();
     }
+    close_job_handle(job);
 
     // 5) 清会话（若期间已开始新播放，generation 不同则不动）
     {
@@ -236,6 +238,16 @@ pub fn finalize_session(
     true
 }
 
+/// 关闭 Job 句柄（子进程已退出后调用；提前关会杀掉 mpv+thumbfast）。
+fn close_job_handle(job: Option<isize>) {
+    #[cfg(windows)]
+    if let Some(job) = job {
+        win::close_job(job);
+    }
+    #[cfg(not(windows))]
+    let _ = job;
+}
+
 /// 手动停止（stop_player 命令 / 换集前 / 关窗）：先发 quit 让 mpv 优雅退出，
 /// 再走 finalize 上报。注意 finalize 会 kill 兜底。
 pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
@@ -254,13 +266,17 @@ pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
     };
     let Some(generation) = generation else {
         // 没有会话也可能残留子进程，清掉（不武装关窗拦截，避免吞真关窗）
-        let child = state.player.lock().unwrap().child.take();
+        let (child, job) = {
+            let mut player = state.player.lock().unwrap();
+            (player.child.take(), player.job_handle.take())
+        };
         if let Some(mut child) = child {
             *state.suppress_close_until.lock().unwrap() =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
             let _ = child.kill();
             let _ = child.wait();
         }
+        close_job_handle(job);
         return;
     };
     // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
@@ -317,6 +333,24 @@ pub fn physical_rect(rect: VideoRect, scale_factor: f64) -> (i32, i32, i32, i32)
     )
 }
 
+/// 物理 rect 钳制到主窗口客户区内（纯逻辑，可单测，0.5.6）。
+/// 全屏进出瞬间前端上报的是旧尺寸 rect（真机日志：client 已缩回
+/// 1280x800、css 仍 2544x1260），子窗口被 SetWindowPos 成远超父窗口
+/// 的尺寸，mpv VO 跟着 resize 到异常尺寸。钳制后最多贴满客户区，
+/// 前端下一拍上报正确 rect 即恢复。
+pub fn clamp_rect(
+    rect: (i32, i32, i32, i32),
+    client: Option<(i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = rect;
+    let Some((cw, ch)) = client.filter(|(cw, ch)| *cw > 0 && *ch > 0) else {
+        return (x.max(0), y.max(0), w.max(1), h.max(1));
+    };
+    let x = x.clamp(0, cw - 1);
+    let y = y.clamp(0, ch - 1);
+    (x, y, w.clamp(1, cw - x), h.clamp(1, ch - y))
+}
+
 /// 生效 scale 决策（纯逻辑，可单测）：reported = Tauri window.scale_factor()，
 /// dpi_scale = GetDpiForWindow(main_hwnd)/96（Windows 兜底校验）。
 /// 两者都有效时取 max：reported 低报（150% 屏上报 1.0）是视频被推上去
@@ -363,14 +397,20 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
         )
     };
     if changed {
-        let (px, py, pw, ph) = physical_rect(rect, effective_scale);
         #[cfg(windows)]
-        let client = main_hwnd
-            .and_then(win::client_size)
+        let client_size = main_hwnd.and_then(win::client_size);
+        #[cfg(not(windows))]
+        let client_size: Option<(i32, i32)> = None;
+        let raw = physical_rect(rect, effective_scale);
+        let (px, py, pw, ph) = clamp_rect(raw, client_size);
+        if (px, py, pw, ph) != raw {
+            util::log(&format!(
+                "[mpv] rect 超出客户区已钳制 raw={raw:?} clamped=({px},{py},{pw}x{ph}) client={client_size:?}（全屏切换瞬间旧 rect）"
+            ));
+        }
+        let client = client_size
             .map(|(w, h)| format!("{w}x{h}"))
             .unwrap_or_else(|| "-".to_string());
-        #[cfg(not(windows))]
-        let client = "-".to_string();
         util::log(&format!(
             "[mpv] set_video_rect css=({:.1},{:.1},{:.1}x{:.1}) scale_reported={:.3} scale_dpi={} scale_used={:.3} physical=({px},{py},{pw}x{ph}) client={client} standalone={standalone}",
             rect.x,
@@ -401,7 +441,7 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
             }),
         };
         if let Some(hwnd) = hwnd {
-            win::apply_rect(hwnd, rect, effective_scale);
+            win::apply_rect(hwnd, main_hwnd, rect, effective_scale);
         }
     }
     #[cfg(not(windows))]
@@ -798,6 +838,16 @@ pub fn start(
             }
         };
 
+        // Job Object 绑生命周期（0.5.6）：app 闪退/被杀时 mpv 与
+        // thumbfast 子进程一并回收；句柄随会话持有，finalize 时关闭。
+        #[cfg(windows)]
+        let job_handle = win::assign_job(&child);
+        #[cfg(not(windows))]
+        let job_handle: Option<isize> = None;
+        if job_handle.is_none() {
+            util::log("[mpv] Job Object 绑定失败，app 异常退出时可能残留 mpv/thumbfast 进程");
+        }
+
         // stderr/stdout 转发线程：逐行脱敏进 yiemby.log。stderr 另记录
         // HTTP 403/404（带 generation），end-file error 时靠它决定是否
         // 换下一种候选形态重试（0.2.3）。
@@ -879,6 +929,7 @@ pub fn start(
                         util::log(&format!("[mpv] mpv.log 尾部: {tail}"));
                     }
                 }
+                close_job_handle(job_handle);
                 continue;
             }
         };
@@ -889,6 +940,7 @@ pub fn start(
                 last_reason = format!("克隆 IPC 管道失败: {e}");
                 let _ = child.kill();
                 let _ = child.wait();
+                close_job_handle(job_handle);
                 continue;
             }
         };
@@ -911,6 +963,7 @@ pub fn start(
             player.session = Some(session);
             player.ipc_writer = Some(pipe);
             player.child = Some(child);
+            player.job_handle = job_handle;
             player.mpv_hwnd = None;
             player.main_hwnd = if embedded { Some(req.main_hwnd) } else { None };
             player.standalone = !embedded;
@@ -1057,7 +1110,7 @@ fn locate_child_loop(state: AppState, generation: u64) {
             if let Some(child) = win::find_mpv_child(main) {
                 state.player.lock().unwrap().mpv_hwnd = Some(child);
                 if let Some(rect) = rect {
-                    win::apply_rect(child, rect, scale);
+                    win::apply_rect(child, Some(main), rect, scale);
                 }
                 return;
             }
@@ -1387,9 +1440,45 @@ fn ipc_reader_loop(
                 .unwrap_or(false)
         };
         if still_current {
+            // 异常退出留证（0.5.6）：退出码 + mpv.log 尾部进 yiemby.log，
+            // 否则下次闪退还是只有「进程消失」四个字。
+            let exit_desc = {
+                let mut player = state.player.lock().unwrap();
+                match player.child.as_mut() {
+                    Some(child) => {
+                        let mut desc = "未知（进程句柄仍在）".to_string();
+                        for _ in 0..20 {
+                            match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    desc = format!(
+                                        "code={:?} (0x{:08X})",
+                                        status.code(),
+                                        status.code().unwrap_or(0) as u32
+                                    );
+                                    break;
+                                }
+                                Ok(None) => {
+                                    std::thread::sleep(std::time::Duration::from_millis(100))
+                                }
+                                Err(e) => {
+                                    desc = format!("try_wait 失败: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                        desc
+                    }
+                    None => "无子进程句柄".to_string(),
+                }
+            };
+            util::log(&format!("[mpv] 异常退出 generation={generation} {exit_desc}"));
+            let tail = util::log_tail_redacted(&state.config_dir.join("mpv.log"), 40, 6000);
+            if !tail.is_empty() {
+                util::log(&format!("[mpv] 异常退出 mpv.log 尾部: {tail}"));
+            }
             let _ = app.emit(
                 "player-error",
-                json!({ "message": "mpv 进程已退出" }),
+                json!({ "message": "播放内核异常退出，已停止播放（日志见数据目录 yiemby.log）" }),
             );
             finalize_session(&state, Some(&app), Some(generation), None, false);
         }
@@ -1503,8 +1592,76 @@ mod win {
         if ok == 0 { None } else { Some((rect.right - rect.left, rect.bottom - rect.top)) }
     }
 
-    pub fn apply_rect(mpv_hwnd: isize, rect: VideoRect, scale_factor: f64) {
-        let (x, y, width, height) = physical_rect(rect, scale_factor);
+    // ---- Job Object（0.5.6）：mpv + thumbfast 子进程绑 app 生命周期 ----
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInfo {
+        per_process_user_time: i64,
+        per_job_user_time: i64,
+        limit_flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInfo {
+        basic: BasicLimitInfo,
+        io: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Hwnd;
+        fn SetInformationJobObject(job: Hwnd, class: i32, info: *mut c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: Hwnd, process: Hwnd) -> i32;
+        fn CloseHandle(handle: Hwnd) -> i32;
+    }
+    /// 建 KILL_ON_JOB_CLOSE 的 Job 并把子进程塞进去；返回 job 句柄
+    /// （调用方必须持有到子进程退出后再 close_job，否则立即杀进程）。
+    /// app 崩溃/被杀时 OS 关句柄，mpv 与 thumbfast 子进程一并被杀，
+    /// 不留占着流连接的孤儿。失败返回 None（不拦播放）。
+    pub fn assign_job(child: &std::process::Child) -> Option<isize> {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = ExtendedLimitInfo::default();
+            info.basic.limit_flags = 0x0000_2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            // JobObjectExtendedLimitInformation = 9
+            if SetInformationJobObject(
+                job,
+                9,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<ExtendedLimitInfo>() as u32,
+            ) == 0
+            {
+                CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle() as Hwnd) == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(job as isize)
+        }
+    }
+    pub fn close_job(job: isize) {
+        unsafe { CloseHandle(job as Hwnd); }
+    }
+
+    pub fn apply_rect(mpv_hwnd: isize, main_hwnd: Option<isize>, rect: VideoRect, scale_factor: f64) {
+        let client = main_hwnd.and_then(client_size);
+        let (x, y, width, height) =
+            super::clamp_rect(physical_rect(rect, scale_factor), client);
         unsafe { let _ = SetWindowPos(mpv_hwnd as Hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
     }
 }
@@ -1546,6 +1703,18 @@ mod tests {
             launch_plan(0),
             vec![LaunchMode::StandaloneGpuNext, LaunchMode::StandaloneGpu]
         );
+    }
+
+    #[test]
+    fn clamp_rect_to_client() {
+        // 全屏退出瞬间旧 rect：client 已 1280x800，rect 还是 2544x1260
+        assert_eq!(clamp_rect((0, 58, 2544, 1260), Some((1280, 800))), (0, 58, 1280, 742));
+        // 正常 rect 不动
+        assert_eq!(clamp_rect((0, 58, 1280, 629), Some((1280, 800))), (0, 58, 1280, 629));
+        // 负坐标/零尺寸兜底；无 client 只做非负钳制
+        assert_eq!(clamp_rect((-5, -5, 0, 0), Some((1280, 800))), (0, 0, 1, 1));
+        assert_eq!(clamp_rect((0, 58, 2544, 1260), None), (0, 58, 2544, 1260));
+        assert_eq!(clamp_rect((2000, 900, 100, 100), Some((1280, 800))), (1279, 799, 1, 1));
     }
 
     #[test]

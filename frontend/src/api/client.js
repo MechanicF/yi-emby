@@ -58,6 +58,7 @@ export const api = {
   playerCmd: (cmd, value = null) => call('player_cmd', { cmd, value }),
   // 0.2.0 新增：播放截图，返回路径字符串或 { path }
   playerScreenshot: () => call('player_screenshot'),
+  requestClose: () => call('request_close'),
   // 0.5.5 thumbfast 时轴预览：time<0 清除，坐标 mpv 窗口物理像素
   playerThumb: (timeSec, x, y) => call('player_thumb', { timeSec, x, y }).catch(() => {}),
   stopPlayer: () => call('stop_player'),

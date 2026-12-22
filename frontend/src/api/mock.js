@@ -554,6 +554,7 @@ export const mock = {
     emitState()
   },
   async player_thumb() {},
+  async request_close() { return null },
   async player_screenshot() {
     await delay(160)
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
