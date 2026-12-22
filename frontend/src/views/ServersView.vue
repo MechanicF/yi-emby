@@ -18,12 +18,18 @@ async function refresh() {
 async function add() {
   const { name, address, username, password } = form.value
   if (!address.trim() || !username.trim()) { toast('请填写服务器地址和用户名', 'error'); return }
-  if (!/^https?:\/\//i.test(address.trim())) { toast('地址需以 http:// 或 https:// 开头', 'error'); return }
+  // 地址自动补齐：无协议时局域网补 http、公网补 https（与后端 normalize 一致）
+  let addr = address.trim().replace(/\/+$/, '')
+  if (!/^https?:\/\//i.test(addr)) {
+    const host = addr.split(/[/:]/)[0]
+    const lan = /^(localhost|127\.|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || host.endsWith('.local') || !host.includes('.')
+    addr = (lan ? 'http://' : 'https://') + addr
+  }
   adding.value = true
   try {
     const srv = await api.addServer({
       name: name.trim() || address.trim(),
-      address: address.trim().replace(/\/+$/, ''),
+      address: addr,
       username: username.trim(),
       password,
     })
