@@ -331,7 +331,7 @@ pub struct ImageUrls {
 impl EmbyClient {
     fn image_url(&self, item_id: &str, kind: &str, max_width: u32, tag: Option<&str>) -> String {
         let mut url = format!(
-            "{}/Items/{}/Images/{}?maxWidth={}&quality=90&api_key={}",
+            "{}/Items/{}/Images/{}?maxWidth={}&quality=85&api_key={}",
             self.base, item_id, kind, max_width, self.token
         );
         if let Some(tag) = tag {
@@ -353,16 +353,16 @@ impl EmbyClient {
 
         // 海报：优先自身 Primary；剧集单集没有时退到 SeriesPrimaryImageTag
         let poster = if primary_tag.is_some() || s(v, "Type").as_deref() != Some("Episode") {
-            Some(self.image_url(item_id, "Primary", 600, primary_tag.as_deref()))
+            Some(self.image_url(item_id, "Primary", 360, primary_tag.as_deref()))
         } else if let (Some(series_id), Some(tag)) = (s(v, "SeriesId"), s(v, "SeriesPrimaryImageTag"))
         {
-            Some(self.image_url(&series_id, "Primary", 600, Some(&tag)))
+            Some(self.image_url(&series_id, "Primary", 360, Some(&tag)))
         } else {
-            Some(self.image_url(item_id, "Primary", 600, None))
+            Some(self.image_url(item_id, "Primary", 360, None))
         };
         // 背景：优先自身 Backdrop，退到 ParentBackdrop
         let backdrop = if let Some(tag) = &backdrop_tag {
-            Some(self.image_url(item_id, "Backdrop", 1920, Some(tag)))
+            Some(self.image_url(item_id, "Backdrop", 1280, Some(tag)))
         } else if let (Some(parent_id), Some(tag)) = (
             s(v, "ParentBackdropItemId"),
             v.get("ParentBackdropImageTags")
@@ -371,7 +371,7 @@ impl EmbyClient {
                 .and_then(|x| x.as_str())
                 .map(|x| x.to_string()),
         ) {
-            Some(self.image_url(&parent_id, "Backdrop", 1920, Some(&tag)))
+            Some(self.image_url(&parent_id, "Backdrop", 1280, Some(&tag)))
         } else {
             None
         };
@@ -446,7 +446,7 @@ impl EmbyClient {
                     (s(ch, "ImageTag"), item_id.is_empty())
                 {
                     Some(format!(
-                        "{}/Items/{}/Images/Chapter/{}?maxWidth=640&quality=90&tag={}&api_key={}",
+                        "{}/Items/{}/Images/Chapter/{}?maxWidth=480&quality=85&tag={}&api_key={}",
                         self.base,
                         url_encode(&item_id),
                         idx,
@@ -531,7 +531,7 @@ impl EmbyClient {
                     poster_url: if person_id.is_empty() {
                         None
                     } else {
-                        Some(self.image_url(&person_id, "Primary", 300, tag.as_deref()))
+                        Some(self.image_url(&person_id, "Primary", 200, tag.as_deref()))
                     },
                 }
             })
@@ -2530,7 +2530,7 @@ mod tests {
         assert_eq!(chapters[0].start_sec, 0.0);
         assert_eq!(chapters[0].marker_type.as_deref(), Some("IntroStart"));
         let url0 = chapters[0].image_url.as_deref().unwrap();
-        assert!(url0.contains("/Items/m1/Images/Chapter/0?maxWidth=640&quality=90&tag=tag0&api_key="), "{url0}");
+        assert!(url0.contains("/Items/m1/Images/Chapter/0?maxWidth=480&quality=85&tag=tag0&api_key="), "{url0}");
         assert_eq!(chapters[1].start_sec, 754.0);
         // 无 ImageTag 不给图片 URL
         assert_eq!(chapters[1].image_url, None);

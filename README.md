@@ -29,10 +29,10 @@
   音轨与双字幕预选、季集列表、章节跳转。
 - **强劲播放**（内置 mpv）：直放优先，流地址自动适配不同服务器形态；
   音轨/主副双字幕切换、倍速、断点续播、进度回传 Emby、自动下一集与播放队列、
-  实时加载速率与缓冲显示、时轴缩略图（服务器提供 Trickplay 时）、
+  实时加载速率与缓冲显示、时轴缩略图（thumbfast 实时生成，不依赖服务器）、
   跳片头（有章节标记时）、一键截图。
-- **Anime4K 超分**：关 / 快速 / 高质量 / 自动四档，按分辨率与动画/真人智能适配，
-  播放中按 `A` 键随时切换。
+- **Anime4K 超分**：官方 v4 模式 A/B/C 与 A+A/B+B/C+A，各 Fast/HQ 两档，
+  Restore/增强（Darken+Thin）开关，手动选择会被记住；播放中按 `A` 键循环切换。
 - **DuckLog 观看记录**：设置里点登录完成授权，播放进度自动同步到 DuckLog。
 - **弹幕**：按片名与集数自动匹配弹幕，透明度/字号/速度可调；
   可在设置中填写自定义弹幕接口地址（弹弹play 兼容协议）。
@@ -97,6 +97,12 @@ Anime4K shaders 已随仓提供（MIT，见 THIRD-PARTY.md）。
 - [Tauri](https://tauri.app/) / [Vue](https://vuejs.org/) — 应用框架与界面
 - [DuckLog](https://ducklog.feifeiduck.cn) — 观看记录同步
 - 思源字体（Noto Sans/Serif SC，SIL OFL）
+- [thumbfast](https://github.com/po5/thumbfast)（MPL-2.0）— 时轴缩略图
+- [Danmaku](https://github.com/weizhenye/Danmaku)（MIT）— 弹幕渲染引擎
+- [lru-cache](https://github.com/isaacs/node-lru-cache)（BlueOak-1.0.0）— 海报图片缓存
+- Tauri 官方插件 single-instance / dialog / notification / updater（MIT/Apache-2.0）
+
+第三方组件与许可证详见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
 ## 许可证
 

@@ -1,20 +1,20 @@
 <script setup>
-import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, defineAsyncComponent } from 'vue'
 import { api } from './api/client.js'
 import { store, navigate, toast } from './store.js'
 import { prefersReducedMotion } from './utils/color.js'
 import TopBar from './components/TopBar.vue'
 import WindowControls from './components/WindowControls.vue'
 import HomeView from './views/HomeView.vue'
-import LibraryView from './views/LibraryView.vue'
-import CategoriesView from './views/CategoriesView.vue'
-import SearchView from './views/SearchView.vue'
-import FavoritesView from './views/FavoritesView.vue'
-import ContinueView from './views/ContinueView.vue'
-import DetailView from './views/DetailView.vue'
-import PlayerView from './views/PlayerView.vue'
+const LibraryView = defineAsyncComponent(() => import('./views/LibraryView.vue'))
+const CategoriesView = defineAsyncComponent(() => import('./views/CategoriesView.vue'))
+const SearchView = defineAsyncComponent(() => import('./views/SearchView.vue'))
+const FavoritesView = defineAsyncComponent(() => import('./views/FavoritesView.vue'))
+const ContinueView = defineAsyncComponent(() => import('./views/ContinueView.vue'))
+const DetailView = defineAsyncComponent(() => import('./views/DetailView.vue'))
+const PlayerView = defineAsyncComponent(() => import('./views/PlayerView.vue'))
 import ServersView from './views/ServersView.vue'
-import SettingsView from './views/SettingsView.vue'
+const SettingsView = defineAsyncComponent(() => import('./views/SettingsView.vue'))
 
 const booting = ref(true)
 const route = computed(() => store.route)
@@ -70,6 +70,13 @@ onMounted(async () => {
     setTimeout(async () => {
       try {
         const u = await api.checkUpdate()
+        if (u) {
+          try {
+            const n = await import('@tauri-apps/plugin-notification')
+            if (!(await n.isPermissionGranted())) await n.requestPermission()
+            n.sendNotification({ title: '壹Emby 有新版本', body: `版本 ${u.version} 可用` })
+          } catch { /* 静默 */ }
+        }
         if (u && window.confirm(`壹Emby 有新版本 ${u.version}，现在下载安装并重启吗？`)) {
           toast('正在下载更新…')
           await api.installUpdate()
@@ -237,7 +244,7 @@ watch(() => effectiveRoute.value.name, async (name) => {
     </main>
   </div>
 
-  <img ref="flyEl" class="shared-fly" alt="" aria-hidden="true" />
+  <img decoding="async" ref="flyEl" class="shared-fly" alt="" aria-hidden="true" />
 
   <transition-group name="toast" tag="div" class="toast-stack" aria-live="polite">
     <div

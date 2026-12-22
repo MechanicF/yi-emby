@@ -15,6 +15,7 @@
   font-family: "Noto Sans SC";
   src: url("./assets/fonts/NotoSansSC-subset.woff2") format("woff2");
   font-weight: 400 700;
+  font-display: swap;
   font-style: normal;
   font-display: swap;
 }
@@ -238,6 +239,7 @@ img { display: block; }
 .btn.primary {
   background: var(--accent); border-color: var(--accent); color: var(--on-accent);
   font-weight: 600;
+  font-display: swap;
 }
 .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn.big { min-height: 44px; padding: 10px 26px; font-size: 14.5px; border-radius: 10px; }
@@ -500,7 +502,7 @@ input[type="range"] { accent-color: var(--accent); min-height: 28px; }
   display: grid; gap: 20px 16px;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
 }
-.grid .poster-card { width: auto; }
+.grid .poster-card { width: auto; content-visibility: auto; contain-intrinsic-size: auto 320px; }
 
 .poster-card { width: 158px; flex: 0 0 auto; cursor: pointer; scroll-snap-align: start; border-radius: 10px; }
 .poster-card.wide { width: 302px; }

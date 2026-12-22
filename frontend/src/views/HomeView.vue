@@ -277,7 +277,7 @@ function readHomeCache() {
 function writeHomeCache(data) {
   const serverId = activeServer()?.id
   if (!serverId || !data) return
-  store.homeCache = { serverId, data }
+  store.homeCache = { serverId, data, at: Date.now() }
 }
 
 function applyHome(data, { keepHero = false, anchor = true } = {}) {
@@ -315,6 +315,12 @@ async function load() {
   const epoch = store.homeEpoch
   error.value = ''
   const cached = readHomeCache()
+  // 0.5.5 请求合并：60s 内回首页直接用缓存，不重复打五请求
+  if (cached && store.homeCache?.at && Date.now() - store.homeCache.at < 60_000) {
+    applyHome(cached)
+    loading.value = false
+    return
+  }
   if (cached) {
     // 已缓存内容先显示，后台刷新（不闪骨架屏）
     applyHome(cached)
@@ -458,7 +464,7 @@ const isEmpty = computed(() =>
         @pointerdown="onHeroPointerDown" @pointerup="onHeroPointerUp"
       >
         <div class="hero-imgs">
-          <img
+          <img decoding="async"
             v-for="(h, i) in heroItems" :key="h.id" class="bg"
             :class="{ on: i === heroIdx }" :src="h.backdrop_url" alt=""
             :loading="i === 0 ? 'eager' : 'lazy'"
@@ -498,7 +504,7 @@ const isEmpty = computed(() =>
             :aria-label="`切换到 ${item.series_name || item.name}`"
             @click="heroGo(idx)"
           >
-            <img
+            <img decoding="async"
               v-if="item.poster_url || item.backdrop_url"
               :src="item.poster_url || item.backdrop_url" alt="" loading="lazy"
             />
@@ -593,7 +599,7 @@ const isEmpty = computed(() =>
                 @keydown.enter.prevent="openItem(card.item)"
                 @keydown.space.prevent="openItem(card.item)"
               >
-                <img
+                <img decoding="async"
                   v-if="card.item.backdrop_url || card.item.poster_url"
                   :src="card.item.backdrop_url || card.item.poster_url"
                   :alt="card.item.name" loading="lazy"
@@ -638,7 +644,7 @@ const isEmpty = computed(() =>
               @keydown.space.prevent="openItem(v)"
             >
               <div class="poster">
-                <img v-if="v.backdrop_url || v.poster_url" :src="v.backdrop_url || v.poster_url" :alt="v.name" loading="lazy" />
+                <img decoding="async" v-if="v.backdrop_url || v.poster_url" :src="v.backdrop_url || v.poster_url" :alt="v.name" loading="lazy" />
                 <div
                   v-else class="poster-ph poster-empty"
                   :style="{ '--ph-hue': placeholderHue(v.name) }"

@@ -16,7 +16,17 @@ use state::{AppState, PlayerShared};
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // single-instance 必须第一个注册：第二实例直接唤起已有窗口后退出
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -108,6 +118,7 @@ pub fn run() {
             commands::play,
             commands::player_cmd,
             commands::player_screenshot,
+            commands::player_thumb,
             commands::stop_player,
             commands::set_video_rect,
             commands::get_settings,

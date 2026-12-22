@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api } from '../api/client.js'
 import { goBack, toast, store } from '../store.js'
 import WindowControls from '../components/WindowControls.vue'
+import Danmaku from 'danmaku/dist/esm/danmaku.dom.js'
 import {
   fmtClock, episodeShort, epTitle, displayTitle,
   trackLabel, trackShort, ANIME4K_OPTIONS, anime4kLabelOf,
@@ -330,9 +331,30 @@ function setAnime4k(v) {
   toast(`Anime4K：${anime4kLabelOf(v)}`); pokeUi()
 }
 function cycleAnime4k() {
-  const order = ['off', 'fast', 'hq']
-  const idx = order.indexOf(anime4kState.value)
-  setAnime4k(idx < 0 ? 'fast' : order[(idx + 1) % order.length])
+  const order = ANIME4K_OPTIONS.map((a) => a.v)
+  const cur = anime4kState.value === 'fast' ? 'a-fast'
+    : anime4kState.value === 'hq' ? 'a-hq' : anime4kState.value
+  const idx = order.indexOf(cur)
+  setAnime4k(order[(idx + 1) % order.length])
+}
+const a4kRestore = ref(true)
+const a4kEnhance = ref(false)
+watch(() => store.settings, (s) => {
+  if (!s) return
+  a4kRestore.value = s.anime4k_restore !== false
+  a4kEnhance.value = !!s.anime4k_enhance
+}, { immediate: true })
+function toggleA4kOpt(kind) {
+  if (kind === 'restore') {
+    a4kRestore.value = !a4kRestore.value
+    cmd('anime4k_restore', a4kRestore.value)
+    toast(`Anime4K Restore：${a4kRestore.value ? '开' : '关'}`)
+  } else {
+    a4kEnhance.value = !a4kEnhance.value
+    cmd('anime4k_enhance', a4kEnhance.value)
+    toast(`Anime4K 增强（Darken+Thin）：${a4kEnhance.value ? '开' : '关'}`)
+  }
+  pokeUi()
 }
 function toggleMenu(name) { openMenu.value = openMenu.value === name ? null : name; pokeUi() }
 
@@ -428,11 +450,28 @@ function seekRatio(e) {
   const r = seekEl.value.getBoundingClientRect()
   return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))
 }
+let thumbLastSent = 0
+function sendThumb(e) {
+  // thumbfast（0.5.5）：mpv 内 overlay 渲染预览图，坐标换算到
+  // mpv 窗口物理像素；节流 80ms 防 IPC 刷屏。失败静默只剩时间气泡。
+  if (api.isMock || !videoArea.value || hoverTime.value == null) return
+  const now = performance.now()
+  if (now - thumbLastSent < 80) return
+  thumbLastSent = now
+  const vr = videoArea.value.getBoundingClientRect()
+  const dpr = window.devicePixelRatio || 1
+  const thumbW = 320; const thumbH = 180
+  const x = Math.round(Math.min(Math.max((e.clientX - vr.left) * dpr - thumbW / 2, 0),
+    Math.max(vr.width * dpr - thumbW, 0)))
+  const y = Math.round(Math.max(vr.height * dpr - thumbH - 12, 0))
+  api.playerThumb(hoverTime.value, x, y)
+}
 function onSeekMove(e) {
   const ratio = seekRatio(e)
   hoverPct.value = ratio * 100
   hoverTime.value = ratio * (duration.value || 0)
   if (dragging) scrubbing.value = hoverTime.value
+  sendThumb(e)
   pokeUi()
 }
 function onSeekDown(e) {
@@ -452,6 +491,7 @@ function onSeekUp(e) {
 }
 function onSeekLeave() {
   if (!dragging) hoverTime.value = null
+  api.playerThumb(-1, 0, 0)
 }
 // 进度条键盘 seek：←/→ 10s（Shift 30s）、↑/↓ 音量、Home/End、PgUp/PgDn 60s
 function onSeekKey(e) {
@@ -506,9 +546,9 @@ watch(currentSheet, (sheet) => {
   img.src = tp.tile_url_template.replaceAll('{index}', String(sheet))
 })
 const previewHasImg = computed(() =>
-  (trickplay.value?.kind === 'tiles' && currentSheet.value != null &&
+  api.isMock && ((trickplay.value?.kind === 'tiles' && currentSheet.value != null &&
     sheetState.value[currentSheet.value] === true && !!tilePreviewStyle.value) ||
-  (trickplay.value?.kind === 'bif' && !!bifPreviewUrl.value))
+  (trickplay.value?.kind === 'bif' && !!bifPreviewUrl.value)))
 
 // tiles 预览：按 interval 算帧号，background-position 切格
 const tilePreviewStyle = computed(() => {
@@ -618,25 +658,33 @@ const danmuSettings = computed(() => {
 })
 const danmuOn = ref(true)
 let danmuOnTouched = false // 用户在播放页手动切换后，不再被 settings 迟到加载覆盖
-watch(() => store.settings?.danmu_enabled, (v) => {
-  if (danmuOnTouched || v == null) return
-  danmuOn.value = !!v
-  if (!danmuOn.value) activeDanmu.value = []
-}, { immediate: true })
-
 const danmuStatus = ref('idle') // idle | loading | ok | none | error
 const danmuCount = ref(0)
-const activeDanmu = ref([])
-const danmuSize = ref({ w: 1280, h: 720 })
+const danmuLayerEl = ref(null)
 let danmuList = [] // 已排序 [{time_sec,text,color,mode}]，非响应式
-let danmuNextIdx = 0
 let danmuClock = position.value // 媒体时钟（秒），rAF 推进、player-state 校准
 let danmuSeq = 0
 let danmuNoticeShown = false
-let danmuKeySeq = 0
-let laneFreeAt = [] // 滚动轨道：该轨尾部完全入屏的媒体时刻
-let topFreeAt = []
-let bottomFreeAt = []
+let danmaku = null // weizhenye/Danmaku 实例（MIT，见 THIRD-PARTY.md）
+
+// Danmaku 库的 media 模式需要 HTMLMediaElement；我们的画面在 mpv
+// 子窗口里，没有 <video>。用假 media 垫片把 mpv 时钟喂给它：
+// currentTime/paused/playbackRate getter + play/pause/seeking 事件，
+// 轨道分配/防重叠/暂停/seek 重排全由库负责（替换 0.4.0 自研渲染）。
+class FakeMedia extends EventTarget {
+  get currentTime() { return danmuClock }
+  get paused() { return !danmuOn.value || paused.value || buffering.value || !!error.value }
+  get playbackRate() { return speed.value || 1 }
+}
+const fakeMedia = new FakeMedia()
+function danmuSyncEvent() {
+  fakeMedia.dispatchEvent(new Event(fakeMedia.paused ? 'pause' : 'play'))
+}
+watch([paused, buffering, error, danmuOn], danmuSyncEvent)
+watch(() => store.settings?.danmu_enabled, (v) => {
+  if (danmuOnTouched || v == null) return
+  danmuOn.value = !!v
+}, { immediate: true })
 
 const danmuChipTitle = computed(() => {
   if (!danmuOn.value) return '弹幕已关，点击开启'
@@ -649,29 +697,58 @@ const danmuChipTitle = computed(() => {
   }[danmuStatus.value]
 })
 
+function danmuColor(c) {
+  if (typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c)) return c
+  const n = Number(c)
+  if (Number.isFinite(n) && n > 0) return `#${(n & 0xffffff).toString(16).padStart(6, '0')}`
+  return '#ffffff'
+}
+
+function destroyDanmaku() {
+  if (danmaku) { try { danmaku.destroy() } catch { /* noop */ } danmaku = null }
+}
+
+function buildDanmaku() {
+  destroyDanmaku()
+  if (!danmuLayerEl.value || !danmuList.length) return
+  const { fontSize, speed: speedSetting } = danmuSettings.value
+  danmaku = new Danmaku({
+    container: danmuLayerEl.value,
+    media: fakeMedia,
+    comments: danmuList.map((c) => ({
+      text: String(c.text).replace(/\s+/g, ' ').slice(0, 120),
+      mode: c.mode === 4 ? 'bottom' : c.mode === 5 ? 'top' : 'rtl',
+      time: c.time_sec,
+      style: {
+        fontSize: `${fontSize}px`,
+        color: danmuColor(c.color),
+        textShadow: '1px 0 2px rgba(0,0,0,.9),-1px 0 2px rgba(0,0,0,.9),0 1px 2px rgba(0,0,0,.9),0 -1px 2px rgba(0,0,0,.9)',
+      },
+    })),
+    speed: 144 * speedSetting,
+  })
+  if (!danmuOn.value) danmaku.hide()
+  danmuSyncEvent()
+}
+// 字号/速度设置变化时重建（播放中改设置即时生效）
+watch(() => [danmuSettings.value.fontSize, danmuSettings.value.speed], () => {
+  if (danmuList.length) buildDanmaku()
+})
+
 function clearDanmu(atSec = 0) {
   danmuSeq++
   danmuList = []
-  danmuNextIdx = 0
   danmuCount.value = 0
   danmuStatus.value = 'idle'
-  activeDanmu.value = []
-  laneFreeAt = []; topFreeAt = []; bottomFreeAt = []
+  destroyDanmaku()
   danmuClock = atSec
 }
 
-// seek 后重排：清屏 + 指针二分到目标时刻，轨道占用全部释放
+// seek 后重排：时钟跳变 + seeking 事件，库自己清屏重排
 function resetDanmuClock(t) {
   danmuClock = t
-  activeDanmu.value = []
-  laneFreeAt = []; topFreeAt = []; bottomFreeAt = []
-  let lo = 0, hi = danmuList.length
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1
-    if (danmuList[mid].time_sec < t) lo = mid + 1
-    else hi = mid
-  }
-  danmuNextIdx = lo
+  fakeMedia.dispatchEvent(new Event('seeking'))
+  danmuSyncEvent()
 }
 
 async function loadDanmu(item) {
@@ -692,7 +769,9 @@ async function loadDanmu(item) {
       .sort((a, b) => a.time_sec - b.time_sec)
     danmuCount.value = danmuList.length
     danmuStatus.value = danmuList.length ? 'ok' : 'none'
-    resetDanmuClock(danmuClock)
+    await nextTick()
+    if (seq !== danmuSeq || disposed) return
+    buildDanmaku()
   } catch (e) {
     if (seq !== danmuSeq || disposed) return
     // 匹配失败静默：只 console，整场最多一次小提示，不刷屏
@@ -709,12 +788,14 @@ function toggleDanmu() {
   danmuOnTouched = true
   danmuOn.value = !danmuOn.value
   if (!danmuOn.value) {
-    danmuSeq++ // 在途匹配作废
-    activeDanmu.value = []
-    if (danmuStatus.value === 'loading') danmuStatus.value = 'idle'
-  } else if (danmuStatus.value !== 'ok' && danmuStatus.value !== 'loading') {
-    loadDanmu(current.value)
+    danmaku?.hide()
+  } else {
+    danmaku?.show()
+    if (danmuStatus.value !== 'ok' && danmuStatus.value !== 'loading') {
+      loadDanmu(current.value)
+    }
   }
+  danmuSyncEvent()
   // 持久化到 settings（与设置页同一字段）；失败不打扰播放
   if (store.settings) {
     store.settings = { ...store.settings, danmu_enabled: danmuOn.value }
@@ -723,59 +804,8 @@ function toggleDanmu() {
   pokeUi()
 }
 
-function danmuColor(c) {
-  if (typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c)) return c
-  const n = Number(c)
-  if (Number.isFinite(n) && n > 0) return `#${(n & 0xffffff).toString(16).padStart(6, '0')}`
-  return '#ffffff'
-}
-function estimateTextWidth(text, fontSize) {
-  let w = 8
-  for (const ch of text) w += ch.codePointAt(0) > 0xff ? fontSize : fontSize * 0.55
-  return w
-}
-
-function emitDanmu(c) {
-  if (activeDanmu.value.length >= 90) return
-  const { fontSize, speed: speedSetting } = danmuSettings.value
-  const { w: W, h: H } = danmuSize.value
-  const lineH = fontSize * 1.4
-  const text = String(c.text).replace(/\s+/g, ' ').slice(0, 120)
-  const base = {
-    key: ++danmuKeySeq, text, color: danmuColor(c.color),
-    mode: c.mode, start: danmuClock, x: W,
-  }
-  if (c.mode === 4 || c.mode === 5) {
-    // 底部(4)/顶部(5)居中固定，独立轨道池防重叠
-    const pool = c.mode === 5 ? topFreeAt : bottomFreeAt
-    const lanes = Math.max(2, Math.min(6, Math.floor((H * 0.3) / lineH)))
-    let lane = -1
-    for (let i = 0; i < lanes; i++) if ((pool[i] ?? 0) <= danmuClock) { lane = i; break }
-    if (lane < 0) return // 轨道全忙：丢弃保不重叠
-    const dur = 4.5
-    pool[lane] = danmuClock + dur
-    activeDanmu.value.push({
-      ...base, dur, centered: true,
-      topPx: c.mode === 5 ? 10 + lane * lineH : null,
-      bottomPx: c.mode === 4 ? 12 + lane * lineH : null,
-    })
-    return
-  }
-  // 滚动弹幕（mode 1 及其它）：轨道分配，尾部入屏前该轨不接新弹幕
-  const lanes = Math.max(3, Math.min(14, Math.floor((H * 0.72) / lineH)))
-  let lane = -1
-  for (let i = 0; i < lanes; i++) if ((laneFreeAt[i] ?? 0) <= danmuClock) { lane = i; break }
-  if (lane < 0) return
-  const width = estimateTextWidth(text, fontSize)
-  const dur = 8 / speedSetting // 媒体秒；倍速播放时随媒体时钟同步加速
-  laneFreeAt[lane] = danmuClock + ((width + 28) / (W + width)) * dur
-  activeDanmu.value.push({
-    ...base, dur, width, centered: false, topPx: 10 + lane * lineH, bottomPx: null,
-  })
-}
-
-// rAF 驱动：媒体时钟推进（暂停/缓冲冻结，seek 由 resetDanmuClock 重排），
-// 位置按时钟算而非 CSS animation，暂停/倍速/seek 天然同步。
+// rAF 推进媒体时钟（暂停/缓冲冻结，seek 由 resetDanmuClock 重排），
+// Danmaku 库读 fakeMedia.currentTime 渲染，天然同步倍速。
 let danmuRaf = 0
 let danmuLastTs = 0
 function danmuFrame(ts) {
@@ -784,21 +814,6 @@ function danmuFrame(ts) {
   danmuLastTs = ts
   if (!danmuOn.value || paused.value || buffering.value || error.value) return
   danmuClock += dt * speed.value
-  // 发射到期弹幕（迟到 >1.2s 的直接跳过，如长时间卡帧后）
-  while (danmuNextIdx < danmuList.length && danmuList[danmuNextIdx].time_sec <= danmuClock) {
-    const c = danmuList[danmuNextIdx++]
-    if (danmuClock - c.time_sec <= 1.2) emitDanmu(c)
-  }
-  if (!activeDanmu.value.length) return
-  const W = danmuSize.value.w
-  const alive = []
-  for (const d of activeDanmu.value) {
-    const p = (danmuClock - d.start) / d.dur
-    if (p >= 1) continue
-    if (!d.centered) d.x = W - p * (W + d.width)
-    alive.push(d)
-  }
-  activeDanmu.value = alive
 }
 
 const menuEl = ref(null)
@@ -824,12 +839,10 @@ onMounted(async () => {
   if (videoArea.value && 'ResizeObserver' in window) {
     resizeObserver = new ResizeObserver(() => {
       reportRect()
-      const r = videoArea.value?.getBoundingClientRect()
-      if (r) danmuSize.value = { w: r.width, h: r.height }
+      danmaku?.resize()
     })
     resizeObserver.observe(videoArea.value)
-    const r = videoArea.value.getBoundingClientRect()
-    danmuSize.value = { w: r.width, h: r.height }
+    danmaku?.resize()
   }
   danmuRaf = requestAnimationFrame(danmuFrame)
   unlisteners.push(await api.on('player-state', ({ payload }) => {
@@ -881,6 +894,8 @@ onBeforeUnmount(() => {
   clearTimeout(hideTimer)
   clearTimeout(resizeTrailTimer)
   cancelAnimationFrame(danmuRaf)
+  destroyDanmaku()
+  api.playerThumb(-1, 0, 0)
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onWindowResize)
   document.removeEventListener('fullscreenchange', reportRectBurst)
@@ -910,7 +925,7 @@ onBeforeUnmount(() => {
         @wheel.prevent="setVolume(volume + (Math.sign(-$event.deltaY) * 5))"
       >
         <div v-if="api.isMock" class="mock-stage">
-          <img
+          <img decoding="async"
             v-if="current.backdrop_url || current.poster_url" class="mock-bg"
             :src="current.backdrop_url || current.poster_url" alt=""
           />
@@ -921,22 +936,11 @@ onBeforeUnmount(() => {
             <button v-if="paused" class="big-play" aria-label="播放" @click.stop="togglePause">▶</button>
           </div>
         </div>
-        <!-- 弹幕层：video-area 内 absolute，pointer-events none 不挡点击/滚轮 -->
+        <!-- 弹幕层：Danmaku 库渲染进此容器，pointer-events none 不挡点击/滚轮 -->
         <div
-          v-if="danmuOn" class="danmu-layer" aria-hidden="true"
-          :style="{ opacity: danmuSettings.opacity, fontSize: danmuSettings.fontSize + 'px' }"
-        >
-          <div
-            v-for="d in activeDanmu" :key="d.key" class="danmu-item"
-            :class="{ centered: d.centered }"
-            :style="{
-              color: d.color,
-              top: d.topPx != null ? d.topPx + 'px' : undefined,
-              bottom: d.bottomPx != null ? d.bottomPx + 'px' : undefined,
-              transform: d.centered ? 'translateX(-50%)' : `translate3d(${d.x}px, 0, 0)`,
-            }"
-          >{{ d.text }}</div>
-        </div>
+          ref="danmuLayerEl" class="danmu-layer" aria-hidden="true"
+          :style="{ opacity: danmuSettings.opacity }"
+        />
         <div v-if="buffering && !error" class="buffering">
           <div>
             <div class="spinner" />
@@ -974,7 +978,7 @@ onBeforeUnmount(() => {
               @click="i !== currentIndex && playAt(i)"
             >
               <span class="q-thumb">
-                <img v-if="ep.poster_url || ep.backdrop_url" :src="ep.poster_url || ep.backdrop_url" alt="" loading="lazy" />
+                <img decoding="async" v-if="ep.poster_url || ep.backdrop_url" :src="ep.poster_url || ep.backdrop_url" alt="" loading="lazy" />
                 <span
                   v-else class="poster-empty"
                   :style="{ '--ph-hue': placeholderHue(ep.series_name || ep.name) }"
@@ -1014,7 +1018,7 @@ onBeforeUnmount(() => {
             v-if="previewHasImg && trickplay.kind === 'tiles'"
             class="trick-img" :style="tilePreviewStyle"
           />
-          <img
+          <img decoding="async"
             v-else-if="previewHasImg && trickplay.kind === 'bif'"
             class="trick-img" :src="bifPreviewUrl" alt=""
             :style="{ aspectRatio: previewAspect }"
@@ -1114,6 +1118,12 @@ onBeforeUnmount(() => {
             :class="{ on: anime4kState === a.v }" :aria-pressed="anime4kState === a.v"
             @click="setAnime4k(a.v)"
           >{{ a.label }}<small>{{ a.desc }}</small></button>
+          <button :class="{ on: a4kRestore }" :aria-pressed="a4kRestore" @click="toggleA4kOpt('restore')">
+            Restore {{ a4kRestore ? '开' : '关' }}<small>线条修复步</small>
+          </button>
+          <button :class="{ on: a4kEnhance }" :aria-pressed="a4kEnhance" @click="toggleA4kOpt('enhance')">
+            增强 {{ a4kEnhance ? '开' : '关' }}<small>Darken+Thin</small>
+          </button>
         </template>
         <template v-else-if="openMenu === 'speed'">
           <span class="ms-title">播放速度</span>
@@ -1216,12 +1226,5 @@ onBeforeUnmount(() => {
   overflow: hidden; pointer-events: none;
   font-weight: 600; line-height: 1.4;
 }
-.danmu-item {
-  position: absolute; left: 0; white-space: nowrap;
-  will-change: transform;
-  text-shadow:
-    1px 0 2px rgba(0, 0, 0, 0.9), -1px 0 2px rgba(0, 0, 0, 0.9),
-    0 1px 2px rgba(0, 0, 0, 0.9), 0 -1px 2px rgba(0, 0, 0, 0.9);
-}
-.danmu-item.centered { left: 50%; }
+.danmu-layer > div { font-weight: 600; line-height: 1.4; }
 </style>

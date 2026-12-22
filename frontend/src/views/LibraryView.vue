@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api/client.js'
 import { store, navigate, toast } from '../store.js'
 import { resetAccent } from '../utils/color.js'
@@ -29,6 +29,37 @@ const error = ref('')
 const sentinel = ref(null)
 let observer = null
 let generation = 0
+// 虚拟滚动（0.5.5）：只渲染视口附近行，上下 spacer 撑高。
+// 行高按列宽估算（海报 2:3 + 元信息 ~64 + gap 20），overscan 3 行。
+const gridEl = ref(null)
+const scrollTop = ref(0)
+const viewportH = ref(900)
+const gridW = ref(1200)
+let scrollEl = null
+let resizeObs = null
+const cols = computed(() => Math.max(1, Math.floor((gridW.value + 16) / 166)))
+const rowH = computed(() => {
+  const cardW = (gridW.value - (cols.value - 1) * 16) / cols.value
+  return cardW * 1.5 + 84
+})
+const totalRows = computed(() => Math.ceil(items.value.length / cols.value))
+const startRow = computed(() =>
+  Math.max(0, Math.floor(scrollTop.value / rowH.value) - 3))
+const endRow = computed(() =>
+  Math.min(totalRows.value,
+    Math.ceil((scrollTop.value + viewportH.value) / rowH.value) + 3))
+const visibleItems = computed(() =>
+  items.value.slice(startRow.value * cols.value, endRow.value * cols.value))
+const topSpacer = computed(() => startRow.value * rowH.value)
+const bottomSpacer = computed(() =>
+  Math.max(0, (totalRows.value - endRow.value) * rowH.value))
+function onScroll() {
+  if (!scrollEl || !gridEl.value) return
+  const gr = gridEl.value.getBoundingClientRect()
+  const sr = scrollEl.getBoundingClientRect()
+  scrollTop.value = Math.max(0, sr.top - gr.top + topSpacer.value)
+  viewportH.value = scrollEl.clientHeight
+}
 
 async function load(reset) {
   const gen = ++generation
@@ -64,6 +95,15 @@ watch(sort, () => load(true))
 
 onMounted(() => {
   resetAccent()
+  scrollEl = document.querySelector('.main')
+  scrollEl?.addEventListener('scroll', onScroll, { passive: true })
+  if ('ResizeObserver' in window) {
+    resizeObs = new ResizeObserver(() => {
+      gridW.value = gridEl.value?.clientWidth || gridW.value
+      onScroll()
+    })
+    if (gridEl.value) resizeObs.observe(gridEl.value)
+  }
   observer = new IntersectionObserver((entries) => {
     if (entries[0].isIntersecting && !loading.value && !loadingMore.value && items.value.length < total.value) {
       load(false)
@@ -73,11 +113,19 @@ onMounted(() => {
 })
 // The sentinel node is recreated whenever the loading state flips
 // (sort change / reload), so re-observe the fresh node each time.
+watch(gridEl, (el, old) => {
+  if (old) resizeObs?.unobserve(old)
+  if (el) { resizeObs?.observe(el); gridW.value = el.clientWidth || gridW.value; onScroll() }
+})
 watch(sentinel, (el, old) => {
   if (old) observer?.unobserve(old)
   if (el) observer?.observe(el)
 })
-onBeforeUnmount(() => observer?.disconnect())
+onBeforeUnmount(() => {
+  observer?.disconnect()
+  resizeObs?.disconnect()
+  scrollEl?.removeEventListener('scroll', onScroll)
+})
 </script>
 
 <template>
@@ -107,11 +155,15 @@ onBeforeUnmount(() => observer?.disconnect())
         v-else-if="!items.length" title="这个媒体库是空的"
         desc="等服务器扫描完成后回来看看。"
       />
-      <div v-else class="grid">
-        <PosterCard
-          v-for="(it, i) in items" :key="it.id" :item="it"
-          :index="Math.min(i, 18)" @open="openItem"
-        />
+      <div v-else ref="gridEl">
+        <div :style="{ height: topSpacer + 'px' }" aria-hidden="true" />
+        <div class="grid">
+          <PosterCard
+            v-for="(it, i) in visibleItems" :key="it.id" :item="it"
+            :index="Math.min(i, 18)" @open="openItem"
+          />
+        </div>
+        <div :style="{ height: bottomSpacer + 'px' }" aria-hidden="true" />
       </div>
       <div ref="sentinel" style="height:8px" />
       <div v-if="loadingMore" class="spinner" style="margin:36px auto" />

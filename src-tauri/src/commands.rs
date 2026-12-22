@@ -522,18 +522,22 @@ pub async fn play(
             duration_sec = item.runtime_min.unwrap_or(0) as f64 * 60.0;
         }
 
-        let (settings_default, cache_mb) = {
+        let (settings_default, cache_mb, a4k_restore, a4k_enhance) = {
             let cfg = st.config.lock().unwrap();
             (
                 cfg.settings.anime4k_default.clone(),
                 cfg.settings.cache_mb,
+                cfg.settings.anime4k_restore,
+                cfg.settings.anime4k_enhance,
             )
         };
         let anime4k_mode = anime4k::resolve_mode(&anime4k, is_anime, &settings_default);
-        let glsl_arg = anime4k::build_glsl_shaders_arg(
+        let glsl_arg = anime4k::build_glsl_shaders_arg_opts(
             &anime4k_mode,
             video_width,
             st.resource_dir.as_deref(),
+            a4k_restore,
+            a4k_enhance,
         );
 
         let generation = {
@@ -796,21 +800,40 @@ pub async fn player_cmd(
                     mpv::set_property(&st, "secondary-sid", json!(index))?;
                 }
             }
-            "anime4k" => {
-                // 播放中热切换：重算链并 IPC set glsl-shaders（空字符串=清除）
-                let mode = value
-                    .as_str()
-                    .ok_or("anime4k 需要 \"off\"|\"fast\"|\"hq\"")?
-                    .trim()
-                    .to_ascii_lowercase();
-                if !matches!(mode.as_str(), "off" | "fast" | "hq") {
-                    return Err(format!("未知 Anime4K 档位: {mode}"));
+            "anime4k" | "anime4k_restore" | "anime4k_enhance" => {
+                // 播放中热切换模式/Restore/增强：重算链 IPC set glsl-shaders；
+                // 手动选择记住（写 settings 默认，下次播放/详情预选沿用）。
+                let cur_mode = st.player.lock().unwrap().anime4k_mode.clone();
+                let mode = if cmd == "anime4k" {
+                    let m = value.as_str().ok_or("anime4k 需要模式 id")?;
+                    anime4k::normalize_mode(m)
+                        .ok_or_else(|| format!("未知 Anime4K 档位: {m}"))?
+                        .to_string()
+                } else {
+                    cur_mode
+                };
+                {
+                    let mut cfg = st.config.lock().unwrap();
+                    if cmd == "anime4k" {
+                        cfg.settings.anime4k_default = mode.clone();
+                    } else if cmd == "anime4k_restore" {
+                        cfg.settings.anime4k_restore = value.as_bool().unwrap_or(true);
+                    } else {
+                        cfg.settings.anime4k_enhance = value.as_bool().unwrap_or(false);
+                    }
+                    let _ = cfg.save(&st.config_path);
                 }
+                let (restore, enhance) = {
+                    let cfg = st.config.lock().unwrap();
+                    (cfg.settings.anime4k_restore, cfg.settings.anime4k_enhance)
+                };
                 let video_width = st.player.lock().unwrap().video_width;
-                let glsl_arg = anime4k::build_glsl_shaders_arg(
+                let glsl_arg = anime4k::build_glsl_shaders_arg_opts(
                     &mode,
                     video_width,
                     st.resource_dir.as_deref(),
+                    restore,
+                    enhance,
                 );
                 mpv::set_property(&st, "glsl-shaders", json!(glsl_arg))?;
                 st.player.lock().unwrap().anime4k_mode = mode;
@@ -834,7 +857,13 @@ pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, Str
         if !playing {
             return Err("当前没有正在播放的视频，无法截图".to_string());
         }
-        let dir = st.cache_dir.join("screenshots");
+        // 0.5.5：设置里 dialog 选的截图目录优先，空/不可用回默认
+        let custom = st.config.lock().unwrap().settings.screenshot_dir.trim().to_string();
+        let dir = if custom.is_empty() {
+            st.cache_dir.join("screenshots")
+        } else {
+            std::path::PathBuf::from(custom)
+        };
         std::fs::create_dir_all(&dir).map_err(|e| {
             util::log(&format!("[screenshot] 创建截图目录失败: {e}"));
             "截图失败：无法创建截图目录".to_string()
@@ -871,6 +900,15 @@ pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, Str
         Err("截图失败：播放器未生成图片文件，请重试".to_string())
     })
     .await
+}
+
+/// thumbfast 时轴预览（0.5.5）：time<0 清除；坐标为 mpv 窗口物理像素。
+/// 失败静默（脚本未加载/未播放时前端只显时间气泡）。
+#[tauri::command]
+pub fn player_thumb(state: State<'_, AppState>, time_sec: f64, x: i64, y: i64) -> Result<(), String> {
+    let st = state.inner().clone();
+    let _ = mpv::send_command(&st, mpv::thumbfast_command(time_sec, x, y));
+    Ok(())
 }
 
 #[tauri::command]

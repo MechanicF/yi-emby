@@ -306,7 +306,7 @@ const resourceBadges = computed(() =>
           class="detail-stage"
           :style="{ '--ph-hue': placeholderHue(detail.series_name || detail.name) }"
         >
-          <img
+          <img decoding="async"
             v-if="detail.backdrop_url || detail.poster_url" class="bg"
             :class="{ 'poster-only': !detail.backdrop_url }"
             :src="detail.backdrop_url || detail.poster_url" alt=""
@@ -326,7 +326,7 @@ const resourceBadges = computed(() =>
         <!-- 底部信息带：海报 / 标题评分简介操作 / 资源面板 -->
         <div class="detail-band">
           <div class="detail-poster" data-shared-target>
-            <img v-if="detail.poster_url" :src="detail.poster_url" :alt="detail.name" />
+            <img decoding="async" v-if="detail.poster_url" :src="detail.poster_url" :alt="detail.name" />
             <div
               v-else class="poster-empty"
               :style="{ '--ph-hue': placeholderHue(detail.name) }"
@@ -344,7 +344,7 @@ const resourceBadges = computed(() =>
               <template v-if="detail.tmdb_id"> · TMDB 已匹配</template>
               · DuckLog {{ store.settings?.ducklog_logged_in ? '同步中' : '未登录' }}
             </div>
-            <img v-if="detail.logo_url" class="logo" :src="detail.logo_url" :alt="detail.name" />
+            <img decoding="async" v-if="detail.logo_url" class="logo" :src="detail.logo_url" :alt="detail.name" />
             <h1 v-else :title="isEpisode && detail.series_name ? detail.series_name : detail.name">{{ isEpisode && detail.series_name ? detail.series_name : detail.name }}</h1>
             <div v-if="isEpisode" class="detail-ep-title">
               {{ epTitle(detail) }}
@@ -515,7 +515,7 @@ const resourceBadges = computed(() =>
               @keydown.space.prevent="playItem(ep)"
             >
               <div class="thumb">
-                <img v-if="ep.poster_url || ep.backdrop_url" :src="ep.poster_url || ep.backdrop_url" :alt="ep.name" loading="lazy" />
+                <img decoding="async" v-if="ep.poster_url || ep.backdrop_url" :src="ep.poster_url || ep.backdrop_url" :alt="ep.name" loading="lazy" />
                 <div
                   v-else class="poster-empty"
                   :style="{ '--ph-hue': placeholderHue(ep.series_name || ep.name) }"
@@ -549,7 +549,7 @@ const resourceBadges = computed(() =>
           <div class="row-head"><h2>章节</h2><span class="row-sub">点击从该章节播放</span></div>
           <div class="chapter-row">
             <button v-for="(ch, i) in chapters" :key="i" class="chapter-chip" :title="ch.name || `章节 ${i + 1}`" @click="playChapter(ch)">
-              <img
+              <img decoding="async"
                 v-if="ch.image_url && !chapterImgFailed.has(i)" :src="ch.image_url" alt="" loading="lazy"
                 @error="chapterImgFailed = new Set(chapterImgFailed).add(i)"
               />
@@ -570,7 +570,7 @@ const resourceBadges = computed(() =>
           <div class="row-head"><h2>演职员</h2></div>
           <div class="cast-row">
             <div v-for="(c, i) in detail.cast" :key="i" class="cast" :style="{ '--i': i }">
-              <img v-if="c.poster_url" :src="c.poster_url" :alt="c.name" loading="lazy" />
+              <img decoding="async" v-if="c.poster_url" :src="c.poster_url" :alt="c.name" loading="lazy" />
               <div v-else class="cast-ph">{{ c.name?.slice(0, 1) }}</div>
               <div class="n" :title="c.name">{{ c.name }}</div>
               <div class="r" :title="c.role">{{ c.role }}</div>

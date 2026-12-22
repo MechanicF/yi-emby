@@ -15,6 +15,15 @@ const saving = ref(false)
 const duckBusy = ref(false)
 const updateBusy = ref(false)
 const updateMsg = ref('')
+// 0.5.5 Tauri notification 插件：发现新版发系统通知（失败静默）
+async function notifyUpdate(version) {
+  if (api.isMock) return
+  try {
+    const n = await import('@tauri-apps/plugin-notification')
+    if (!(await n.isPermissionGranted())) await n.requestPermission()
+    n.sendNotification({ title: '壹Emby 有新版本', body: `版本 ${version} 正在下载安装，完成后自动重启` })
+  } catch { /* 静默 */ }
+}
 async function checkUpdate() {
   if (updateBusy.value) return
   updateBusy.value = true; updateMsg.value = '正在检查…'
@@ -22,16 +31,26 @@ async function checkUpdate() {
     const u = await api.checkUpdate()
     if (!u) { updateMsg.value = '已是最新版本'; return }
     updateMsg.value = `发现新版本 ${u.version}，正在下载安装，完成后自动重启…`
+    notifyUpdate(u.version)
     await api.installUpdate()
   } catch (e) { updateMsg.value = e.message; toast(e.message, 'error') }
   finally { updateBusy.value = false }
+}
+// 0.5.5 Tauri dialog 插件：系统文件夹选择器选截图目录
+async function pickScreenshotDir() {
+  if (api.isMock) { toast('演示模式不可选目录'); return }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const dir = await open({ directory: true, multiple: false, title: '选择截图保存目录' })
+    if (typeof dir === 'string' && dir) form.value.screenshot_dir = dir
+  } catch (e) { toast(e.message || '选择目录失败', 'error') }
 }
 const duckAdvanced = ref(false)
 // 高级区输入框草稿：自定义时回填自定义值，用内置时为空（不回显内置值）。
 // 保存发送草稿：填了=覆盖，清空=后端恢复内置默认（原有逻辑保留）。
 const duckIdDraft = ref('')
 const form = ref({
-  anime4k_default: 'fast',
+  anime4k_default: 'a-fast',
   cache_mb: 512,
   ducklog_client_id: '',
   ducklog_logged_in: false,
@@ -45,6 +64,9 @@ const form = ref({
   danmu_speed: 1,
   proxy_enabled: false,
   proxy_url: '',
+  screenshot_dir: '',
+  anime4k_restore: true,
+  anime4k_enhance: false,
 })
 
 const clamp = (v, lo, hi, dflt) => {
@@ -61,6 +83,11 @@ function normalize() {
   form.value.danmu_speed = clamp(form.value.danmu_speed, 0.5, 2, 1)
   form.value.proxy_enabled = !!form.value.proxy_enabled
   form.value.proxy_url = (form.value.proxy_url || '').trim()
+  form.value.screenshot_dir = (form.value.screenshot_dir || '').trim()
+  if (form.value.anime4k_default === 'fast') form.value.anime4k_default = 'a-fast'
+  if (form.value.anime4k_default === 'hq') form.value.anime4k_default = 'a-hq'
+  form.value.anime4k_restore = form.value.anime4k_restore !== false
+  form.value.anime4k_enhance = !!form.value.anime4k_enhance
 }
 // 外观切换即时预览（改 dataset + store，App 的 watch 同步）；
 // 点「保存设置」才持久化，不保存刷新后恢复原主题。
@@ -117,6 +144,9 @@ async function save(silent = false) {
       danmu_speed: clamp(form.value.danmu_speed, 0.5, 2, 1),
       proxy_enabled: !!form.value.proxy_enabled,
       proxy_url: (form.value.proxy_url || '').trim(),
+      screenshot_dir: (form.value.screenshot_dir || '').trim(),
+      anime4k_restore: !!form.value.anime4k_restore,
+      anime4k_enhance: !!form.value.anime4k_enhance,
     })
     store.settings = saved
     form.value = { ...form.value, ...saved }
@@ -302,6 +332,17 @@ onMounted(() => { resetAccent(); load() })
             @click="form.anime4k_default = o.v"
           >{{ o.label }}<small>{{ o.desc }}</small></button>
         </div>
+        <div style="display:flex;gap:12px;margin-top:14px;flex-wrap:wrap">
+          <button class="btn capsule" :class="{ on: form.anime4k_restore }" :aria-pressed="form.anime4k_restore"
+            @click="form.anime4k_restore = !form.anime4k_restore">
+            Restore 线条修复：{{ form.anime4k_restore ? '开' : '关' }}
+          </button>
+          <button class="btn capsule" :class="{ on: form.anime4k_enhance }" :aria-pressed="form.anime4k_enhance"
+            @click="form.anime4k_enhance = !form.anime4k_enhance">
+            增强 Darken+Thin：{{ form.anime4k_enhance ? '开' : '关' }}
+          </button>
+        </div>
+        <p>播放器内手动切换的档位与开关会被记住，下次自动沿用。</p>
       </section>
 
       <section class="setting-block glass">
@@ -336,6 +377,19 @@ onMounted(() => { resetAccent(); load() })
             {{ duckBusy ? '等待浏览器授权…' : '登录 DuckLog' }}
           </button>
           <button v-else class="btn capsule danger" :disabled="duckBusy" @click="duckLogout">登出</button>
+        </div>
+      </section>
+
+      <section class="setting-block glass">
+        <h3>截图保存目录</h3>
+        <p>播放截图保存位置，留空用默认目录。</p>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <input
+            v-model="form.screenshot_dir" type="text" placeholder="默认目录" aria-label="截图保存目录"
+            style="flex:1;min-width:260px;background:var(--bg-2);border:1px solid var(--border-strong);border-radius:10px;padding:9px 12px;outline:none"
+          />
+          <button class="btn capsule" @click="pickScreenshotDir">选择目录…</button>
+          <button v-if="form.screenshot_dir" class="btn capsule" @click="form.screenshot_dir = ''">恢复默认</button>
         </div>
       </section>
 

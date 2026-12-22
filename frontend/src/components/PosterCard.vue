@@ -6,6 +6,7 @@ import {
 } from '../utils/format.js'
 import { captureShared } from '../store.js'
 import Badges from './Badges.vue'
+import { imageCached, rememberImage } from '../utils/imageCache.js'
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -21,7 +22,7 @@ const imgFailed = ref(false)
 const img = computed(() =>
   props.wide ? props.item.backdrop_url || props.item.poster_url : props.item.poster_url || props.item.backdrop_url)
 const showImg = computed(() => !!img.value && !imgFailed.value)
-watch(img, () => { imgLoaded.value = false; imgFailed.value = false })
+watch(img, (u) => { imgLoaded.value = imageCached(u); imgFailed.value = false }, { immediate: true })
 const progress = computed(() =>
   props.item.progress_pct != null ? Math.min(100, Math.max(0, props.item.progress_pct)) : null)
 const badges = computed(() => itemBadges(props.item, { anime4k: props.anime4k, compact: true }))
@@ -59,10 +60,10 @@ function open() {
         <div class="ph-sub">{{ phSub }}</div>
       </div>
       <div v-else-if="!imgLoaded" class="poster-ph skel" />
-      <img
+      <img decoding="async"
         v-if="showImg" :src="img" :alt="item.name" loading="lazy"
         :class="{ loaded: imgLoaded }"
-        @load="imgLoaded = true" @error="imgFailed = true"
+        @load="imgLoaded = true; rememberImage(img)" @error="imgFailed = true"
       />
       <div class="poster-top">
         <Badges :badges="badges" small />

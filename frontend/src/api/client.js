@@ -58,6 +58,8 @@ export const api = {
   playerCmd: (cmd, value = null) => call('player_cmd', { cmd, value }),
   // 0.2.0 新增：播放截图，返回路径字符串或 { path }
   playerScreenshot: () => call('player_screenshot'),
+  // 0.5.5 thumbfast 时轴预览：time<0 清除，坐标 mpv 窗口物理像素
+  playerThumb: (timeSec, x, y) => call('player_thumb', { timeSec, x, y }).catch(() => {}),
   stopPlayer: () => call('stop_player'),
   // 0.4.0 弹幕：按片名（剧集传剧名）+ 集数匹配 -> { episode_id, ... } | null；
   // 再按 episode_id 取 [{ time_sec, text, color, mode }]

@@ -53,7 +53,8 @@ pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
 pub fn default_theme() -> String {
     DEFAULT_THEME.to_string()
 }
-pub fn default_danmu_enabled() -> bool {
+pub fn default_true() -> bool { true }
+fn default_danmu_enabled() -> bool {
     true
 }
 pub fn default_danmu_api_url() -> String {
@@ -181,12 +182,21 @@ pub struct StoredSettings {
     /// 含密码时明文存 config（与 token 同口径，DPAPI 待做），日志绝不回显。
     #[serde(default)]
     pub proxy_url: String,
+    /// 截图保存目录（0.5.5 dialog 选择）；空 = 默认 cache/screenshots。
+    #[serde(default)]
+    pub screenshot_dir: String,
+    /// Anime4K Restore 步开关（0.5.5，缺省开）。
+    #[serde(default = "default_true")]
+    pub anime4k_restore: bool,
+    /// Anime4K 增强开关 Darken+Thin（0.5.5，缺省关）。
+    #[serde(default)]
+    pub anime4k_enhance: bool,
 }
 
 impl Default for StoredSettings {
     fn default() -> Self {
         Self {
-            anime4k_default: "fast".to_string(),
+            anime4k_default: "a-fast".to_string(),
             cache_mb: 1024,
             ducklog_client_id: DEFAULT_DUCKLOG_CLIENT_ID.to_string(),
             home_layout: default_home_layout(),
@@ -198,6 +208,9 @@ impl Default for StoredSettings {
             danmu_speed: default_danmu_speed(),
             proxy_enabled: false,
             proxy_url: String::new(),
+            screenshot_dir: String::new(),
+            anime4k_restore: true,
+            anime4k_enhance: false,
         }
     }
 }
@@ -318,6 +331,12 @@ pub struct SettingsDto {
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
+    pub screenshot_dir: Option<String>,
+    #[serde(default)]
+    pub anime4k_restore: Option<bool>,
+    #[serde(default)]
+    pub anime4k_enhance: Option<bool>,
+    #[serde(default)]
     pub ducklog_logged_in: bool,
     #[serde(default)]
     pub ducklog_username: Option<String>,
@@ -353,6 +372,9 @@ impl Config {
             danmu_speed: Some(validate_danmu_speed(self.settings.danmu_speed)),
             proxy_enabled: Some(self.settings.proxy_enabled),
             proxy_url: Some(self.settings.proxy_url.clone()),
+            screenshot_dir: Some(self.settings.screenshot_dir.clone()),
+            anime4k_restore: Some(self.settings.anime4k_restore),
+            anime4k_enhance: Some(self.settings.anime4k_enhance),
             ducklog_logged_in: self.ducklog.is_some(),
             ducklog_username: self.ducklog.as_ref().and_then(|t| t.username.clone()),
         }
@@ -360,9 +382,9 @@ impl Config {
 
     pub fn apply_settings(&mut self, dto: &SettingsDto) {
         let mode = dto.anime4k_default.trim().to_ascii_lowercase();
-        self.settings.anime4k_default = match mode.as_str() {
-            "off" | "fast" | "hq" => mode,
-            _ => "fast".to_string(),
+        self.settings.anime4k_default = match crate::anime4k::normalize_mode(&mode) {
+            Some(m) => m.to_string(),
+            None => "a-fast".to_string(),
         };
         self.settings.cache_mb = dto.cache_mb.clamp(64, 16384);
         let cid = dto.ducklog_client_id.trim();
@@ -408,6 +430,17 @@ impl Config {
         if let Some(url) = &dto.proxy_url {
             if url.trim().len() <= 512 {
                 self.settings.proxy_url = url.trim().to_string();
+            }
+        }
+        if let Some(v) = dto.anime4k_restore {
+            self.settings.anime4k_restore = v;
+        }
+        if let Some(v) = dto.anime4k_enhance {
+            self.settings.anime4k_enhance = v;
+        }
+        if let Some(dir) = &dto.screenshot_dir {
+            if dir.trim().len() <= 1024 {
+                self.settings.screenshot_dir = dir.trim().to_string();
             }
         }
     }
@@ -585,7 +618,7 @@ mod tests {
         assert_eq!(cfg.settings.danmu_font_size, 30);
         assert_eq!(cfg.settings.danmu_speed, 1.5);
         // 旧字段照常生效
-        assert_eq!(cfg.settings.anime4k_default, "hq");
+        assert_eq!(cfg.settings.anime4k_default, "a-hq");
         assert_eq!(cfg.settings.cache_mb, 2048);
     }
 

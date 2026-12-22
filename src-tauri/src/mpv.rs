@@ -79,6 +79,38 @@ pub fn find_mpv(resource_dir: Option<&std::path::Path>) -> Option<PathBuf> {
     None
 }
 
+/// thumbfast.lua 定位（0.5.5，MPL-2.0，见 THIRD-PARTY.md）：
+/// resource/mpv-scripts > exe 同目录 > 源码树。找不到返回 None，
+/// 播放照常、时轴预览退回 Trickplay/时间气泡。
+pub fn find_thumbfast(resource_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = resource_dir {
+        candidates.push(dir.join("mpv-scripts").join("thumbfast.lua"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("mpv-scripts").join("thumbfast.lua"));
+            candidates.push(parent.join("resources").join("mpv-scripts").join("thumbfast.lua"));
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources").join("mpv-scripts").join("thumbfast.lua"),
+    );
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// thumbfast IPC 命令（纯逻辑可单测）：time<0 表示清除预览。
+/// x/y 为 mpv 窗口内物理像素坐标（前端按 DPI 换算）。
+pub fn thumbfast_command(time_sec: f64, x: i64, y: i64) -> Value {
+    if time_sec < 0.0 {
+        json!(["script-message-to", "thumbfast", "clear"])
+    } else {
+        json!(["script-message-to", "thumbfast", "thumb",
+               format!("{time_sec:.3}"), x.to_string(), y.to_string()])
+    }
+}
+
 // ---------------------------------------------------------------------------
 // IPC 命令发送
 // ---------------------------------------------------------------------------
@@ -465,6 +497,8 @@ pub struct MpvArgsInput<'a> {
     /// 本地代理（0.5.1）：Some 时加 --http-proxy，http/socks5 均透传
     /// 给 ffmpeg lavf（socks5 由 lavf tcp 协议支持）。
     pub proxy: Option<&'a str>,
+    /// thumbfast.lua 路径（0.5.5）：Some 且嵌入模式才加载脚本
+    pub thumbfast_script: Option<&'a std::path::Path>,
 }
 
 /// 拼 mpv 命令行参数（纯逻辑，可单测）。所有参数走 Command::args 逐个传，
@@ -503,6 +537,15 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
     args.push("--input-vo-keyboard=no".to_string());
     args.push("--keep-open=yes".to_string());
     args.push("--ytdl=no".to_string());
+    // thumbfast 时轴预览（嵌入模式）：脚本在 mpv 内 overlay 渲染，
+    // 前端 hover 经 IPC 发 thumb/clear。network=yes 必须开（直串流），
+    // 尺寸 320x180。独立窗口 OSC 不调用 thumbfast，不加载。
+    if input.mode.embedded() {
+        if let Some(script) = input.thumbfast_script {
+            args.push(format!("--script={}", script.display()));
+            args.push("--script-opts=thumbfast-network=yes,thumbfast-max_width=320,thumbfast-max_height=180".to_string());
+        }
+    }
     if let Some(proxy) = input.proxy {
         if !proxy.trim().is_empty() {
             args.push(format!("--http-proxy={}", proxy.trim()));
@@ -511,6 +554,11 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
     args.push(format!("--vo={}", input.mode.vo()));
     args.push("--hwdec=auto-safe".to_string());
     args.push("--cache=yes".to_string());
+    // 缓冲调优（0.5.5）：预读 60s、缓存上限 180s、起播不等满缓冲，
+    // 慢服直串首帧更快、抖动时不断流。
+    args.push("--demuxer-readahead-secs=60".to_string());
+    args.push("--cache-secs=180".to_string());
+    args.push("--cache-pause-initial=no".to_string());
     if let Some(dir) = input.cache_dir {
         args.push(format!("--demuxer-cache-dir={}", dir.display()));
     }
@@ -703,6 +751,8 @@ pub fn start(
     if req.main_hwnd == 0 {
         util::log("[mpv] 主窗口 HWND 为 0，跳过嵌入尝试，直接独立窗口");
     }
+    let thumbfast = find_thumbfast(state.resource_dir.as_deref());
+    util::log(&format!("[mpv] thumbfast 脚本: {}", thumbfast.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未找到，时轴预览退回 Trickplay".into())));
     let plan = launch_plan(req.main_hwnd);
     let mut last_exit_code: Option<i32> = None;
     let mut last_reason = String::new();
@@ -721,6 +771,7 @@ pub fn start(
             glsl_shaders_arg: &glsl_arg,
             url: &first_candidate.url,
             proxy: crate::util::current_proxy().as_deref(),
+            thumbfast_script: thumbfast.as_deref(),
         });
         util::log(&format!(
             "[mpv] 启动尝试 {}/{} [{}] 参数: {}",
@@ -1476,6 +1527,7 @@ mod tests {
             glsl_shaders_arg: "",
             url: "https://video.1e.lol/Videos/1/stream.mkv?api_key=SECRET",
             proxy: None,
+            thumbfast_script: None,
         })
     }
 
@@ -1502,6 +1554,26 @@ mod tests {
         let b = pipe_name(4242, "bbbbbb");
         assert_ne!(a, b);
         assert!(a.starts_with(r"\\.\pipe\nep-emby-mpv-4242-"));
+    }
+
+    #[test]
+    fn thumbfast_args_only_embedded_and_command_shape() {
+        let mut input = MpvArgsInput {
+            mode: LaunchMode::EmbeddedGpuNext, main_hwnd: 1, pipe_path: "p",
+            cache_dir: None, log_file: None, cache_mb: 512, title: "t",
+            start_sec: 0.0, glsl_shaders_arg: "", url: "", proxy: None,
+            thumbfast_script: Some(Path::new(r"C:\app\mpv-scripts\thumbfast.lua")),
+        };
+        let args = build_mpv_args(&input);
+        assert!(args.iter().any(|a| a.starts_with("--script=") && a.ends_with("thumbfast.lua")));
+        assert!(args.iter().any(|a| a.contains("thumbfast-network=yes")));
+        input.mode = LaunchMode::StandaloneGpuNext;
+        let args = build_mpv_args(&input);
+        assert!(!args.iter().any(|a| a.starts_with("--script=")));
+        assert_eq!(thumbfast_command(12.5, 100, 200),
+            json!(["script-message-to", "thumbfast", "thumb", "12.500", "100", "200"]));
+        assert_eq!(thumbfast_command(-1.0, 0, 0),
+            json!(["script-message-to", "thumbfast", "clear"]));
     }
 
     #[test]

@@ -158,6 +158,9 @@ let settings = {
   danmu_speed: 1,
   proxy_enabled: false,
   proxy_url: '',
+  screenshot_dir: '',
+  anime4k_restore: true,
+  anime4k_enhance: false,
 }
 
 function pub(item) { const { _hue, ...rest } = item; return clone(rest) }
@@ -550,6 +553,7 @@ export const mock = {
     // anime4k / fullscreen: accepted, no visual effect in mock
     emitState()
   },
+  async player_thumb() {},
   async player_screenshot() {
     await delay(160)
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
