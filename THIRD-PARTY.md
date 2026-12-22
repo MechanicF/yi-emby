@@ -17,3 +17,5 @@
 - Lucide icons (@lucide/vue) — ISC (https://lucide.dev).
 - electron-log (MIT), zod (MIT), @vueuse/core (MIT) — 0.6.3 引入，日志/ IPC 校验/防抖。
 - dd-danmaku (https://github.com/9channel/dd-danmaku, MIT) and uosc_danmaku (https://github.com/Tony15246/uosc_danmaku, MIT) — danmaku candidate-matching algorithm flow referenced as ideas only for 0.6.7; reimplemented in Rust (src-tauri/src/danmaku.rs), no JS/Lua code copied, no uosc UI bundled.
+- TanStack Virtual (@tanstack/vue-virtual + @tanstack/virtual-core) — MIT License (https://github.com/TanStack/virtual), media-library grid row virtualization (0.6.8).
+- AutoAnimate (@formkit/auto-animate) by FormKit — MIT License (https://github.com/formkit/auto-animate), list-container transitions only (0.6.8; disabled under prefers-reduced-motion and by the list-animation setting).

@@ -53,8 +53,8 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
   button small{display:block;font-size:11px;color:rgba(255,255,255,.42);margin-top:1px}
   button:hover{background:rgba(255,255,255,.12);color:#fff}
   button:active{transform:scale(.96)}
-  button.on{color:#e8c87a;border-color:rgba(232,200,122,.45);background:rgba(232,200,122,.12)}
-  button.on small{color:rgba(232,200,122,.65)}
+  button.on{color:#8fb0ff;border-color:rgba(77,125,255,.5);background:rgba(77,125,255,.14)}
+  button.on small{color:rgba(143,176,255,.75)}
 </style></head><body><div class="panel" id="panel"></div><script>
   const panel = document.getElementById('panel')
   function el(tag, cls, text) {

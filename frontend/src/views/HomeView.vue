@@ -92,7 +92,7 @@ function heroGo(i) {
   if (!heroItems.value.length) return
   heroIdx.value = (i + heroItems.value.length) % heroItems.value.length
 }
-// 0.3.0：首页不动态取色（G 只进详情氛围），hero 保持近黑+黄铜。
+// 0.3.0：首页不动态取色（G 只进详情氛围），hero 保持深蓝灰+蓝 accent。
 function startHeroTimer() {
   stopHeroTimer()
   if (prefersReducedMotion()) return

@@ -169,6 +169,7 @@ let settings = {
   danmu_force_override: false, danmu_line_height: 1.3,
   image_cache_mb: 512, image_cache_refresh_days: 7,
   play_cache_keep: false, play_cache_dir: '', tmdb_api_key: '',
+  library_virtual: true, list_animation: true,
 }
 
 function pub(item) { const { _hue, ...rest } = item; return clone(rest) }

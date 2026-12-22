@@ -1,4 +1,5 @@
 <script setup>
+import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, computed, watch, onMounted } from 'vue'
 import { api } from '../api/client.js'
 import { navigate, toast, store, activeServer } from '../store.js'
@@ -101,7 +102,7 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
           <span v-else class="sg-count">{{ g.items.length }} 个结果</span>
         </div>
         <SkeletonRow v-if="g.status === 'loading'" grid :count="5" />
-        <div v-else-if="g.items.length" class="grid">
+        <div v-else-if="g.items.length" v-list-animate class="grid">
           <PosterCard v-for="(it, i) in g.items" :key="it.id" :item="it" :index="Math.min(i, 18)" @open="openResult(g, it)" />
         </div>
         <p v-else-if="g.status === 'done'" class="sub">该服务器无结果</p>

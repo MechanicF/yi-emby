@@ -1,6 +1,6 @@
 import { cva } from 'class-variance-authority'
 
-// shadcn-vue Button 变体（cva），颜色走 token 别名（黄铜 primary）
+// shadcn-vue Button 变体（cva），颜色走 token 别名（蓝 primary）
 export const buttonVariants = cva(
   'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-55 [&_svg]:size-4 [&_svg]:shrink-0 cursor-pointer',
   {

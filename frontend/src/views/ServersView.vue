@@ -1,4 +1,5 @@
 <script setup>
+import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api/client.js'
 import { store, navigate, toast, serverDisplayName } from '../store.js'
@@ -126,7 +127,7 @@ onMounted(async () => {
       <h1>服务器</h1>
       <p class="sub" style="margin-bottom:24px">管理你的 Emby 服务器，当前使用的服务器会标记为「使用中」。每个服务器有自己的媒体库分类，切换后顶栏分类整栏跟着换。</p>
       <div class="two-col">
-        <div>
+        <div v-list-animate>
           <div
             v-for="(srv, i) in store.servers" :key="srv.id"
             class="server-row glass" :class="{ active: srv.active }" :style="{ '--i': i }"

@@ -96,6 +96,7 @@ const form = ref({
   danmu_force_override: false, danmu_line_height: 1.3,
   image_cache_mb: 512, image_cache_refresh_days: 7,
   play_cache_keep: false, play_cache_dir: '',
+  library_virtual: true, list_animation: true,
 })
 
 const clamp = (v, lo, hi, dflt) => {
@@ -128,6 +129,7 @@ function normalize() {
   f.danmu_force_override = !!f.danmu_force_override; f.danmu_line_height = clamp(f.danmu_line_height, 1, 2.5, 1.3)
   f.image_cache_mb = clamp(f.image_cache_mb, 64, 8192, 512); f.image_cache_refresh_days = clamp(f.image_cache_refresh_days, 1, 90, 7)
   f.play_cache_keep = !!f.play_cache_keep; f.play_cache_dir = f.play_cache_dir || ''
+  f.library_virtual = f.library_virtual !== false; f.list_animation = f.list_animation !== false
 }
 // 外观切换即时预览（改 dataset + store，App 的 watch 同步）；
 // 点「保存设置」才持久化，不保存刷新后恢复原主题。
@@ -183,7 +185,6 @@ async function save(silent = false) {
       danmu_opacity: clamp(form.value.danmu_opacity, 0.2, 1, 0.85),
       danmu_font_size: Math.round(clamp(form.value.danmu_font_size, 14, 36, 22)),
       danmu_speed: clamp(form.value.danmu_speed, 0.5, 2, 1),
-      proxy_enabled: !!form.value.proxy_enabled,
       proxy_url: (form.value.proxy_url || '').trim(),
       screenshot_dir: (form.value.screenshot_dir || '').trim(),
       anime4k_restore: !!form.value.anime4k_restore,
@@ -192,11 +193,12 @@ async function save(silent = false) {
       hwdec: form.value.hwdec, gpu_adapter: form.value.gpu_adapter, sdr_to_hdr: !!form.value.sdr_to_hdr,
       tmdb_api_key: (form.value.tmdb_api_key || '').trim(),
       sub_style: form.value.sub_style, sub_font: form.value.sub_font, sub_color: form.value.sub_color,
-      sub2_style: form.value.sub2_style, sub2_font: form.value.sub2_font, sub2_color: form.value.sub2_color,
+      // sub2_* 后端保留兼容但播放不读（主/副共用样式），前端不再回传假值
       danmu_style: form.value.danmu_style, danmu_font: form.value.danmu_font, danmu_color: form.value.danmu_color,
       danmu_force_override: !!form.value.danmu_force_override, danmu_line_height: Number(form.value.danmu_line_height),
       image_cache_mb: Number(form.value.image_cache_mb), image_cache_refresh_days: Number(form.value.image_cache_refresh_days),
       play_cache_keep: !!form.value.play_cache_keep, play_cache_dir: (form.value.play_cache_dir || '').trim(),
+      library_virtual: !!form.value.library_virtual, list_animation: !!form.value.list_animation,
     })
     store.settings = saved
     form.value = { ...form.value, ...saved }
@@ -319,11 +321,19 @@ onMounted(() => { resetAccent(); load() })
           <button
             :class="{ on: form.theme === 'light' }" :aria-pressed="form.theme === 'light'"
             @click="chooseTheme('light')"
-          >浅色<small>暖纸白底 · 墨色字 · 黄铜点缀（默认）</small></button>
+          >浅色<small>冷灰底 · 白卡 · 蓝点缀（默认）</small></button>
           <button
             :class="{ on: form.theme === 'dark' }" :aria-pressed="form.theme === 'dark'"
             @click="chooseTheme('dark')"
-          >深色<small>近黑影院风 · 低饱和黄铜</small></button>
+          >深色<small>冷灰深色 · 蓝点缀</small></button>
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>媒体库虚拟滚动</b><small>大媒体库只渲染可见行，滚动更顺；关闭回退普通网格</small></div>
+          <UiSwitch v-model="form.library_virtual" aria-label="媒体库虚拟滚动" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>列表动效</b><small>收藏/搜索等列表增删时的平滑过渡；系统「减少动态效果」开启时自动关闭</small></div>
+          <UiSwitch v-model="form.list_animation" aria-label="列表动效" />
         </div>
       </section>
 
@@ -533,7 +543,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
         <div v-if="updateProgress && (updateBusy || updateFailed)" style="margin-top:12px;max-width:520px">
           <div style="height:8px;border-radius:99px;background:var(--surface-2);overflow:hidden">
-            <div :style="{ width: Math.min(100, updateProgress.percent || 0) + '%', height: '100%', background: 'var(--accent, #7d5f24)', transition: 'width .25s' }" />
+            <div :style="{ width: Math.min(100, updateProgress.percent || 0) + '%', height: '100%', background: 'var(--accent, #2456e6)', transition: 'width .25s' }" />
           </div>
           <div style="color:var(--muted);font-size:12.5px;margin-top:6px">
             {{ updateProgress.stage }}

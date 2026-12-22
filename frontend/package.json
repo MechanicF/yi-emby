@@ -1,6 +1,8 @@
 {
   "dependencies": {
+    "@formkit/auto-animate": "^0.11.0",
     "@lucide/vue": "^1.95.0",
+    "@tanstack/vue-virtual": "^3.14.4",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-notification": "^2.8.1",
@@ -30,5 +32,5 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
   "type": "module",
-  "version": "0.6.7"
+  "version": "0.6.8"
 }

@@ -1,4 +1,5 @@
 <script setup>
+import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, onMounted } from 'vue'
 import { api } from '../api/client.js'
 import { store, navigate, toast } from '../store.js'
@@ -51,7 +52,7 @@ onMounted(() => { resetAccent(); load() })
       >
         <button class="btn primary" @click="navigate('home')">去首页逛逛</button>
       </EmptyState>
-      <div v-else class="grid">
+      <div v-else v-list-animate class="grid">
         <PosterCard
           v-for="(it, i) in items" :key="it.id" :item="it"
           :index="Math.min(i, 18)"

@@ -181,7 +181,7 @@ function createWindow() {
     title: APP_NAME,
     icon: windowIcon(),
     frame: false, // self-drawn titlebar/window controls in the frontend
-    backgroundColor: '#f6f3ec', // matches Tauri build, avoids white flash
+    backgroundColor: '#eef1f5', // matches Tauri build, avoids white flash
     show: false,
     autoHideMenuBar: true,
     webPreferences: {

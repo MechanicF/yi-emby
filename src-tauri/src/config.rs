@@ -257,6 +257,13 @@ pub struct StoredSettings {
     pub play_cache_keep: bool,
     #[serde(default)]
     pub play_cache_dir: String,
+    /// 媒体库网格虚拟滚动（0.6.8 TanStack Virtual，缺省开；
+    /// 关 = 回退老网格全量渲染，feature flag）。
+    #[serde(default = "default_true")]
+    pub library_virtual: bool,
+    /// 列表动效（0.6.8 AutoAnimate，缺省开；系统 reduced-motion 恒关）。
+    #[serde(default = "default_true")]
+    pub list_animation: bool,
     #[serde(default)]
     pub tmdb_api_key: String,
 }
@@ -299,6 +306,8 @@ impl Default for StoredSettings {
             image_cache_refresh_days: 7,
             play_cache_keep: false,
             play_cache_dir: String::new(),
+            library_virtual: true,
+            list_animation: true,
             tmdb_api_key: String::new(),
         }
     }
@@ -476,6 +485,10 @@ pub struct SettingsDto {
     #[serde(default)]
     pub play_cache_dir: Option<String>,
     #[serde(default)]
+    pub library_virtual: Option<bool>,
+    #[serde(default)]
+    pub list_animation: Option<bool>,
+    #[serde(default)]
     pub tmdb_api_key: Option<String>,
     #[serde(default)]
     pub ducklog_logged_in: bool,
@@ -536,6 +549,8 @@ impl Config {
             image_cache_refresh_days: Some(if self.settings.image_cache_refresh_days <= 0 { 7 } else { self.settings.image_cache_refresh_days.clamp(1, 90) }),
             play_cache_keep: Some(self.settings.play_cache_keep),
             play_cache_dir: Some(self.settings.play_cache_dir.clone()),
+            library_virtual: Some(self.settings.library_virtual),
+            list_animation: Some(self.settings.list_animation),
             tmdb_api_key: Some(self.settings.tmdb_api_key.clone()),
             ducklog_logged_in: self.ducklog.is_some(),
             ducklog_username: self.ducklog.as_ref().and_then(|t| t.username.clone()),
@@ -627,6 +642,8 @@ impl Config {
         if let Some(v) = dto.image_cache_mb { self.settings.image_cache_mb = v.clamp(64, 8192); }
         if let Some(v) = dto.image_cache_refresh_days { self.settings.image_cache_refresh_days = v.clamp(1, 90); }
         if let Some(v) = dto.play_cache_keep { self.settings.play_cache_keep = v; }
+        if let Some(v) = dto.library_virtual { self.settings.library_virtual = v; }
+        if let Some(v) = dto.list_animation { self.settings.list_animation = v; }
         if let Some(v) = &dto.tmdb_api_key { self.settings.tmdb_api_key = validate_short_text(v, 200); }
         if let Some(v) = &dto.play_cache_dir { if v.trim().len() <= 1024 { self.settings.play_cache_dir = v.trim().to_string(); } }
         if let Some(dir) = &dto.screenshot_dir {
@@ -663,6 +680,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch3_flags_default_on_and_roundtrip() {
+        // 0.6.8: 旧 config 无 library_virtual/list_animation 时缺省开
+        let text = r#"{"servers":[],"active_server_id":null,
+            "settings":{"anime4k_default":"a-fast","cache_mb":1024,
+            "ducklog_client_id":"abc"},"ducklog":null,"device_id":"t"}"#;
+        let mut cfg: Config = serde_json::from_str(text).unwrap();
+        assert!(cfg.settings.library_virtual);
+        assert!(cfg.settings.list_animation);
+        assert_eq!(cfg.settings_dto().library_virtual, Some(true));
+        // 关掉虚拟滚动 = 回退老网格；None（旧前端没传）保留现值
+        let mut dto = cfg.settings_dto();
+        dto.library_virtual = Some(false);
+        dto.list_animation = Some(false);
+        cfg.apply_settings(&dto);
+        assert!(!cfg.settings.library_virtual);
+        assert!(!cfg.settings.list_animation);
+        let mut dto2 = cfg.settings_dto();
+        dto2.library_virtual = None;
+        dto2.list_animation = None;
+        cfg.apply_settings(&dto2);
+        assert!(!cfg.settings.library_virtual);
+        assert!(!cfg.settings.list_animation);
+    }
 
     #[test]
     fn home_layout_default_is_valid() {

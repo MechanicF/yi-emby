@@ -47,7 +47,7 @@ const viewKey = computed(() => {
   }
 })
 
-// 主题：默认浅色（暖纸白），settings.theme='dark' 时切深色；
+// 主题：默认浅色（L 冷灰），settings.theme='dark' 时切深色；
 // 播放页由 CSS .player 作用域强制深色，不受此影响。
 function applyTheme(theme) {
   const t = theme === 'dark' ? 'dark' : 'light'

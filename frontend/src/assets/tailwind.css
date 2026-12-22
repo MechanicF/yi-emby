@@ -2,7 +2,7 @@
    刻意不引 preflight —— 现有 styles.css 已有全局 reset/版式，
    preflight 会冲掉海报墙/hero/播放浮层的既有排版。
    单一设计系统：shadcn 语义 token 全部别名到 styles.css 的既有
-   CSS 变量（暖纸白/墨字/黄铜，深色与播放页 .player 作用域自动跟随），
+   CSS 变量（L 冷灰浅色默认，深色与播放页 .player 作用域自动跟随），
    不新增第二套颜色/圆角。工具类只允许出现在 components/ui/* 与
    命令面板里，页面版式仍归 styles.css。 */
 @import "tailwindcss/theme.css" layer(theme);

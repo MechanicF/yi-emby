@@ -1,4 +1,5 @@
 <script setup>
+import { vListAnimate } from '../utils/autoAnimate.js'
 // C 分类单独页（0.5.2 Simon 选）：分类成页卡片网格，顶栏不再横排分类。
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api/client.js'
@@ -60,7 +61,7 @@ function open(v) {
       title="没有分类"
       :hint="query ? '换个关键词试试' : '当前服务器没有返回媒体库分类'"
     />
-    <div v-else class="cat-grid">
+    <div v-else v-list-animate class="cat-grid">
       <button
         v-for="(v, i) in views" :key="v.id" class="cat-card"
         :style="{ '--i': Math.min(i, 18), '--ph-hue': placeholderHue(v.name) }"

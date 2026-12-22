@@ -1,5 +1,5 @@
 <script setup>
-// 空状态：纯 CSS/SVG 爆米花线描（不用 Lottie 依赖，黄铜描边）。
+// 空状态：纯 CSS/SVG 爆米花线描（不用 Lottie 依赖，蓝描边）。
 defineProps({
   title: { type: String, default: '这里还是空的' },
   desc: { type: String, default: '' },
