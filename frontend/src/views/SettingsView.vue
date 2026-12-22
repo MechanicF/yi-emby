@@ -4,6 +4,11 @@ import { api } from '../api/client.js'
 import { store, navigate, toast } from '../store.js'
 import { resetAccent } from '../utils/color.js'
 import Anime4kPicker from '../components/Anime4kPicker.vue'
+import UiButton from '../components/ui/Button.vue'
+import UiInput from '../components/ui/Input.vue'
+import UiSelect from '../components/ui/Select.vue'
+import UiSlider from '../components/ui/Slider.vue'
+import UiSwitch from '../components/ui/Switch.vue'
 
 // 内置 DuckLog client_id（公开标识符，与 Rust DEFAULT_DUCKLOG_CLIENT_ID
 // 一致）。后端 DTO 永远回填生效值，前端靠它判断用户是否自定义过；
@@ -245,9 +250,9 @@ const CACHE_ROWS = [
   { kind: 'play', field: 'play_bytes', label: '播放缓存', desc: 'mpv 磁盘缓存' },
   { kind: 'screenshot', field: 'screenshot_bytes', label: '截图文件', desc: '播放截图（清理会删截图）' },
 ]
-function toggleIgnoreSsl() {
-  if (!form.value.ignore_ssl && !window.confirm('忽略 SSL 证书校验会降低连接安全性，仅建议自签证书服务器使用。确定开启？')) return
-  form.value.ignore_ssl = !form.value.ignore_ssl
+function toggleIgnoreSsl(next) {
+  if (next && !window.confirm('忽略 SSL 证书校验会降低连接安全性，仅建议自签证书服务器使用。确定开启？')) return
+  form.value.ignore_ssl = !!next
 }
 const cacheStats = ref(null)
 const fmtBytes = (n) => {
@@ -303,11 +308,7 @@ onMounted(() => { resetAccent(); load() })
             <b>启用弹幕</b>
             <small>关闭后播放页不拉取、不显示弹幕</small>
           </div>
-          <button
-            class="switch" :class="{ on: form.danmu_enabled }" role="switch"
-            :aria-checked="form.danmu_enabled" aria-label="启用弹幕"
-            @click="form.danmu_enabled = !form.danmu_enabled"
-          ><i /></button>
+          <UiSwitch v-model="form.danmu_enabled" aria-label="启用弹幕" />
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
           <div class="sr-info">
@@ -315,11 +316,7 @@ onMounted(() => { resetAccent(); load() })
             <small>自定义弹幕 API 服务根地址，留空用内置默认</small>
           </div>
           <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
-            <input
-              v-model="form.danmu_api_url" :disabled="!form.danmu_enabled"
-              placeholder="留空使用内置默认" autocomplete="off" spellcheck="false"
-              aria-label="弹幕接口地址"
-            />
+            <UiInput v-model="form.danmu_api_url" class="max-w-72" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="弹幕接口地址" :disabled="!form.danmu_enabled" />
           </div>
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
@@ -327,10 +324,7 @@ onMounted(() => { resetAccent(); load() })
             <b>不透明度</b>
             <small>弹幕文字的可见程度</small>
           </div>
-          <input
-            v-model.number="form.danmu_opacity" type="range" min="0.2" max="1" step="0.05"
-            :disabled="!form.danmu_enabled" aria-label="弹幕不透明度"
-          />
+          <UiSlider v-model="form.danmu_opacity" :min="0.2" :max="1" :step="0.05" :disabled="!form.danmu_enabled" aria-label="弹幕不透明度" class="max-w-56 flex-1" />
           <span class="sr-val">{{ Math.round(form.danmu_opacity * 100) }}%</span>
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
@@ -338,10 +332,7 @@ onMounted(() => { resetAccent(); load() })
             <b>字号</b>
             <small>弹幕文字大小（px）</small>
           </div>
-          <input
-            v-model.number="form.danmu_font_size" type="range" min="14" max="36" step="1"
-            :disabled="!form.danmu_enabled" aria-label="弹幕字号"
-          />
+          <UiSlider v-model="form.danmu_font_size" :min="14" :max="36" :step="1" :disabled="!form.danmu_enabled" aria-label="弹幕字号" class="max-w-56 flex-1" />
           <span class="sr-val">{{ form.danmu_font_size }} px</span>
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
@@ -349,31 +340,26 @@ onMounted(() => { resetAccent(); load() })
             <b>速度</b>
             <small>滚动速度倍率，1 为默认</small>
           </div>
-          <input
-            v-model.number="form.danmu_speed" type="range" min="0.5" max="2" step="0.1"
-            :disabled="!form.danmu_enabled" aria-label="弹幕速度"
-          />
+          <UiSlider v-model="form.danmu_speed" :min="0.5" :max="2" :step="0.1" :disabled="!form.danmu_enabled" aria-label="弹幕速度" class="max-w-56 flex-1" />
           <span class="sr-val">{{ Number(form.danmu_speed).toFixed(1) }}×</span>
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
           <div class="sr-info"><b>弹幕样式</b><small>滚动 / 顶部固定 / 底部固定（强制覆盖原模式）</small></div>
-          <select v-model="form.danmu_style" class="set-select" :disabled="!form.danmu_enabled" aria-label="弹幕样式">
-            <option value="scroll">滚动</option><option value="top">顶部</option><option value="bottom">底部</option>
-          </select>
+          <UiSelect v-model="form.danmu_style" :options="[{value:'scroll',label:'滚动'},{value:'top',label:'顶部'},{value:'bottom',label:'底部'}]" :disabled="!form.danmu_enabled" aria-label="弹幕样式" />
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
           <div class="sr-info"><b>字体 / 颜色</b><small>强制覆盖开启后所有弹幕统一此颜色</small></div>
-          <input v-model="form.danmu_font" class="set-input" :disabled="!form.danmu_enabled" aria-label="弹幕字体" />
+          <UiInput v-model="form.danmu_font" class="max-w-72" aria-label="弹幕字体" :disabled="!form.danmu_enabled" />
           <input v-model="form.danmu_color" type="color" class="set-color" :disabled="!form.danmu_enabled" aria-label="弹幕颜色" />
           <span class="sr-val">{{ form.danmu_color }}</span>
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
           <div class="sr-info"><b>强制覆盖颜色</b><small>忽略弹幕自带颜色</small></div>
-          <button class="switch" :class="{ on: form.danmu_force_override }" role="switch" :aria-checked="form.danmu_force_override" aria-label="强制覆盖弹幕颜色" @click="form.danmu_force_override = !form.danmu_force_override"><i /></button>
+          <UiSwitch v-model="form.danmu_force_override" :disabled="!form.danmu_enabled" aria-label="强制覆盖弹幕颜色" />
         </div>
         <div class="setting-row" :class="{ off: !form.danmu_enabled }">
           <div class="sr-info"><b>行高</b><small>弹幕轨道间距倍率</small></div>
-          <input v-model.number="form.danmu_line_height" type="range" min="1" max="2.5" step="0.1" :disabled="!form.danmu_enabled" aria-label="弹幕行高" />
+          <UiSlider v-model="form.danmu_line_height" :min="1" :max="2.5" :step="0.1" :disabled="!form.danmu_enabled" aria-label="弹幕行高" class="max-w-56 flex-1" />
           <span class="sr-val">{{ Number(form.danmu_line_height).toFixed(1) }}</span>
         </div>
         <div class="style-preview" aria-hidden="true">
@@ -388,28 +374,24 @@ onMounted(() => { resetAccent(); load() })
         <p>Emby 接口、DuckLog、弹幕与播放流的代理方式；保存后即时生效。海报/背景图由 WebView 直接加载，不走代理。</p>
         <div class="setting-row">
           <div class="sr-info"><b>代理模式</b><small>直连 / 跟随系统代理 / 自定义地址</small></div>
-          <select v-model="form.proxy_mode" class="set-select" aria-label="代理模式">
-            <option value="direct">直连</option><option value="system">系统代理</option><option value="custom">自定义</option>
-          </select>
+          <UiSelect v-model="form.proxy_mode" :options="[{value:'direct',label:'直连'},{value:'system',label:'系统代理'},{value:'custom',label:'自定义'}]" aria-label="代理模式" />
         </div>
         <div class="setting-row" :class="{ off: form.proxy_mode !== 'custom' }">
           <div class="sr-info"><b>代理地址</b><small>http:// 或 socks5://，可带账号密码</small></div>
           <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
-            <input v-model="form.proxy_url" :disabled="form.proxy_mode !== 'custom'" type="password"
-              placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-              autocomplete="off" spellcheck="false" aria-label="代理地址" />
+            <UiInput v-model="form.proxy_url" class="max-w-72" type="password" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false" aria-label="代理地址" :disabled="form.proxy_mode !== 'custom'" />
           </div>
-          <button class="btn ghost" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试连接' }}</button>
+          <UiButton variant="ghost" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试连接' }}</UiButton>
         </div>
         <p v-if="proxyTestResult" class="proxy-result">{{ proxyTestResult }}</p>
         <div class="setting-row">
           <div class="sr-info"><b>忽略 SSL 证书校验</b><small>仅自签证书服务器需要；开启后存在中间人风险，默认关</small></div>
-          <button class="switch" :class="{ on: form.ignore_ssl }" role="switch" :aria-checked="form.ignore_ssl" aria-label="忽略 SSL 证书校验" @click="toggleIgnoreSsl"><i /></button>
+          <UiSwitch :model-value="form.ignore_ssl" aria-label="忽略 SSL 证书校验" @update:modelValue="toggleIgnoreSsl" />
         </div>
         <p v-if="form.ignore_ssl" class="ssl-warn">⚠ 已忽略证书校验：连接不再验证服务器身份，请勿在不可信网络下使用。</p>
         <div class="setting-row">
           <div class="sr-info"><b>TMDB API Key</b><small>首页 hero 显示 TMDB 热门；留空使用内置默认，填自己的 Key 则覆盖默认</small></div>
-          <input v-model="form.tmdb_api_key" type="password" class="set-input" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="TMDB API Key" />
+          <UiInput v-model="form.tmdb_api_key" class="max-w-72" type="password" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="TMDB API Key" />
         </div>
       </section>
 
@@ -430,25 +412,19 @@ onMounted(() => { resetAccent(); load() })
         <p>硬件解码与输出选项，下次播放生效。</p>
         <div class="setting-row">
           <div class="sr-info"><b>硬件解码</b><small>D3D11 Copy 兼容性最好；软解最吃 CPU</small></div>
-          <select v-model="form.hwdec" class="set-select" aria-label="硬件解码">
-            <option value="auto">自动</option><option value="d3d11-copy">D3D11 Copy</option>
-            <option value="d3d11">D3D11</option><option value="no">软解</option>
-          </select>
+          <UiSelect v-model="form.hwdec" :options="[{value:'auto',label:'自动'},{value:'d3d11-copy',label:'D3D11 Copy'},{value:'d3d11',label:'D3D11'},{value:'no',label:'软解'}]" aria-label="硬件解码" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>显卡适配器</b><small>留空自动；可填适配器名称或序号（多显卡时指定）</small></div>
-          <input v-model="form.gpu_adapter" class="set-input" placeholder="自动" aria-label="显卡适配器" />
+          <UiInput v-model="form.gpu_adapter" class="max-w-72" placeholder="自动" aria-label="显卡适配器" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>SDR 转 HDR</b><small>逆色调映射提升亮度，HDR 显示器上效果更明显</small></div>
-          <button class="switch" :class="{ on: form.sdr_to_hdr }" role="switch" :aria-checked="form.sdr_to_hdr" aria-label="SDR 转 HDR" @click="form.sdr_to_hdr = !form.sdr_to_hdr"><i /></button>
+          <UiSwitch v-model="form.sdr_to_hdr" aria-label="SDR 转 HDR" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>Anime4K 默认档</b><small>与下方 Anime4K 分组选择同步</small></div>
-          <select v-model="form.anime4k_default" class="set-select" aria-label="Anime4K 默认档">
-            <option value="off">关闭</option>
-            <option v-for="m in A4K_MODES" :key="m.id" :value="m.id">{{ m.label }}</option>
-          </select>
+          <UiSelect v-model="form.anime4k_default" :options="[{value:'off',label:'关闭'}, ...A4K_MODES.map(m => ({value:m.id,label:m.label}))]" aria-label="Anime4K 默认档" />
         </div>
       </section>
 
@@ -457,18 +433,14 @@ onMounted(() => { resetAccent(); load() })
         <p>主字幕样式下次播放生效；副字幕跟随主字幕渲染（mpv 无独立副字幕样式），其设置保留预览。</p>
         <div class="setting-row">
           <div class="sr-info"><b>主字幕</b><small>样式 / 字体 / 颜色</small></div>
-          <select v-model="form.sub_style" class="set-select" aria-label="主字幕样式">
-            <option value="default">默认</option><option value="outline">描边阴影</option><option value="box">背景框</option>
-          </select>
-          <input v-model="form.sub_font" class="set-input" aria-label="主字幕字体" />
+          <UiSelect v-model="form.sub_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="主字幕样式" />
+          <UiInput v-model="form.sub_font" class="max-w-72" aria-label="主字幕字体" />
           <input v-model="form.sub_color" type="color" class="set-color" aria-label="主字幕颜色" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>副字幕</b><small>样式 / 字体 / 颜色（预览）</small></div>
-          <select v-model="form.sub2_style" class="set-select" aria-label="副字幕样式">
-            <option value="default">默认</option><option value="outline">描边阴影</option><option value="box">背景框</option>
-          </select>
-          <input v-model="form.sub2_font" class="set-input" aria-label="副字幕字体" />
+          <UiSelect v-model="form.sub2_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="副字幕样式" />
+          <UiInput v-model="form.sub2_font" class="max-w-72" aria-label="副字幕字体" />
           <input v-model="form.sub2_color" type="color" class="set-color" aria-label="副字幕颜色" />
         </div>
         <div class="style-preview sub-preview" aria-hidden="true">
@@ -480,7 +452,7 @@ onMounted(() => { resetAccent(); load() })
       <section class="setting-block glass">
         <h3>首页栏目</h3>
         <p>继续观看 / 收藏 / 我的栏目 / 最新入库 / 媒体库的顺序与显隐，在首页编辑模式里拖动编排。</p>
-        <button class="btn capsule" @click="navigate('home', { editNonce: Date.now() })">✎ 编辑首页栏目</button>
+        <UiButton variant="secondary" @click="navigate('home', { editNonce: Date.now() })">✎ 编辑首页栏目</UiButton>
       </section>
 
       <section class="setting-block glass">
@@ -488,32 +460,32 @@ onMounted(() => { resetAccent(); load() })
         <p>已用空间为真实目录统计；清理只删缓存文件，不动账号与配置。</p>
         <div class="setting-row">
           <div class="sr-info"><b>截图保存位置</b><small>留空用默认目录</small></div>
-          <input v-model="form.screenshot_dir" class="set-input" placeholder="默认目录" aria-label="截图保存位置" />
-          <button class="btn capsule" @click="pickScreenshotDir">选择目录…</button>
-          <button v-if="form.screenshot_dir" class="btn capsule" @click="form.screenshot_dir = ''">恢复默认</button>
+          <UiInput v-model="form.screenshot_dir" class="max-w-72" placeholder="默认目录" aria-label="截图保存位置" />
+          <UiButton variant="secondary" @click="pickScreenshotDir">选择目录…</UiButton>
+          <UiButton v-if="form.screenshot_dir" variant="secondary" @click="form.screenshot_dir = ''">恢复默认</UiButton>
         </div>
         <div v-for="c in CACHE_ROWS" :key="c.kind" class="setting-row">
           <div class="sr-info"><b>{{ c.label }}</b><small>{{ c.desc }}</small></div>
           <span class="sr-val">{{ cacheStats ? fmtBytes(cacheStats[c.field]) : '统计中…' }}</span>
-          <button class="btn ghost" @click="clearCacheKind(c.kind, c.label)">清理</button>
+          <UiButton variant="ghost" size="sm" @click="clearCacheKind(c.kind, c.label)">清理</UiButton>
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>MB / 天</small></div>
-          <input v-model.number="form.image_cache_mb" type="number" min="64" max="8192" class="set-num" aria-label="图片缓存上限 MB" />
-          <input v-model.number="form.image_cache_refresh_days" type="number" min="1" max="90" class="set-num" aria-label="图片缓存更新间隔天" />
+          <UiInput v-model.number="form.image_cache_mb" class="w-28" type="number" aria-label="图片缓存上限 MB" min="64" max="8192" />
+          <UiInput v-model.number="form.image_cache_refresh_days" class="w-28" type="number" aria-label="图片缓存更新间隔天" min="1" max="90" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>保留播放缓存</b><small>关：退出播放后清理；开：保留到上限</small></div>
-          <button class="switch" :class="{ on: form.play_cache_keep }" role="switch" :aria-checked="form.play_cache_keep" aria-label="保留播放缓存" @click="form.play_cache_keep = !form.play_cache_keep"><i /></button>
+          <UiSwitch v-model="form.play_cache_keep" aria-label="保留播放缓存" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>播放缓存上限</b><small>mpv 前向缓存，当前 {{ form.cache_mb }} MB</small></div>
-          <input v-model.number="form.cache_mb" type="range" min="0" max="2048" step="64" aria-label="播放缓存上限 MB" />
+          <UiSlider v-model="form.cache_mb" :min="0" :max="2048" :step="64" aria-label="播放缓存上限 MB" class="max-w-56 flex-1" />
           <span class="sr-val">{{ form.cache_mb }} MB</span>
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>播放缓存位置</b><small>留空用默认目录</small></div>
-          <input v-model="form.play_cache_dir" class="set-input" placeholder="默认目录" aria-label="播放缓存位置" />
+          <UiInput v-model="form.play_cache_dir" class="max-w-72" placeholder="默认目录" aria-label="播放缓存位置" />
         </div>
       </section>
 
@@ -525,10 +497,10 @@ onMounted(() => { resetAccent(); load() })
             <span class="dot" />已登录{{ form.ducklog_username ? `：${form.ducklog_username}` : '' }}
           </span>
           <span v-else style="color:var(--muted)">未登录</span>
-          <button v-if="!form.ducklog_logged_in" class="btn capsule" :disabled="duckBusy" @click="duckLogin">
+          <UiButton v-if="!form.ducklog_logged_in" variant="secondary" :disabled="duckBusy" @click="duckLogin">
             {{ duckBusy ? '等待浏览器授权…' : '登录 DuckLog' }}
-          </button>
-          <button v-else class="btn capsule danger" :disabled="duckBusy" @click="duckLogout">登出</button>
+          </UiButton>
+          <UiButton v-else variant="destructive" :disabled="duckBusy" @click="duckLogout">登出</UiButton>
         </div>
       </section>
 
@@ -536,16 +508,16 @@ onMounted(() => { resetAccent(); load() })
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
         <div style="display:flex;align-items:center;gap:14px">
-          <button class="btn capsule" :disabled="updateBusy" @click="checkUpdate">
+          <UiButton variant="secondary" :disabled="updateBusy" @click="checkUpdate">
             {{ updateBusy ? '处理中…' : '检查更新' }}
-          </button>
+          </UiButton>
           <span v-if="updateMsg" style="color:var(--muted);font-size:13px">{{ updateMsg }}</span>
         </div>
       </section>
 
-      <button class="btn primary big glow" :disabled="saving" @click="save()">
+      <UiButton size="lg" :disabled="saving" @click="save()">
         {{ saving ? '保存中…' : '保存设置' }}
-      </button>
+      </UiButton>
     </template>
   </div>
 </template>

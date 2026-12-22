@@ -8,3 +8,10 @@
 - lru-cache by Isaac Z. Schlueter — BlueOak-1.0.0 (https://github.com/isaacs/node-lru-cache), npm `lru-cache`.
 - Tauri official plugins (single-instance / dialog / notification / updater) — MIT OR Apache-2.0 (https://github.com/tauri-apps/plugins-workspace).
 - uosc evaluated and NOT bundled: it is a full mpv-internal OSC UI that conflicts with this app's DOM player controls (mouse handling over the embedded mpv child window); thumbfast alone covers timeline previews.
+- shadcn-vue component patterns (https://www.shadcn-vue.com) — MIT; component source copied into frontend/src/components/ui/ and adapted to this app's design tokens (owned code, no runtime dependency on shadcn-vue itself).
+- Reka UI — MIT (https://github.com/unovue/reka-ui), headless primitives under the ui components.
+- Tailwind CSS v4 — MIT (https://tailwindcss.com), utilities only (no preflight; theme tokens alias the app's CSS variables).
+- class-variance-authority / clsx / tailwind-merge — MIT, variant + class merging helpers.
+- vue-sonner — MIT (https://github.com/xiaoluoboding/vue-sonner), toast (shadcn-vue Sonner).
+- cmdk-vue — MIT (https://github.com/unovue/cmdk-vue), command palette filtering.
+- Lucide icons (@lucide/vue) — ISC (https://lucide.dev).

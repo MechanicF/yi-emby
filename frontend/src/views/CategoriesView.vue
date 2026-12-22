@@ -5,6 +5,8 @@ import { api } from '../api/client.js'
 import { store, navigate, activeServer, serverDisplayName } from '../store.js'
 import { placeholderHue } from '../utils/format.js'
 import EmptyState from '../components/EmptyState.vue'
+import UiInput from '../components/ui/Input.vue'
+import UiSelect from '../components/ui/Select.vue'
 
 const sort = ref('server') // server | name | count
 const query = ref('')
@@ -44,12 +46,8 @@ function open(v) {
         {{ server ? serverDisplayName(server) : '' }} · {{ store.views.length }} 个分类
       </span>
       <span class="cat-spacer" />
-      <input v-model="query" class="cat-search" type="text" placeholder="搜索分类…" aria-label="搜索分类" />
-      <select v-model="sort" class="cat-sort" aria-label="分类排序">
-        <option value="server">按服务器顺序</option>
-        <option value="name">按名称</option>
-        <option value="count">按部数</option>
-      </select>
+      <UiInput v-model="query" class="w-52 rounded-full" type="text" placeholder="搜索分类…" aria-label="搜索分类" />
+      <UiSelect v-model="sort" :options="[{value:'server',label:'按服务器顺序'},{value:'name',label:'按名称'},{value:'count',label:'按部数'}]" aria-label="分类排序" />
     </div>
 
     <div v-if="loading" class="cat-grid" aria-hidden="true">

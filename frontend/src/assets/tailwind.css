@@ -1,0 +1,60 @@
+/* shadcn-vue 引入方式（0.5.9）：Tailwind v4 只取 theme + utilities，
+   刻意不引 preflight —— 现有 styles.css 已有全局 reset/版式，
+   preflight 会冲掉海报墙/hero/播放浮层的既有排版。
+   单一设计系统：shadcn 语义 token 全部别名到 styles.css 的既有
+   CSS 变量（暖纸白/墨字/黄铜，深色与播放页 .player 作用域自动跟随），
+   不新增第二套颜色/圆角。工具类只允许出现在 components/ui/* 与
+   命令面板里，页面版式仍归 styles.css。 */
+@import "tailwindcss/theme.css" layer(theme);
+/* utilities 不分层：分层样式永远输给 styles.css 的无层元素选择器
+   （button{background:none} 等），Switch/Select 会被抹掉底色边框 */
+@import "tailwindcss/utilities.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, .player, .player *));
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--text);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--menu-bg);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--on-accent);
+  --color-secondary: var(--surface-2);
+  --color-secondary-foreground: var(--text);
+  --color-muted: var(--surface-2);
+  --color-muted-foreground: var(--muted);
+  --color-accent: var(--hover-strong);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--danger);
+  --color-border: var(--border);
+  --color-input: var(--border-strong);
+  --color-ring: var(--accent);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --font-sans: "Noto Sans SC", "Source Han Sans SC", "PingFang SC",
+    "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+}
+
+/* Reka 浮层（Select/Dropdown/Dialog）入场动画，reduced-motion 全关 */
+@keyframes ui-fade-zoom {
+  from { opacity: 0; transform: scale(0.97) translateY(-2px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes ui-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.ui-pop-anim { animation: ui-fade-zoom 140ms cubic-bezier(0.22, 0.9, 0.26, 1); transform-origin: var(--reka-popper-transform-origin, center); }
+.ui-fade-anim { animation: ui-fade 160ms ease; }
+@media (prefers-reduced-motion: reduce) {
+  .ui-pop-anim, .ui-fade-anim { animation: none; }
+}
+
+/* cmdk 分组标题（任意变体选择器在无 preflight 下不稳定，直接写） */
+[cmdk-group-heading] { padding: 6px 10px; font-size: 12px; color: var(--muted); }
+[cmdk-input] { border: none !important; box-shadow: none !important; background: transparent !important; }
+[cmdk-input]:focus-visible { outline: none !important; }

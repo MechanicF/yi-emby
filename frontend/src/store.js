@@ -11,7 +11,6 @@ export const store = reactive({
   serversLoaded: false,
   views: [], // media libraries of the active server, for the top bar
   settings: null,
-  toasts: [], // Toast Stack：最多 3 条叠放
   // Bumped on server switch: App keys HomeView by this, so the home page
   // remounts and issues exactly one getHome for the new server (no
   // double request — see App.vue note).
@@ -27,27 +26,22 @@ export const store = reactive({
   shared: null,
 })
 
-let toastSeq = 0
-const toastTimers = new Map()
+// Toast = shadcn-vue Sonner（vue-sonner）；同文案去重合并计数（×N），
+// id 固定为 kind+文案，重复调用更新同一条并重置计时。
+import { toast as sonnerToast } from 'vue-sonner'
+const toastCounts = new Map()
 export function toast(message, kind = 'info') {
-  // 同文案去重合并：计数 +1 并重置消失计时，不再三条叠在一起
-  const existing = store.toasts.find((t) => t.message === message && t.kind === kind)
-  if (existing) {
-    existing.count = (existing.count || 1) + 1
-    store.toasts = [...store.toasts.filter((t) => t.id !== existing.id), existing]
-    clearTimeout(toastTimers.get(existing.id))
-    toastTimers.set(existing.id, setTimeout(() => {
-      store.toasts = store.toasts.filter((t) => t.id !== existing.id)
-      toastTimers.delete(existing.id)
-    }, 3800))
-    return
+  const id = `${kind}:${message}`
+  const count = (toastCounts.get(id) || 0) + 1
+  toastCounts.set(id, count)
+  const text = count > 1 ? `${message} ×${count}` : message
+  const opts = {
+    id, duration: 3800,
+    onDismiss: () => toastCounts.delete(id),
+    onAutoClose: () => toastCounts.delete(id),
   }
-  const id = ++toastSeq
-  store.toasts = [...store.toasts.slice(-2), { message, kind, id, count: 1 }]
-  toastTimers.set(id, setTimeout(() => {
-    store.toasts = store.toasts.filter((t) => t.id !== id)
-    toastTimers.delete(id)
-  }, 3800))
+  if (kind === 'error') sonnerToast.error(text, opts)
+  else sonnerToast.success(text, opts)
 }
 
 export function navigate(name, params = {}, { replace = false } = {}) {

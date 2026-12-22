@@ -5,6 +5,9 @@ import { store, navigate, toast } from './store.js'
 import { prefersReducedMotion } from './utils/color.js'
 import TopBar from './components/TopBar.vue'
 import WindowControls from './components/WindowControls.vue'
+import Sonner from './components/ui/Sonner.vue'
+// 命令面板懒加载：cmdk 不进首屏，Ctrl+K 前已 idle 预取
+const CommandPalette = defineAsyncComponent(() => import('./components/CommandPalette.vue'))
 import HomeView from './views/HomeView.vue'
 const LibraryView = defineAsyncComponent(() => import('./views/LibraryView.vue'))
 const CategoriesView = defineAsyncComponent(() => import('./views/CategoriesView.vue'))
@@ -246,13 +249,6 @@ watch(() => effectiveRoute.value.name, async (name) => {
 
   <img decoding="async" ref="flyEl" class="shared-fly" alt="" aria-hidden="true" />
 
-  <transition-group name="toast" tag="div" class="toast-stack" aria-live="polite">
-    <div
-      v-for="t in store.toasts" :key="t.id" class="toast"
-      :class="{ error: t.kind === 'error' }"
-    >
-      <span class="toast-ico">{{ t.kind === 'error' ? '!' : '✓' }}</span>
-      {{ t.message }}<span v-if="t.count > 1" class="toast-count">×{{ t.count }}</span>
-    </div>
-  </transition-group>
+  <Sonner />
+  <CommandPalette />
 </template>

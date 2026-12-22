@@ -1,8 +1,9 @@
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed } from 'vue'
 import { store, navigate, activeServer, serverDisplayName, toast } from '../store.js'
 import { api } from '../api/client.js'
 import WindowControls from './WindowControls.vue'
+import UiDropdownMenu from './ui/DropdownMenu.vue'
 
 // H 沉浸顶栏（0.5.0）：无侧栏。左 logo + 服务器切换下拉，中/左动态
 // 分类横排（store.views 动态生成，横向滚动 + 溢出「更多」收纳），
@@ -10,7 +11,6 @@ import WindowControls from './WindowControls.vue'
 const route = computed(() => store.route)
 const server = computed(() => activeServer())
 const settings = computed(() => store.settings)
-const openMenu = ref('') // '' | 'server' | 'more'
 const switchingId = ref(null)
 const searchText = ref('')
 
@@ -18,15 +18,6 @@ const is = (name, params) =>
   route.value.name === name &&
   (!params || Object.entries(params).every(([k, v]) => route.value.params[k] === v))
 
-function onDocClick(e) {
-  if (openMenu.value && !e.target.closest('.topbar-menu-wrap')) openMenu.value = ''
-}
-function onEsc(e) {
-  if (e.key === 'Escape') openMenu.value = ''
-}
-function toggleMenu(name) {
-  openMenu.value = openMenu.value === name ? '' : name
-}
 
 function hostOf(address) {
   try { return new URL(address).host } catch { return address || '' }
@@ -35,7 +26,6 @@ function hostOf(address) {
 // 切服整栏换分类：先清空旧 views/counts，homeEpoch++ 让 HomeView
 // 重挂载并只发一次 getHome 填充新服务器分类，history 清空。
 async function switchServer(srv) {
-  openMenu.value = ''
   if (srv.active || switchingId.value) return
   switchingId.value = srv.id
   try {
@@ -83,6 +73,25 @@ async function toggleTheme() {
 
 const duckInitial = computed(() =>
   (settings.value?.ducklog_username || 'D').slice(0, 1).toUpperCase())
+
+// 服务器切换菜单（shadcn-vue DropdownMenu / Reka，键盘与焦点管理内置）
+const serverMenuItems = computed(() => [
+  ...store.servers.map((srv) => ({
+    key: `srv-${srv.id}`, srv,
+    label: serverDisplayName(srv),
+    desc: `${hostOf(srv.address)} · ${srv.username}`,
+    checked: !!srv.active,
+    badge: switchingId.value === srv.id ? '…' : '',
+    disabled: switchingId.value === srv.id,
+  })),
+  ...(api.isMock ? [{ key: 'mock-note', label: '演示模式（mock 数据）', disabled: true }] : []),
+  { key: 'sep', separator: true },
+  { key: 'manage', label: '管理服务器…' },
+])
+function onServerMenuSelect(it) {
+  if (it.key === 'manage') navigate('servers')
+  else if (it.srv) switchServer(it.srv)
+}
 </script>
 
 <template>
@@ -91,39 +100,19 @@ const duckInitial = computed(() =>
       壹<em>Emby</em>
     </button>
 
-    <!-- 服务器切换下拉：显示服务器自报名 -->
-    <div class="topbar-menu-wrap server-switcher">
-      <button
-        class="server-pill" aria-haspopup="menu" :aria-expanded="openMenu === 'server'"
-        :title="server ? `当前服务器：${serverDisplayName(server)}（${hostOf(server.address)}），点击切换` : '添加服务器'"
-        @click.stop="toggleMenu('server')"
-      >
-        <span class="dot" :class="{ off: !server }" />
-        <span class="server-pill-name">{{ server ? serverDisplayName(server) : '未连接服务器' }}</span>
-        <span class="chev" :class="{ open: openMenu === 'server' }">▾</span>
-      </button>
-      <transition name="drop">
-        <div v-if="openMenu === 'server'" class="server-menu" role="menu" aria-label="切换服务器">
-          <button
-            v-for="srv in store.servers" :key="srv.id" class="server-menu-item" role="menuitem"
-            :disabled="switchingId === srv.id"
-            @click="switchServer(srv)"
-          >
-            <span class="dot" :class="{ off: !srv.active }" />
-            <span class="sm-info">
-              <span class="sm-nm">{{ serverDisplayName(srv) }}</span>
-              <span class="sm-ad">{{ hostOf(srv.address) }} · {{ srv.username }}</span>
-            </span>
-            <span v-if="srv.active" class="sm-check">✓</span>
-            <span v-else-if="switchingId === srv.id" class="sm-check">…</span>
-          </button>
-          <p v-if="api.isMock" class="server-menu-note">演示模式（mock 数据）</p>
-          <button class="server-menu-item manage" role="menuitem" @click="openMenu = ''; navigate('servers')">
-            <span class="sm-info"><span class="sm-nm">管理服务器…</span></span>
-          </button>
-        </div>
-      </transition>
-    </div>
+    <!-- 服务器切换下拉：shadcn-vue DropdownMenu -->
+    <UiDropdownMenu :items="serverMenuItems" label="切换服务器" @select="onServerMenuSelect">
+      <template #trigger>
+        <button
+          class="server-pill"
+          :title="server ? `当前服务器：${serverDisplayName(server)}（${hostOf(server.address)}），点击切换` : '添加服务器'"
+        >
+          <span class="dot" :class="{ off: !server }" />
+          <span class="server-pill-name">{{ server ? serverDisplayName(server) : '未连接服务器' }}</span>
+          <span class="chev">▾</span>
+        </button>
+      </template>
+    </UiDropdownMenu>
 
     <!-- C 分类单独页：顶栏只留四入口，分类去媒体库页卡片网格 -->
     <nav class="topnav-pills" aria-label="主导航" data-tauri-drag-region>
