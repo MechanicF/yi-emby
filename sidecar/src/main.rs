@@ -28,6 +28,8 @@ mod emby;
 mod imgproxy;
 #[path = "../../src-tauri/src/mpv.rs"]
 mod mpv;
+#[path = "../../src-tauri/src/playstate.rs"]
+mod playstate;
 #[path = "../../src-tauri/src/state.rs"]
 mod state;
 #[path = "../../src-tauri/src/util.rs"]

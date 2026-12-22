@@ -361,6 +361,8 @@ function findItem(id) {
 const listeners = { 'player-state': new Set(), 'player-ended': new Set(), 'player-error': new Set() }
 let player = null
 let timer = null
+let mockGen = 0
+let mockSeq = 0
 
 function emit(name, payload) { listeners[name]?.forEach((fn) => fn({ payload })) }
 function emitState() {
@@ -372,6 +374,8 @@ function emitState() {
     paused: player.paused, volume: player.volume, speed: player.speed,
     audio_track: player.audio, subtitle_track: player.subtitle,
     secondary_subtitle_track: player.secondary, buffering: false, loaded: true,
+    phase: player.paused ? 'paused' : 'playing', seq: ++mockSeq,
+    generation: mockGen, eof: false, seeking: false, start_sec: 0,
     cache_speed_bps: Math.round((2.4 + Math.sin(t / 3) * 0.7 + Math.random() * 0.3) * 1048576),
     buffer_sec: Math.round(45 + Math.sin(t / 7) * 12),
   })
@@ -560,6 +564,7 @@ export const mock = {
     if (!item) throw new Error('无法播放：条目不存在')
     const base = item._hue != null ? pub(item) : clone(item)
     const duration = (item.runtime_min || 45) * 60
+    mockGen += 1
     player = {
       itemId: item_id, position: Math.min(start_ticks / 10_000_000, duration - 1),
       duration, paused: false, volume: 80, speed: 1, audio: 1, subtitle: 4, secondary: -1,

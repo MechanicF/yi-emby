@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter};
 use crate::ducklog;
 use crate::util;
 use crate::emby::{EmbyClient, StreamCandidate};
+use crate::playstate::{now_ms, Action, Event as PlayEvent, Outcome};
 use crate::state::{AppState, PlayerStateEvent, SessionInfo, VideoRect};
 
 pub struct PlayRequest {
@@ -137,6 +138,182 @@ pub fn set_property(state: &AppState, name: &str, value: Value) -> Result<(), St
 }
 
 // ---------------------------------------------------------------------------
+// 播放状态机接线（0.6.6 Batch1）：所有事件/意图先过状态机，
+// 快照同步后才对外；转换打结构化日志；落地动作在此执行 IO。
+// ---------------------------------------------------------------------------
+
+/// 应用一个状态机事件：锁内 apply+sync，锁外打日志+执行动作。
+/// 返回 Outcome（important/want_report/rejected 供调用方决策）。
+pub fn apply_event(state: &AppState, generation: u64, ev: PlayEvent) -> Outcome {
+    let (outcome, log_line) = {
+        let mut player = state.player.lock().unwrap();
+        let outcome = player.machine.apply(generation, ev, now_ms());
+        if !outcome.rejected {
+            player.sync_snapshot();
+        }
+        let log_line = outcome
+            .transition
+            .map(|(from, to, reason)| player.machine.transition_log(from, to, reason));
+        (outcome, log_line)
+    };
+    if let Some(line) = log_line {
+        util::log(&line);
+    }
+    match &outcome.action {
+        Action::SeekTo(t) | Action::ResyncSeek(t) => {
+            let t = *t;
+            if matches!(outcome.action, Action::ResyncSeek(_)) {
+                util::log(&format!("[state] 续播回同步 seek -> {t:.1}s"));
+            }
+            if let Err(e) = send_command(state, json!(["seek", t, "absolute"])) {
+                util::log(&format!("[state] seek 落地失败 target={t:.1}: {e}"));
+            }
+        }
+        Action::SeekThenPause(t, p) => {
+            let (t, p) = (*t, *p);
+            if let Err(e) = send_command(state, json!(["seek", t, "absolute"])) {
+                util::log(&format!("[state] seek 落地失败 target={t:.1}: {e}"));
+            }
+            if let Err(e) = set_property(state, "pause", json!(p)) {
+                util::log(&format!("[state] pause 落地失败 paused={p}: {e}"));
+            }
+        }
+        Action::SetPause(p) => {
+            if let Err(e) = set_property(state, "pause", json!(p)) {
+                util::log(&format!("[state] pause 落地失败 paused={p}: {e}"));
+            }
+        }
+        Action::None => {}
+    }
+    outcome
+}
+
+/// 当前会话 generation（无会话 None）
+pub fn current_generation(state: &AppState) -> Option<u64> {
+    state.player.lock().unwrap().session.as_ref().map(|s| s.generation)
+}
+
+/// 进度上报（节流决策在状态机）：事件触发走 request_report，
+/// 被节流的记 pending 由 progress_loop tick 补报，不丢最后状态。
+/// ducklog_paused 为 Some 时连带 DuckLog pause/start（只认真实
+/// pause 转换，周期/seek 上报不打 DuckLog）。
+pub fn request_progress_report(state: &AppState, reason: &str, ducklog_paused: Option<bool>) {
+    let snapshot = {
+        let mut player = state.player.lock().unwrap();
+        if !player.machine.request_report(now_ms()) {
+            // 进度上报被节流（pending 补报），但 DuckLog pause/start
+            // 是真实转换事件，不随节流吞掉（DS P2）
+            if let Some(p) = ducklog_paused {
+                if let Some(s) = player.session.clone() {
+                    if !s.stopped_reported {
+                        let pos = player.machine.position_sec;
+                        drop(player);
+                        spawn_ducklog(state, &s, pos, p);
+                    }
+                }
+            }
+            return;
+        }
+        match player.session.clone() {
+            Some(s) if !s.stopped_reported => {
+                player.machine.mark_reported(now_ms());
+                Some((s, player.machine.position_sec, player.machine.paused))
+            }
+            _ => None,
+        }
+    };
+    if let Some((session, pos, paused)) = snapshot {
+        spawn_progress_report(state, session, pos, paused, reason, ducklog_paused);
+    }
+}
+
+/// progress_loop 每秒 tick：到期补报/周期上报决策在状态机。
+/// 返回 false 表示会话已结束/换代，loop 应退出。
+#[cfg(windows)]
+fn tick_progress_report(state: &AppState, generation: u64) -> bool {
+    let snapshot = {
+        let mut player = state.player.lock().unwrap();
+        let alive = player
+            .session
+            .as_ref()
+            .map(|s| s.generation == generation && !s.stopped_reported)
+            .unwrap_or(false);
+        if !alive {
+            return false;
+        }
+        // tick 顺带处理 seek 超时退出 seeking 相位
+        let due = player.machine.tick(now_ms());
+        player.sync_snapshot();
+        if due {
+            player.machine.mark_reported(now_ms());
+            player.session.clone().map(|s| (s, player.machine.position_sec, player.machine.paused))
+        } else {
+            None
+        }
+    };
+    if let Some((session, pos, paused)) = snapshot {
+        spawn_progress_report(state, session, pos, paused, "tick", None);
+    }
+    true
+}
+
+fn spawn_ducklog(state: &AppState, session: &SessionInfo, position_sec: f64, paused: bool) {
+    let config = state.config.clone();
+    let config_path = state.config_path.clone();
+    let (is_ep, tmdb, sn, en, dur) = (
+        session.is_episode, session.tmdb_id,
+        session.season_number, session.episode_number, session.duration_sec,
+    );
+    std::thread::spawn(move || {
+        ducklog::scrobble(
+            &config, &config_path,
+            if paused { "pause" } else { "start" },
+            is_ep, tmdb, sn, en,
+            progress_pct(position_sec, dur),
+        );
+    });
+}
+
+fn spawn_progress_report(
+    state: &AppState,
+    session: SessionInfo,
+    position_sec: f64,
+    paused: bool,
+    reason: &str,
+    ducklog_paused: Option<bool>,
+) {
+    util::log(&format!(
+        "[report] progress reason={reason} pos={position_sec:.1}s paused={paused}"
+    ));
+    let device_id = state.device_id();
+    let config = state.config.clone();
+    let config_path = state.config_path.clone();
+    std::thread::spawn(move || {
+        let client = EmbyClient::from_server(&session.server, &device_id);
+        client.report_progress(
+            &session.item_id,
+            session.media_source_id.as_deref(),
+            session.play_session_id.as_deref(),
+            &session.play_method,
+            (position_sec * 10_000_000.0) as i64,
+            paused,
+        );
+        if let Some(p) = ducklog_paused {
+            ducklog::scrobble(
+                &config,
+                &config_path,
+                if p { "pause" } else { "start" },
+                session.is_episode,
+                session.tmdb_id,
+                session.season_number,
+                session.episode_number,
+                progress_pct(position_sec, session.duration_sec),
+            );
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // 停止 / 结束处理（Emby 上报 + DuckLog + 杀进程）
 // ---------------------------------------------------------------------------
 
@@ -177,7 +354,16 @@ pub fn finalize_session(
         if let Some(s) = player.session.as_mut() {
             s.stopped_reported = true;
         }
-        let position = final_position_sec.unwrap_or(player.state.position_sec);
+        // 状态机先落终态（eof/stopping）再销毁子窗：转换顺序集中，
+        // 终态后 IPC 噪声事件一律被守卫拒绝
+        let gen = session.generation;
+        player.machine.apply(
+            gen,
+            if emit_ended { PlayEvent::Eof } else { PlayEvent::StopRequested },
+            now_ms(),
+        );
+        player.sync_snapshot();
+        let position = final_position_sec.unwrap_or(player.machine.position_sec);
         let child = player.child.take();
         let job = player.job_handle.take();
         let mpv_hwnd = player.mpv_hwnd.take();
@@ -235,11 +421,15 @@ pub fn finalize_session(
             .unwrap_or(false)
         {
             player.session = None;
+            player.last_rect = None; // 清 rect：旧矩形不得复活子窗
             player.standalone = false;
             player.stream_candidates = Vec::new();
             player.stream_candidate_index = 0;
             player.last_http_error = None;
             player.state = PlayerStateEvent::default();
+            // 状态机回 Idle 但保留 generation/seq 单调性
+            player.machine.reset_idle();
+            player.sync_snapshot();
         }
     }
     true
@@ -253,6 +443,7 @@ fn destroy_mpv(child: Option<std::process::Child>, job: Option<isize>, mpv_hwnd:
     #[cfg(windows)]
     if let Some(hwnd) = mpv_hwnd {
         win::hide_window(hwnd);
+        crate::util::log(&format!("[mpv] 子窗已隐藏并清 rect hwnd={hwnd}"));
     }
     #[cfg(not(windows))]
     let _ = mpv_hwnd;
@@ -299,6 +490,8 @@ fn close_job_handle(job: Option<isize>) {
 /// 手动停止（stop_player 命令 / 换集前 / 关窗）：先发 quit 让 mpv 优雅退出，
 /// 再走 finalize 上报。注意 finalize 会 kill 兜底。
 pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
+    crate::util::log("[mpv] stop_current 收到停播（返回/关闭）");
+    crate::imgproxy::set_playing(false);
     // DS review 0.5.3 P1：先锁定本代 generation，sleep 期间若已起新会话，
     // finalize 只结束本代，不误杀新播放。
     let generation = {
@@ -314,10 +507,17 @@ pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
     };
     let Some(generation) = generation else {
         // 没有会话也可能残留子进程，清掉（不武装关窗拦截，避免吞真关窗）
-        let (child, job, mpv_hwnd) = {
+        let (child, job, mpv_hwnd, main_hwnd) = {
             let mut player = state.player.lock().unwrap();
-            (player.child.take(), player.job_handle.take(), player.mpv_hwnd.take())
+            player.last_rect = None;
+            (player.child.take(), player.job_handle.take(), player.mpv_hwnd.take(), player.main_hwnd)
         };
+        #[cfg(windows)]
+        if let Some(main) = main_hwnd {
+            win::hide_mpv_children(main);
+        }
+        #[cfg(not(windows))]
+        let _ = main_hwnd;
         if child.is_some() {
             *state.suppress_close_until.lock().unwrap() =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -328,6 +528,9 @@ pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
     // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
     *state.suppress_close_until.lock().unwrap() =
         Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    // 先落 Stopping 终态再 quit：quit 引发的 property/end-file
+    // 噪声被守卫拒绝，不会把相位拉回 playing/paused
+    apply_event(state, generation, PlayEvent::StopRequested);
     let _ = send_command(state, json!(["quit"]));
     // 不 sleep 等优雅退出：finalize 立即隐藏子窗+kill+验证回收
     finalize_session(state, app, Some(generation), None, false);
@@ -429,6 +632,13 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
     #[cfg(not(windows))]
     let dpi_scale: Option<f64> = None;
     let effective_scale = resolve_scale(scale_factor, dpi_scale);
+    // 停播后迟到的 rect 上报（返回动画/ResizeObserver）不得复活子窗
+    {
+        let player = state.player.lock().unwrap();
+        if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
+            return;
+        }
+    }
     let (mpv_hwnd, main_hwnd, standalone, changed) = {
         let mut player = state.player.lock().unwrap();
         // last_scale 存生效 scale（locate_child_loop 定位时直接用）
@@ -698,8 +908,15 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
     args.push("--cache=yes".to_string());
     // 缓冲调优（0.5.5）：预读 60s、缓存上限 180s、起播不等满缓冲，
     // 慢服直串首帧更快、抖动时不断流。
-    args.push("--demuxer-readahead-secs=60".to_string());
-    args.push("--cache-secs=180".to_string());
+    args.push("--demuxer-readahead-secs=30".to_string());
+    args.push("--cache-secs=120".to_string());
+    // 0.6.5 周期卡顿（真机日志：cache 满 180s 仍每 ~4s Audio underrun
+    // + Dropped，排除网络/弹幕/Anime4K）：audio-buffer 默认 0.2s 太小，
+    // wasapi 欠载即卡；25fps 片源在 144Hz 屏上 audio 同步周期性 judder，
+    // display-resample 平滑。framedrop=vo 保音频时钟不被慢帧拖住。
+    args.push("--audio-buffer=1".to_string());
+    args.push("--video-sync=display-resample".to_string());
+    args.push("--framedrop=vo".to_string());
     args.push("--cache-pause-initial=no".to_string());
     if let Some(dir) = input.cache_dir {
         args.push(format!("--demuxer-cache-dir={}", dir.display()));
@@ -1098,11 +1315,20 @@ pub fn start(
         let generation = session.generation;
         {
             let mut player = state.player.lock().unwrap();
-            player.state = PlayerStateEvent {
-                position_sec: req.start_sec,
-                duration_sec: session.duration_sec,
-                ..PlayerStateEvent::default()
-            };
+            player.state = PlayerStateEvent::default();
+            player.machine.apply(
+                session.generation,
+                PlayEvent::Start {
+                    start_sec: req.start_sec,
+                    duration_sec: session.duration_sec,
+                },
+                now_ms(),
+            );
+            player.sync_snapshot();
+            util::log(&format!(
+                "[state] gen={} seq={} idle->loading reason=start pos={:.1} dur={:.1}",
+                session.generation, player.machine.seq, req.start_sec, session.duration_sec
+            ));
             player.session = Some(session);
             player.ipc_writer = Some(pipe);
             player.child = Some(child);
@@ -1132,6 +1358,7 @@ pub fn start(
             (9, "cache-speed"),
             (10, "demuxer-cache-duration"),
             (11, "track-list"),
+            (12, "secondary-sid"),
         ] {
             let _ = send_command(state, json!(["observe_property", id, name]));
         }
@@ -1159,7 +1386,8 @@ pub fn start(
         }
         {
             let state = state.clone();
-            std::thread::spawn(move || progress_loop(state, generation));
+            crate::imgproxy::set_playing(true);
+                std::thread::spawn(move || progress_loop(state, generation));
         }
         let notice = if embedded {
             None
@@ -1265,29 +1493,13 @@ fn locate_child_loop(state: AppState, generation: u64) {
 
 #[cfg(windows)]
 fn progress_loop(state: AppState, generation: u64) {
+    // 1s tick：上报节流/补报/seek 超时决策全在状态机
+    // （旧版固定 sleep 15s，暂停/seek 的最后状态可能迟到 15s）
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(10));
-        let snapshot = {
-            let player = state.player.lock().unwrap();
-            match &player.session {
-                Some(s) if s.generation == generation && !s.stopped_reported => {
-                    Some((s.clone(), player.state.position_sec, player.state.paused))
-                }
-                _ => None,
-            }
-        };
-        let Some((session, position_sec, paused)) = snapshot else {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if !tick_progress_report(&state, generation) {
             return;
-        };
-        let client = EmbyClient::from_server(&session.server, &state.device_id());
-        client.report_progress(
-            &session.item_id,
-            session.media_source_id.as_deref(),
-            session.play_session_id.as_deref(),
-            &session.play_method,
-            (position_sec * 10_000_000.0) as i64,
-            paused,
-        );
+        }
     }
 }
 
@@ -1329,124 +1541,109 @@ fn ipc_reader_loop(
             Some("property-change") => {
                 let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let data = v.get("data").cloned().unwrap_or(Value::Null);
-                let (event, important) = {
-                    let mut player = state.player.lock().unwrap();
-                    // 会话已被新播放取代时，旧读线程直接退出
-                    let current = player
-                        .session
-                        .as_ref()
-                        .map(|s| s.generation == generation)
-                        .unwrap_or(false);
-                    if !current {
-                        return;
+                // 会话已被新播放取代时，旧读线程直接退出
+                if current_generation(&state) != Some(generation) {
+                    return;
+                }
+                // 状态机字段（pos/dur/pause/buffering）先过状态机；
+                // 音量/速率/轨道/徽标是非状态机字段，直写快照+bump seq
+                let mut important = false;
+                let mut want_pause_report: Option<bool> = None;
+                match name {
+                    "time-pos" => {
+                        if let Some(pos) = data.as_f64() {
+                            let out = apply_event(&state, generation, PlayEvent::Position(pos));
+                            important = out.important;
+                        }
                     }
-                    let mut important = false;
-                    match name {
-                        "time-pos" => {
-                            if let Some(pos) = data.as_f64() {
-                                player.state.position_sec = pos;
-                            }
+                    "duration" => {
+                        if let Some(dur) = data.as_f64() {
+                            important = apply_event(&state, generation, PlayEvent::Duration(dur)).important;
                         }
-                        "duration" => {
-                            if let Some(dur) = data.as_f64() {
-                                player.state.duration_sec = dur;
-                                important = true;
-                            }
-                        }
-                        "pause" => {
-                            if let Some(p) = data.as_bool() {
-                                if player.state.paused != p {
-                                    crate::util::log(&format!("[pause] mpv 状态变化 paused={p} pos={:.1}s", player.state.position_sec));
-                                }
-                                player.state.paused = p;
-                                important = true;
-                            }
-                        }
-                        "volume" => {
-                            if let Some(vol) = data.as_f64() {
-                                player.state.volume = vol;
-                            }
-                        }
-                        "speed" => {
-                            if let Some(sp) = data.as_f64() {
-                                player.state.speed = sp;
-                                important = true;
-                            }
-                        }
-                        "aid" => {
-                            player.state.audio_track = parse_track_id(&data);
-                            important = true;
-                        }
-                        "sid" => {
-                            player.state.subtitle_track = parse_track_id(&data);
-                            important = true;
-                        }
-                        "track-list" => {
-                            // 弹幕 ASS 轨注入后在此认领：外挂字幕轨
-                            // title=yiemby-danmu -> secondary-sid（画面内渲染，
-                            // DOM 弹幕被 mpv 子窗盖住的根治，0.6.2）
-                            if let Some(tracks) = data.as_array() {
-                                let found = tracks.iter().find(|t| {
-                                    t.get("type").and_then(|x| x.as_str()) == Some("sub")
-                                        && t.get("title").and_then(|x| x.as_str()) == Some("yiemby-danmu")
-                                }).and_then(|t| t.get("id")).and_then(|x| x.as_i64());
-                                if let Some(id) = found {
-                                    if player.danmu_track_id != Some(id) {
-                                        player.danmu_track_id = Some(id);
-                                        crate::util::log(&format!("[danmu] ASS 轨已认领 id={id}"));
-                                    }
-                                    if player.danmu_wanted {
-                                        drop(player);
-                                        let _ = set_property(&state, "secondary-sid", json!(id));
-                                        // 重新取锁恢复后续统一处理
-                                        player = state.player.lock().unwrap();
-                                    }
-                                }
-                            }
-                        }
-                        "paused-for-cache" => {
-                            if let Some(b) = data.as_bool() {
-                                player.state.buffering = b;
-                                important = true;
-                            }
-                        }
-                        // 速率/缓冲不标 important：250ms 节流足够前端显示，
-                        // 避免 cache-speed 高频变化把事件打爆
-                        "cache-speed" => {
-                            player.state.cache_speed_bps = nonneg_f64(&data);
-                        }
-                        "demuxer-cache-duration" => {
-                            player.state.buffer_sec = nonneg_f64(&data);
-                        }
-                        _ => {}
                     }
-                    (player.state.clone(), important)
-                };
+                    "pause" => {
+                        if let Some(p) = data.as_bool() {
+                            let out = apply_event(&state, generation, PlayEvent::PauseChanged(p));
+                            important = out.important;
+                            if out.want_report {
+                                // 命令与 input.conf 按键暂停都汇到这里上报
+                                // （旧版按键暂停要等 15s 周期才同步服务器）
+                                want_pause_report = Some(p);
+                                util::log(&format!("[pause] mpv 状态变化 paused={p}"));
+                            }
+                        }
+                    }
+                    "paused-for-cache" => {
+                        if let Some(b) = data.as_bool() {
+                            important = apply_event(&state, generation, PlayEvent::BufferingChanged(b)).important;
+                        }
+                    }
+                    "volume" | "speed" | "aid" | "sid" | "secondary-sid"
+                    | "cache-speed" | "demuxer-cache-duration" => {
+                        let mut player = state.player.lock().unwrap();
+                        match name {
+                            "volume" => if let Some(vol) = data.as_f64() { player.state.volume = vol; },
+                            "speed" => if let Some(sp) = data.as_f64() { player.state.speed = sp; important = true; },
+                            "aid" => { player.state.audio_track = parse_track_id(&data); important = true; },
+                            "sid" => { player.state.subtitle_track = parse_track_id(&data); important = true; },
+                            "secondary-sid" => { player.state.secondary_subtitle_track = parse_track_id(&data); important = true; },
+                            "cache-speed" => player.state.cache_speed_bps = nonneg_f64(&data),
+                            _ => player.state.buffer_sec = nonneg_f64(&data),
+                        }
+                        // 任何字段变化都推进 seq：否则同 seq 快照被
+                        // 前端守卫丢弃（暂停时改音量同步不到 UI）
+                        player.machine.bump_seq();
+                        player.sync_snapshot();
+                    }
+                    "track-list" => {
+                        // 弹幕 ASS 轨注入后在此认领：外挂字幕轨
+                        // title=yiemby-danmu -> secondary-sid（0.6.2）
+                        let found = data.as_array().and_then(|tracks| {
+                            tracks.iter().find(|t| {
+                                t.get("type").and_then(|x| x.as_str()) == Some("sub")
+                                    && t.get("title").and_then(|x| x.as_str()) == Some("yiemby-danmu")
+                            }).and_then(|t| t.get("id")).and_then(|x| x.as_i64())
+                        });
+                        if let Some(id) = found {
+                            let wanted = {
+                                let mut player = state.player.lock().unwrap();
+                                if player.danmu_track_id != Some(id) {
+                                    player.danmu_track_id = Some(id);
+                                    util::log(&format!("[danmu] ASS 轨已认领 id={id}"));
+                                }
+                                player.danmu_wanted
+                            };
+                            if wanted {
+                                let _ = set_property(&state, "secondary-sid", json!(id));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(p) = want_pause_report {
+                    request_progress_report(&state, "pause-change", Some(p));
+                }
                 // 节流：重要变化立即发，time-pos 至多 4 次/秒
                 if important || last_emit.elapsed() >= std::time::Duration::from_millis(250) {
                     last_emit = std::time::Instant::now();
+                    let event = state.player.lock().unwrap().state.clone();
                     let _ = app.emit("player-state", &event);
                 }
             }
             Some("playback-restart") => {
-                // 首帧已渲染（黑屏看门狗信号）；seek 后也会触发，幂等
-                let event = {
-                    let mut player = state.player.lock().unwrap();
-                    if !player.state.first_frame {
-                        util::log("[mpv] 首帧已渲染 (playback-restart)");
-                    }
-                    player.state.first_frame = true;
-                    player.state.clone()
-                };
+                // 首帧已渲染（黑屏看门狗信号）；seek 后触发则 seek 完成
+                let was_first = state.player.lock().unwrap().machine.first_frame;
+                if !was_first {
+                    util::log("[mpv] 首帧已渲染 (playback-restart)");
+                }
+                apply_event(&state, generation, PlayEvent::FirstFrame);
+                let event = state.player.lock().unwrap().state.clone();
                 let _ = app.emit("player-state", &event);
             }
             Some("file-loaded") => {
-                let (kind, idx, total, event) = {
+                let (kind, idx, total) = {
                     let mut player = state.player.lock().unwrap();
                     player.last_http_error = None;
-                    player.state.loaded = true;
-                    player.state.buffering = false;
-                    let event = player.state.clone();
                     (
                         player
                             .stream_candidates
@@ -1455,18 +1652,23 @@ fn ipc_reader_loop(
                             .unwrap_or_default(),
                         player.stream_candidate_index + 1,
                         player.stream_candidates.len(),
-                        event,
                     )
                 };
-                util::log(&format!(
-                    "[mpv] 流打开成功 形态={kind} ({idx}/{total})"
-                ));
+                // 状态机 loaded：loading 期排队的 seek/pause 在此落地
+                apply_event(&state, generation, PlayEvent::FileLoaded);
+                util::log(&format!("[mpv] 流打开成功 形态={kind} ({idx}/{total})"));
+                let event = state.player.lock().unwrap().state.clone();
                 let _ = app.emit("player-state", &event);
             }
             Some("end-file") => {
                 let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
                 if reason == "eof" {
                     ended_naturally = true;
+                    // 先落 Ended 终态+发快照，前端据 phase 知道播完，
+                    // 再 finalize（发 player-ended/销毁/上报）
+                    apply_event(&state, generation, PlayEvent::Eof);
+                    let event = state.player.lock().unwrap().state.clone();
+                    let _ = app.emit("player-state", &event);
                     let duration = {
                         let player = state.player.lock().unwrap();
                         player
@@ -1569,6 +1771,11 @@ fn ipc_reader_loop(
                             resume_sec,
                             util::redact_url(&candidate.url)
                         ));
+                        apply_event(
+                            &state,
+                            generation,
+                            PlayEvent::CandidateRetry { resume_sec },
+                        );
                         match send_command(
                             &state,
                             loadfile_command(&candidate.url, resume_sec),
@@ -1597,6 +1804,7 @@ fn ipc_reader_loop(
                             total
                         ));
                     }
+                    apply_event(&state, generation, PlayEvent::EndError);
                     let _ = app.emit(
                         "player-error",
                         json!({ "message": "播放失败：服务器流打开出错，请重试或换一集" }),
@@ -1658,6 +1866,7 @@ fn ipc_reader_loop(
             if !tail.is_empty() {
                 util::log(&format!("[mpv] 异常退出 mpv.log 尾部: {tail}"));
             }
+            apply_event(&state, generation, PlayEvent::EndError);
             let _ = app.emit(
                 "player-error",
                 json!({ "message": "播放内核异常退出，已停止播放（日志见数据目录 yiemby.log）" }),
@@ -1847,7 +2056,17 @@ mod win {
     pub fn hide_window(hwnd: isize) {
         unsafe {
             let _ = ShowWindow(hwnd as Hwnd, 0); // SW_HIDE
+            // 清 rect：缩到 0 并移出客户区，残留帧无处可画
+            let _ = SetWindowPos(hwnd as Hwnd, HWND_TOP, -32000, -32000, 0, 0,
+                SWP_NOACTIVATE | 0x0080 /* SWP_HIDEWINDOW */);
             let _ = PostMessageW(hwnd as Hwnd, 0x0010, 0, 0); // WM_CLOSE
+        }
+    }
+
+    /// 枚举主窗子窗隐藏 mpv 子窗（mpv_hwnd 丢失/过期时的兜底销毁）。
+    pub fn hide_mpv_children(main_hwnd: isize) {
+        if let Some(child) = find_mpv_child(main_hwnd) {
+            hide_window(child);
         }
     }
 

@@ -5,6 +5,7 @@ mod ducklog;
 mod imgproxy;
 mod emby;
 mod mpv;
+mod playstate;
 mod state;
 mod util;
 

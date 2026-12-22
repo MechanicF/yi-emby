@@ -1011,58 +1011,6 @@ fn value_i64(value: &Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
 }
 
-/// 暂停/恢复连带上报：后台线程 + 3 秒合并节流（0.6.3）。
-/// 旧版在 player_cmd 内同步 HTTP ~1s，连点暂停/恢复 Progress 洪水
-/// 触发 429 且命令排队，用户感「暂停后不能继续」。
-static LAST_PAUSE_REPORT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-fn report_pause_change(st: &AppState, paused: bool) {
-    {
-        let mut last = LAST_PAUSE_REPORT.lock().unwrap();
-        if last.map(|t| t.elapsed() < std::time::Duration::from_secs(3)).unwrap_or(false) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    }
-    let st = st.clone();
-    std::thread::spawn(move || report_pause_change_inner(&st, paused));
-}
-fn report_pause_change_inner(st: &AppState, paused: bool) {
-    let snapshot = {
-        let player = st.player.lock().unwrap();
-        player
-            .session
-            .clone()
-            .map(|s| (s, player.state.position_sec))
-    };
-    let Some((session, position_sec)) = snapshot else {
-        return;
-    };
-    let client = EmbyClient::from_server(&session.server, &st.device_id());
-    client.report_progress(
-        &session.item_id,
-        session.media_source_id.as_deref(),
-        session.play_session_id.as_deref(),
-        &session.play_method,
-        (position_sec * 10_000_000.0) as i64,
-        paused,
-    );
-    let pct = if session.duration_sec > 0.0 {
-        (position_sec / session.duration_sec * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    ducklog::scrobble(
-        &st.config,
-        &st.config_path,
-        if paused { "pause" } else { "start" },
-        session.is_episode,
-        session.tmdb_id,
-        session.season_number,
-        session.episode_number,
-        pct,
-    );
-}
-
 #[tauri::command]
 pub async fn player_cmd(
     window: WebviewWindow,
@@ -1085,36 +1033,64 @@ pub async fn player_cmd(
                 let msg = value.as_str().unwrap_or("");
                 crate::util::log(&format!("[ui] {}", &msg.chars().take(200).collect::<String>()));
             }
-            "pause" => {
-                crate::util::log("[pause] 收到 pause 命令 -> mpv set pause=true");
-                mpv::set_property(&st, "pause", json!(true))?;
-                crate::util::log("[pause] mpv pause=true 已发送");
-                report_pause_change(&st, true);
-            }
-            "resume" => {
-                crate::util::log("[pause] 收到 resume 命令 -> mpv set pause=false");
-                mpv::set_property(&st, "pause", json!(false))?;
-                crate::util::log("[pause] mpv pause=false 已发送");
-                report_pause_change(&st, false);
-            }
-            "toggle" => {
-                // mpv cycle avoids acting on a stale observed paused value;
-                // flip local state optimistically for progress reporting.
-                let new_paused = {
-                    let mut p = st.player.lock().unwrap();
-                    p.state.paused = !p.state.paused;
-                    p.state.paused
+            // 暂停/恢复/toggle/seek（0.6.6 状态机）：命令只记意图并
+            // 发 mpv，paused/position 快照等 mpv property-change 回来
+            // 才改（单一事实源）；上报由状态机节流+trailing 补报，
+            // 在 mpv.rs 的 PauseChanged 处触发（含 input.conf 按键）。
+            "pause" | "resume" | "toggle" => {
+                crate::util::log(&format!("[pause] 收到 {cmd} 命令"));
+                let Some(gen) = mpv::current_generation(&st) else {
+                    return Err("播放器未运行".to_string());
                 };
-                mpv::send_command(&st, json!(["cycle", "pause"]))?;
-                report_pause_change(&st, new_paused);
+                let target = if cmd == "toggle" {
+                    let t = {
+                        let mut p = st.player.lock().unwrap();
+                        let t = p.machine.toggle_intent(gen, crate::playstate::now_ms());
+                        p.sync_snapshot();
+                        t
+                    };
+                    match t {
+                        Some(t) => t,
+                        None => {
+                            crate::util::log("[pause] toggle 被状态机拒绝（终态）");
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let t = cmd == "pause";
+                    let out = mpv::apply_event(
+                        &st, gen, crate::playstate::Event::PauseIntent(t));
+                    if out.rejected {
+                        crate::util::log("[pause] 意图被状态机拒绝（终态）");
+                        return Ok(());
+                    }
+                    t
+                };
+                crate::util::log(&format!("[pause] {cmd} -> mpv set pause={target}"));
+                mpv::set_property(&st, "pause", json!(target))?;
+                crate::util::log(&format!("[pause] mpv pause={target} 已发送"));
             }
-            "seek_to" => {
-                let sec = value_f64(&value).ok_or("seek_to 需要秒数")?;
-                mpv::send_command(&st, json!(["seek", sec.max(0.0), "absolute"]))?;
-            }
-            "seek_by" => {
-                let sec = value_f64(&value).ok_or("seek_by 需要秒数")?;
-                mpv::send_command(&st, json!(["seek", sec, "relative"]))?;
+            "seek_to" | "seek_by" => {
+                let Some(gen) = mpv::current_generation(&st) else {
+                    return Err("播放器未运行".to_string());
+                };
+                let v = value_f64(&value).ok_or("seek 需要秒数")?;
+                let target = if cmd == "seek_to" {
+                    v
+                } else {
+                    st.player.lock().unwrap().machine.position_sec + v
+                };
+                // SeekIntent 内含钳制/loading 排队/seeking 相位；
+                // action=SeekTo 时 apply_event 已落地发 mpv
+                let out = mpv::apply_event(
+                    &st, gen, crate::playstate::Event::SeekIntent(target));
+                if out.rejected {
+                    crate::util::log("[seek] 意图被状态机拒绝（终态）");
+                    return Ok(());
+                }
+                crate::util::log(&format!("[seek] {cmd} -> target={target:.1}s"));
+                // seek 后位置要变：记 pending，节流到期带新位置补报
+                st.player.lock().unwrap().machine.request_report_deferred();
             }
             "volume" => {
                 let vol = value_f64(&value).ok_or("volume 需要 0-100")?;

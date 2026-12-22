@@ -50,6 +50,12 @@ function armLoadStuck() {
 }
 const loaded = ref(false)
 let cmdQueue = [] // 加载期操作排队，loaded 后顺序执行（seek 只留最新）
+// 0.6.6 状态机快照：phase/seq/generation 来自 sidecar 单一事实源，
+// 前端只读快照、不再散落事件推断；旧快照（同代 seq 不增/旧代）丢弃
+const phase = ref('idle')
+let snapGen = -1
+let snapSeq = -1
+let pendingPause = null // 已发未确认的暂停意图（连点按意图取反，UI 仍等快照）
 const error = ref('')
 const showUi = ref(true)
 const openMenu = ref(null) // speed | audio | subtitle | anime4k
@@ -294,6 +300,8 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
   position.value = startTicks / 10_000_000
   duration.value = (item.runtime_min || 0) * 60
   paused.value = false
+  phase.value = 'loading'
+  snapGen = -1; snapSeq = -1; pendingPause = null
   chapters.value = []
   resetRate()
   clearDanmu(startTicks / 10_000_000)
@@ -341,9 +349,10 @@ async function cmd(c, value = null) {
     cmdQueue.push([c, value])
     return
   }
-  try { await api.playerCmd(c, value) } catch (e) {
-    if (starting.value || /未运行|未加载/.test(e.message)) return
+  try { await api.playerCmd(c, value); return true } catch (e) {
+    if (starting.value || /未运行|未加载/.test(e.message)) return false
     toast(e.message, 'error')
+    return false
   }
 }
 async function flushCmdQueue() {
@@ -355,10 +364,15 @@ async function flushCmdQueue() {
 }
 
 const togglePause = () => {
-  paused.value = !paused.value
-  // 逐环日志（0.6.4）：前端意图 -> sidecar -> mpv -> 状态事件回同步
-  api.playerCmd('ui_log', `togglePause -> ${paused.value ? 'pause' : 'resume'} starting=${starting.value}`).catch(() => {})
-  cmd(paused.value ? 'pause' : 'resume'); pokeUi()
+  // 0.6.6：只发意图、不乐观翻转 UI；paused 以 sidecar 快照为准。
+  // 连点时按已发意图取反，避免快照未回时两次都发同一方向。
+  const target = !(pendingPause ?? paused.value)
+  pendingPause = target
+  api.playerCmd('ui_log', `togglePause -> ${target ? 'pause' : 'resume'} starting=${starting.value}`).catch(() => {})
+  cmd(target ? 'pause' : 'resume').then((ok) => {
+    // 命令失败且无快照确认：清意图，下次 toggle 按快照事实走
+    if (ok === false && pendingPause === target && !starting.value) pendingPause = null
+  }); pokeUi()
 }
 const seekBy = (s) => {
   position.value = Math.max(0, Math.min(position.value + s, duration.value || position.value + s))
@@ -466,9 +480,12 @@ async function playNext() {
 async function exit() {
   if (leaving) return
   leaving = true // 主动退出：此后 player-error 不再 toast
-  // 0.6.1：先返回再停播。stopPlayer 含 mpv quit 等待+进度上报，
-  // sidecar 串行 dispatch 时 await 它会把人卡在播放页（真机卡死）。
-  api.stopPlayer().catch(() => {})
+  // Batch0：先销毁 mpv 子窗再返回（残留画面/弹幕盖首页根源是先返回）。
+  // 限时 900ms 防停播卡死把人卡在播放页；超时也返回，后端继续销毁。
+  await Promise.race([
+    api.stopPlayer().catch(() => {}),
+    new Promise((r) => setTimeout(r, 900)),
+  ])
   if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}) }
   goBack()
 }
@@ -929,6 +946,13 @@ onMounted(async () => {
   danmuRaf = requestAnimationFrame(danmuFrame)
   unlisteners.push(await api.on('player-state', ({ payload }) => {
     if (disposed || !payload) return
+    // 快照守卫：旧代/同代旧 seq 是迟到事件，丢弃防状态回滚
+    if (payload.generation != null && payload.seq != null) {
+      if (payload.generation < snapGen) return
+      if (payload.generation === snapGen && payload.seq <= snapSeq) return
+      snapGen = payload.generation; snapSeq = payload.seq
+    }
+    if (payload.phase) phase.value = payload.phase
     updateRate(payload)
     if (payload.position_sec != null && scrubbing.value == null) {
       // 弹幕时钟校准：大跳变（外部 seek/切集）重排，小漂移平滑靠拢
@@ -939,6 +963,7 @@ onMounted(async () => {
     if (scrubbing.value == null) position.value = payload.position_sec ?? position.value
     if (payload.duration_sec) duration.value = payload.duration_sec
     paused.value = !!payload.paused
+    if (pendingPause != null && pendingPause === paused.value) pendingPause = null
     if (payload.volume != null) volume.value = payload.volume
     if (payload.speed != null) speed.value = payload.speed
     if (payload.audio_track != null) curAudio.value = payload.audio_track
@@ -998,7 +1023,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', reportRectBurst)
   resizeObserver?.disconnect()
   unlisteners.forEach((fn) => { try { fn() } catch { /* noop */ } })
-  if (!leaving) api.stopPlayer().catch(() => {}) // exit() 已停播不重复调
+  api.stopPlayer().catch(() => {}) // Batch0：卸载必停播（幂等），杜绝残留子窗
 })
 </script>
 

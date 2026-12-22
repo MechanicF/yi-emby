@@ -27,6 +27,13 @@ pub fn normalize_limits(cap_mb: i64, refresh_days: i64) -> (i64, i64) {
     (cap, days)
 }
 
+static PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 播放中图片拉取降并发（0.6.5）：海报批量拉取与播放流抢代理带宽，
+/// 播放时并发 8->2，停播恢复。缓存命中不受影响。
+pub fn set_playing(playing: bool) {
+    PLAYING.store(playing, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn set_limits(cap_mb: i64, refresh_days: i64) {
     let (cap_mb, refresh_days) = normalize_limits(cap_mb, refresh_days);
     CAP_MB.store(cap_mb, Ordering::Relaxed);
@@ -294,7 +301,7 @@ impl FetchPermit {
     fn acquire() -> Self {
         let (lock, cvar) = &FETCH_SEM;
         let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= 8 {
+        while *n >= if PLAYING.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 8 } {
             n = cvar.wait(n).unwrap_or_else(|e| e.into_inner());
         }
         *n += 1;
@@ -341,8 +348,14 @@ fn fetch_once(url: &str) -> Result<Vec<u8>, String> {
         .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .set("Accept", "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8");
     if let Some(token) = api_key_of(url) {
+        // 鉴权头全套（0.6.5 nyamedia 切服图片全灭）：部分服/反代只认
+        // Authorization: MediaBrowser Token= 或 X-MediaBrowser-Token，
+        // 只带 X-Emby-Token+query api_key 被 403。token 取自该图 URL
+        // 自身 query（按服生成），切服不会串 token。
         req = req
             .set("X-Emby-Token", &token)
+            .set("X-MediaBrowser-Token", &token)
+            .set("Authorization", &format!("MediaBrowser Token=\"{token}\""))
             .set(
                 "X-Emby-Authorization",
                 &format!(

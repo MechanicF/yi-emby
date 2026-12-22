@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::{Config, StoredServer};
 use crate::emby::StreamCandidate;
+use crate::playstate::PlayMachine;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -111,6 +112,19 @@ pub struct PlayerStateEvent {
     pub cache_speed_bps: f64,
     /// 已缓冲时长（秒，mpv demuxer-cache-duration；0.4.0）
     pub buffer_sec: f64,
+    /// 副字幕轨（-1=关；前端一直读这个字段，0.6.6 前真实快照缺失）
+    pub secondary_subtitle_track: i64,
+    /// 状态机相位（0.6.6 Batch1）：idle/loading/playing/paused/
+    /// buffering/seeking/ended/stopping/error，前端只读快照
+    pub phase: String,
+    /// 快照序号（同 generation 内单调递增，前端丢弃旧快照）
+    pub seq: u64,
+    /// 播放代次（换集/重播自增）
+    pub generation: u64,
+    pub eof: bool,
+    pub seeking: bool,
+    /// 本次续播起始位置（回同步基准）
+    pub start_sec: f64,
 }
 
 impl Default for PlayerStateEvent {
@@ -128,6 +142,13 @@ impl Default for PlayerStateEvent {
             first_frame: false,
             cache_speed_bps: 0.0,
             buffer_sec: 0.0,
+            secondary_subtitle_track: -1,
+            phase: "idle".to_string(),
+            seq: 0,
+            generation: 0,
+            eof: false,
+            seeking: false,
+            start_sec: 0.0,
         }
     }
 }
@@ -171,6 +192,29 @@ pub struct PlayerShared {
     /// 把 yiemby-danmu 外挂轨设为 secondary-sid；关弹幕置 false 并摘轨。
     pub danmu_wanted: bool,
     pub danmu_track_id: Option<i64>,
+    /// 播放状态机（0.6.6 Batch1 单一事实源）：state 快照的
+    /// phase/pos/paused/buffering/loaded 等字段由此同步
+    pub machine: PlayMachine,
+}
+
+impl PlayerShared {
+    /// 把状态机事实同步进对外快照（音量/速率/轨道/速率徽标等
+    /// 非状态机字段保留原值）。每次 apply 后调用。
+    pub fn sync_snapshot(&mut self) {
+        let m = &self.machine;
+        self.state.position_sec = m.position_sec;
+        self.state.duration_sec = m.duration_sec;
+        self.state.paused = m.paused;
+        self.state.buffering = m.buffering;
+        self.state.loaded = m.loaded;
+        self.state.first_frame = m.first_frame;
+        self.state.phase = m.phase.as_str().to_string();
+        self.state.seq = m.seq;
+        self.state.generation = m.generation;
+        self.state.eof = m.eof;
+        self.state.seeking = m.seeking;
+        self.state.start_sec = m.start_sec;
+    }
 }
 
 impl Default for PlayerShared {
@@ -195,6 +239,7 @@ impl Default for PlayerShared {
             danmu_track_id: None,
             stream_start_sec: 0.0,
             last_http_error: None,
+            machine: PlayMachine::default(),
         }
     }
 }
