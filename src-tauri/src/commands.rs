@@ -1497,76 +1497,60 @@ pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 dm.1e.lol，
-// 已探活无 token）。匹配与解析都是纯逻辑可单测；网络走 spawn_blocking，
-// 超时 15s，错误给人话、细节脱敏进日志。
-// danmu_enabled 开关由前端决定调不调命令，后端不拦截。
+// 弹幕（0.6.7 Batch2 候选版）：弹弹play 兼容 API，内置默认地址不写明
+// （设置留空=内置、填了=自定义；UI/README/日志均无明文）。
+// 候选匹配逻辑在 crate::danmaku（借 dd-danmaku/uosc_danmaku 流程思路
+// Rust 重写）：规范化/别名/季集解析/评分/错源识别/去重。
+// 网络独立于图片代理：独立超时（搜索 9s 不重试、评论 15s 重试一次）、
+// 变体并发上限 3、候选/评论内存缓存（TTL+容量上限）。
+// danmu_enabled 开关由前端决定调不调命令；关时播放路径零弹幕请求。
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize)]
-pub struct DanmuMatch {
-    pub episode_id: i64,
-    pub anime_title: String,
-    pub episode_title: String,
-}
+pub use crate::danmaku::DanmuMatch;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DanmuComment {
     pub time_sec: f64,
     pub text: String,
-    /// 十进制 RGB（如 16777215 = 白色），前端转 CSS 颜色
     pub color: i64,
-    /// 1 滚动 / 4 底部 / 5 顶部（其余模式归一为 1，前端只处理这三种）
     pub mode: i64,
 }
 
-/// 读并校验弹幕 API 基地址：空 / 非 http(s) 给人话错误（设置里可改）。
 fn danmu_base_url(st: &AppState) -> Result<String, String> {
     let raw = st.config.lock().unwrap().settings.danmu_api_url.clone();
     let base = crate::config::normalize_danmu_api_url(&raw);
-    if base.is_empty() {
-        return Err("弹幕 API 地址未设置，请在设置里填写弹幕接口地址".to_string());
-    }
     let lower = base.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        util::log(&format!(
-            "[danmu] API 地址 scheme 不合法: {}",
-            util::truncate(&util::redact_text(&base), 200)
-        ));
-        return Err(
-            "弹幕 API 地址不正确（需以 http:// 或 https:// 开头），请在设置里检查".to_string(),
-        );
+        util::log("[danmu] 自定义接口地址 scheme 不合法");
+        return Err("弹幕接口地址不正确（需以 http:// 或 https:// 开头），请在设置里检查".to_string());
     }
     Ok(base)
 }
 
-/// GET JSON（超时 20s + 失败重试一次；服务端 search 实测可达 4.5s+，
-/// 旧 6s 超时在慢网络全灭）。加载中前端只提示匹配中，不报失败。
-fn danmu_get_json(url: &str, action: &str) -> Result<Value, String> {
-    match danmu_get_json_once(url, action) {
+/// 日志只记动作/状态/耗时，绝不记接口地址（内置或自定义都不进日志）。
+fn danmu_get_json(url: &str, action: &str, timeout_secs: u64, retry: bool) -> Result<Value, String> {
+    match danmu_get_json_once(url, action, timeout_secs) {
         Ok(v) => Ok(v),
-        Err(e) => {
-            util::log(&format!("[danmu] {action} 首次失败，重试一次: {e}"));
-            danmu_get_json_once(url, action)
+        Err(e) if retry => {
+            util::log(&format!("[danmu] {action} 首次失败，重试一次"));
+            danmu_get_json_once(url, action, timeout_secs).map_err(|_| e)
         }
+        Err(e) => Err(e),
     }
 }
-fn danmu_get_json_once(url: &str, action: &str) -> Result<Value, String> {
+fn danmu_get_json_once(url: &str, action: &str, timeout_secs: u64) -> Result<Value, String> {
     let agent = crate::util::with_current_proxy(
         ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(20))
-            .timeout_connect(std::time::Duration::from_secs(8))
-            .timeout_read(std::time::Duration::from_secs(20)),
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .timeout_connect(std::time::Duration::from_secs(6))
+            .timeout_read(std::time::Duration::from_secs(timeout_secs)),
     )
     .build();
     let started = std::time::Instant::now();
     let result = agent
         .get(url)
         .set("Accept", "application/json")
-        .set(
-            "User-Agent",
-            &format!("YiEmby/{}", env!("CARGO_PKG_VERSION")),
-        )
+        .set("User-Agent", &format!("YiEmby/{}", env!("CARGO_PKG_VERSION")))
         .call();
     let ms = started.elapsed().as_millis();
     match result {
@@ -1574,359 +1558,203 @@ fn danmu_get_json_once(url: &str, action: &str) -> Result<Value, String> {
             let status = resp.status();
             match resp.into_json::<Value>() {
                 Ok(v) => {
-                    util::log(&format!(
-                        "[danmu] GET {} -> HTTP {status} {ms}ms",
-                        util::truncate(&util::redact_url(url), 300)
-                    ));
+                    util::log(&format!("[danmu] {action} HTTP {status} {ms}ms"));
                     Ok(v)
                 }
-                Err(e) => {
-                    util::log(&format!(
-                        "[danmu] GET {} -> HTTP {status} {ms}ms JSON 解析失败: {e}",
-                        util::truncate(&util::redact_url(url), 300)
-                    ));
+                Err(_) => {
+                    util::log(&format!("[danmu] {action} HTTP {status} {ms}ms JSON 解析失败"));
                     Err(format!("{action}失败：弹幕服务响应异常，请稍后重试"))
                 }
             }
         }
         Err(ureq::Error::Status(code, _)) => {
-            util::log(&format!(
-                "[danmu] GET {} -> HTTP {code} {ms}ms",
-                util::truncate(&util::redact_url(url), 300)
-            ));
+            util::log(&format!("[danmu] {action} HTTP {code} {ms}ms"));
             Err(format!("{action}失败：弹幕服务返回 HTTP {code}"))
         }
         Err(ureq::Error::Transport(t)) => {
-            let detail = t.to_string();
-            util::log(&format!(
-                "[danmu] GET {} -> 传输失败 {ms}ms: {}",
-                util::truncate(&util::redact_url(url), 300),
-                util::truncate(&util::redact_text(&detail), 300)
-            ));
-            let lower = detail.to_ascii_lowercase();
-            if lower.contains("timed out") || lower.contains("timeout") {
-                Err(format!(
-                    "{action}失败：请求弹幕服务超时，请检查网络或设置里的弹幕接口地址"
-                ))
+            util::log(&format!("[danmu] {action} 传输失败 {ms}ms"));
+            let detail = t.to_string().to_ascii_lowercase();
+            if detail.contains("timed out") || detail.contains("timeout") {
+                Err(format!("{action}失败：请求弹幕服务超时，请检查网络或设置里的弹幕接口"))
             } else {
-                Err(format!(
-                    "{action}失败：无法连接弹幕服务，请检查网络或设置里的弹幕接口地址"
-                ))
+                Err(format!("{action}失败：无法连接弹幕服务，请检查网络或设置里的弹幕接口"))
             }
         }
     }
 }
 
-/// 标题规范化（打分用）：只留字母数字（含 CJK），英文转小写，
-/// 空格/标点/全半角符号差异不影响匹配。
-fn normalize_title(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+// ---- 候选/评论缓存（独立于图片代理，TTL+容量上限，键为哈希不落地址）----
+struct CacheEntry<T> {
+    value: T,
+    expires: std::time::Instant,
+    inserted: std::time::Instant,
 }
-
-/// 标题相似度打分（纯逻辑，可单测）：完全相等 100；一方包含另一方
-/// 70–100（按长度比，季名后缀类差异走这里）；否则字符二元组 Dice ×60。
-fn title_match_score(query: &str, candidate: &str) -> f64 {
-    let q = normalize_title(query);
-    let c = normalize_title(candidate);
-    if q.is_empty() || c.is_empty() {
-        return 0.0;
+fn cache_get<T: Clone>(
+    cache: &std::sync::Mutex<std::collections::HashMap<u64, CacheEntry<T>>>,
+    key: u64,
+) -> Option<T> {
+    let mut map = cache.lock().unwrap();
+    match map.get(&key) {
+        Some(e) if e.expires > std::time::Instant::now() => Some(e.value.clone()),
+        Some(_) => {
+            map.remove(&key);
+            None
+        }
+        None => None,
     }
-    if q == c {
-        return 100.0;
-    }
-    if c.contains(&q) || q.contains(&c) {
-        let (short, long) = if q.chars().count() <= c.chars().count() {
-            (q.chars().count(), c.chars().count())
+}
+fn cache_put<T>(
+    cache: &std::sync::Mutex<std::collections::HashMap<u64, CacheEntry<T>>>,
+    key: u64,
+    value: T,
+    ttl: std::time::Duration,
+    cap: usize,
+) {
+    let mut map = cache.lock().unwrap();
+    let now = std::time::Instant::now();
+    map.retain(|_, e| e.expires > now);
+    while map.len() >= cap {
+        if let Some(oldest) = map.iter().min_by_key(|(_, e)| e.inserted).map(|(k, _)| *k) {
+            map.remove(&oldest);
         } else {
-            (c.chars().count(), q.chars().count())
-        };
-        return 70.0 + 30.0 * (short as f64 / long as f64);
+            break;
+        }
     }
-    let bigrams = |s: &str| -> Vec<(char, char)> {
-        let chars: Vec<char> = s.chars().collect();
-        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    map.insert(key, CacheEntry { value, expires: now + ttl, inserted: now });
+}
+fn hash_key(parts: &[&str]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+    }
+    h.finish()
+}
+fn candidate_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, CacheEntry<Vec<DanmuMatch>>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, CacheEntry<Vec<DanmuMatch>>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+fn comment_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, CacheEntry<Vec<DanmuComment>>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, CacheEntry<Vec<DanmuComment>>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 多变体并发搜索（上限 3 线程）+ 合并评分。首轮带集号参数，
+/// 无候选时换口径兜底（去集号 / 电影带 episode=1）。
+fn search_candidates(base: &str, title: &str, episode: Option<i64>) -> Result<Vec<DanmuMatch>, String> {
+    let variants = crate::danmaku::query_variants(title);
+    if variants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fetch = |variant: &str, ep: Option<i64>| -> Result<Value, String> {
+        let mut url = format!("{base}/api/v2/search/episodes?anime={}", emby::url_encode(variant));
+        if let Some(n) = ep {
+            url.push_str(&format!("&episode={n}"));
+        }
+        danmu_get_json(&url, "搜索弹幕", 9, false)
     };
-    let qb = bigrams(&q);
-    let cb = bigrams(&c);
-    if qb.is_empty() || cb.is_empty() {
-        return 0.0;
-    }
-    let mut cb_rest = cb.clone();
-    let mut hits = 0usize;
-    for gram in &qb {
-        if let Some(pos) = cb_rest.iter().position(|g| g == gram) {
-            cb_rest.remove(pos);
-            hits += 1;
-        }
-    }
-    60.0 * (2.0 * hits as f64 / (qb.len() + cb.len()) as f64)
-}
-
-/// 从集标题里抠集号（纯逻辑，可单测）。dm.1e.lol 实测标题形态：
-/// 「【bilibili1】 第1话 冒险的结束」「【qq】 第1季[普通话版] 第12话」
-/// 「【migu】 《葬送的芙莉莲》01冒险的结束」「【qq】 铃芽之旅（原声版）」。
-/// 优先级：第N话/集/回（取最后一个）> EPn > 最后一个 <=999 的数字串
-/// （年份 2023 这类四位数不算集号）；都没有 -> None。
-fn episode_number_from_title(title: &str) -> Option<i64> {
-    let chars: Vec<char> = title.chars().collect();
-    let mut found: Option<i64> = None;
-    for i in 0..chars.len() {
-        if chars[i] == '第' {
-            let mut j = i + 1;
-            let mut num = String::new();
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                num.push(chars[j]);
-                j += 1;
-            }
-            if !num.is_empty()
-                && j < chars.len()
-                && matches!(chars[j], '话' | '話' | '集' | '回' | '期')
-            {
-                found = num.parse::<i64>().ok().or(found);
-            }
-        }
-    }
-    if let Some(n) = found.filter(|n| *n > 0) {
-        return Some(n);
-    }
-    // EPn（大小写不敏感；"episode" 的 ep 后跟字母不算）
-    let lower = title.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i + 2 < bytes.len() {
-        if bytes[i] == b'e' && bytes[i + 1] == b'p' {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > start {
-                if let Ok(n) = lower[start..j].parse::<i64>() {
-                    if n > 0 {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    // 兜底：最后一个 <=999 的数字串（源站前缀 bilibili1 的 1 也会命中，
-    // 电影条目当第 1 集处理无害；年份被排除）
-    let mut current = String::new();
-    let mut last: Option<i64> = None;
-    for ch in title.chars() {
-        if ch.is_ascii_digit() {
-            current.push(ch);
-        } else if !current.is_empty() {
-            if let Ok(n) = current.parse::<i64>() {
-                if (1..=999).contains(&n) {
-                    last = Some(n);
-                }
-            }
-            current.clear();
-        }
-    }
-    if !current.is_empty() {
-        if let Ok(n) = current.parse::<i64>() {
-            if (1..=999).contains(&n) {
-                last = Some(n);
-            }
-        }
-    }
-    last
-}
-
-/// 从搜索响应里选最匹配的一集（纯逻辑，可单测）。
-/// 响应形状：{animes:[{animeId,animeTitle,episodes:[{episodeId,episodeTitle}]}]}
-/// 评分 = 标题分 + 集数分：集号对上 +50；API 已按 episode 过滤到单集
-/// （集标题抠不出号）+20；集号明确不对上直接排除。电影（episode=None）
-/// 偏好单集条目/第 1 集。多个候选时标题分 <30 视为没匹配上（宁缺毋滥，
-/// 挂错弹幕比没弹幕更难受）；只有一个候选时信任服务端搜索结果。
-fn pick_danmu_matches(resp: &Value, title: &str, episode: Option<i64>) -> Vec<DanmuMatch> {
-    let Some(animes) = resp.get("animes").and_then(|v| v.as_array()) else { return Vec::new() };
-    let mut scored: Vec<(f64, DanmuMatch)> = Vec::new();
-    for anime in animes {
-        let anime_title = anime
-            .get("animeTitle")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let title_score = title_match_score(title, &anime_title);
-        if animes.len() > 1 && title_score < 30.0 {
-            continue;
-        }
-        let Some(episodes) = anime.get("episodes").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for ep in episodes {
-            let episode_id = ep
-                .get("episodeId")
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    let run_round = |ep: Option<i64>| -> (Vec<Value>, Option<String>) {
+        let mut resps = Vec::new();
+        let mut last_err = None;
+        for chunk in variants.chunks(3) {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|v| {
+                    let v = v.clone();
+                    let base = base.to_string();
+                    std::thread::spawn(move || {
+                        let mut url = format!("{base}/api/v2/search/episodes?anime={}", emby::url_encode(&v));
+                        if let Some(n) = ep {
+                            url.push_str(&format!("&episode={n}"));
+                        }
+                        danmu_get_json(&url, "搜索弹幕", 9, false)
+                    })
                 })
-                .filter(|id| *id > 0);
-            let Some(episode_id) = episode_id else {
-                continue;
-            };
-            let episode_title = ep
-                .get("episodeTitle")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let parsed = episode_number_from_title(&episode_title);
-            let episode_score = match episode {
-                Some(want) => match parsed {
-                    Some(n) if n == want => 50.0,
-                    Some(_) => continue, // 集号明确不对，排除
-                    None if episodes.len() == 1 => 20.0,
-                    None => 0.0,
-                },
-                None => {
-                    let mut score = 0.0;
-                    if episodes.len() == 1 {
-                        score += 10.0; // 电影通常单集条目
-                    }
-                    match parsed {
-                        Some(1) => score += 10.0,
-                        None => score += 5.0, // 「剧场版」类无集号标题
-                        Some(_) => {}
-                    }
-                    score
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(resp)) => resps.push(resp),
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => last_err = Some("搜索弹幕失败：后台线程异常".to_string()),
                 }
-            };
-            let total = title_score + episode_score;
-            scored.push((total, DanmuMatch {
-                episode_id,
-                anime_title: anime_title.clone(),
-                episode_title,
-            }));
+            }
+        }
+        (resps, last_err)
+    };
+    let (resps, err) = run_round(episode);
+    let mut out = crate::danmaku::pick_candidates(&resps, title, episode);
+    if out.is_empty() {
+        // 换集号口径兜底（绝对集号 vs 季内集号 / 电影单集）
+        let fallback_ep = match episode {
+            Some(_) => None,
+            None => Some(1),
+        };
+        if let Ok(resp) = fetch(&variants[0], fallback_ep) {
+            out = crate::danmaku::pick_candidates(&[resp], title, episode);
         }
     }
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut seen = std::collections::HashSet::new();
-    scored.into_iter().map(|(_, m)| m)
-        .filter(|m| seen.insert(m.episode_id)).take(8).collect()
+    if out.is_empty() {
+        if resps.is_empty() {
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
 }
 
-fn pick_danmu_match(resp: &Value, title: &str, episode: Option<i64>) -> Option<DanmuMatch> {
-    pick_danmu_matches(resp, title, episode).into_iter().next()
+#[tauri::command]
+pub async fn danmu_match_candidates(
+    state: State<'_, AppState>,
+    title: String,
+    episode: Option<i64>,
+    force: Option<bool>,
+) -> Result<Vec<DanmuMatch>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = danmu_base_url(&st)?;
+        let episode = episode.filter(|n| *n > 0);
+        let key = hash_key(&[&base, &crate::danmaku::normalize_key(&title), &episode.map(|n| n.to_string()).unwrap_or_default()]);
+        if force != Some(true) {
+            if let Some(hit) = cache_get(candidate_cache(), key) {
+                util::log(&format!("[danmu] 候选缓存命中 {} 个 title={title:?} episode={episode:?}", hit.len()));
+                return Ok(hit);
+            }
+        }
+        let out = search_candidates(&base, &title, episode)?;
+        let ttl = if out.is_empty() {
+            std::time::Duration::from_secs(300)
+        } else {
+            std::time::Duration::from_secs(1800)
+        };
+        cache_put(candidate_cache(), key, out.clone(), ttl, 128);
+        util::log(&format!(
+            "[danmu] 候选 {} 个 title={title:?} episode={episode:?} 首选分={}",
+            out.len(),
+            out.first().map(|m| m.score.to_string()).unwrap_or_else(|| "-".into())
+        ));
+        Ok(out)
+    })
+    .await
 }
 
-/// 按标题（+集号）匹配弹幕库条目。没匹配上返回 Ok(None)（前端静默无弹幕），
-/// 只有地址没配/网络/服务错误才 Err。
-/// 兼容策略：带 episode 参数查不到就去掉参数重查（服务端集号口径可能与
-/// Emby 不一致，如绝对集号 vs 季内集号），靠集标题抠号选集；电影
-/// （episode=None）先不带参数，查不到再带 episode=1 重查。
 #[tauri::command]
 pub async fn danmu_match(
     state: State<'_, AppState>,
     title: String,
     episode: Option<i64>,
 ) -> Result<Option<DanmuMatch>, String> {
-    let st = state.inner().clone();
-    blocking(move || {
-        let title = title.trim().to_string();
-        if title.is_empty() {
-            return Ok(None);
-        }
-        let base = danmu_base_url(&st)?;
-        let episode = episode.filter(|n| *n > 0);
-        let attempts: Vec<Option<i64>> = match episode {
-            Some(n) => vec![Some(n), None],
-            None => vec![None, Some(1)],
-        };
-        let last = attempts.len() - 1;
-        for (i, attempt_episode) in attempts.into_iter().enumerate() {
-            let mut url = format!(
-                "{base}/api/v2/search/episodes?anime={}",
-                emby::url_encode(&title)
-            );
-            if let Some(n) = attempt_episode {
-                url.push_str(&format!("&episode={n}"));
-            }
-            match danmu_get_json(&url, "匹配弹幕") {
-                Ok(resp) => {
-                    let matched = pick_danmu_match(&resp, &title, episode);
-                    if matched.is_some() || i == last {
-                        match &matched {
-                            Some(m) => util::log(&format!(
-                                "[danmu] 匹配成功 title={title:?} episode={episode:?} -> episode_id={} anime={:?} ep={:?}",
-                                m.episode_id, m.anime_title, m.episode_title
-                            )),
-                            None => util::log(&format!(
-                                "[danmu] 未匹配到弹幕 title={title:?} episode={episode:?}"
-                            )),
-                        }
-                        return Ok(matched);
-                    }
-                    // 本轮没匹配上，换一种 episode 参数口径再试
-                }
-                Err(e) => {
-                    if i == last {
-                        return Err(e);
-                    }
-                    util::log(&format!(
-                        "[danmu] 搜索失败，换 episode 参数口径重试: {e}"
-                    ));
-                }
-            }
-        }
-        Ok(None)
-    })
-    .await
+    let list = danmu_match_candidates(state, title, episode, None).await?;
+    Ok(list.into_iter().next())
 }
 
-/// 候选链（0.6.3）：首选源 0 条时前端依次换候选，不再一棵树吊死。
-#[tauri::command]
-pub async fn danmu_match_candidates(
-    state: State<'_, AppState>,
-    title: String,
-    episode: Option<i64>,
-) -> Result<Vec<DanmuMatch>, String> {
-    let st = state.inner().clone();
-    blocking(move || {
-        let title = title.trim().to_string();
-        if title.is_empty() { return Ok(Vec::new()); }
-        let base = danmu_base_url(&st)?;
-        let episode = episode.filter(|n| *n > 0);
-        let attempts: Vec<Option<i64>> = match episode {
-            Some(n) => vec![Some(n), None],
-            None => vec![None, Some(1)],
-        };
-        let mut out: Vec<DanmuMatch> = Vec::new();
-        let mut last_err: Option<String> = None;
-        for attempt_episode in attempts {
-            let mut url = format!("{base}/api/v2/search/episodes?anime={}", emby::url_encode(&title));
-            if let Some(n) = attempt_episode { url.push_str(&format!("&episode={n}")); }
-            match danmu_get_json(&url, "匹配弹幕") {
-                Ok(resp) => {
-                    for m in pick_danmu_matches(&resp, &title, episode) {
-                        if !out.iter().any(|x| x.episode_id == m.episode_id) { out.push(m); }
-                    }
-                    if out.len() >= 5 { break; }
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        if out.is_empty() {
-            if let Some(e) = last_err { return Err(e); }
-        }
-        util::log(&format!("[danmu] 候选 {} 个 title={title:?} episode={episode:?}", out.len()));
-        Ok(out.into_iter().take(8).collect())
-    }).await
-}
-
-/// 解析单条弹幕的 p 字段（纯逻辑，可单测）：
-/// p = "time,mode,color,uid"（弹弹play 格式），m = 文本。
-/// 容错：time 解析不出/为负/文本为空 -> None（跳过该条）；
-/// mode 解析不出或非 1/4/5 -> 1 滚动；color 解析不出/越界 -> 白色。
 fn parse_danmu_comment(p: &str, m: &str) -> Option<DanmuComment> {
     let text = m.trim().to_string();
     if text.is_empty() {
@@ -1952,40 +1780,36 @@ fn parse_danmu_comment(p: &str, m: &str) -> Option<DanmuComment> {
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|c| (0..=0xFF_FFFF).contains(c))
         .unwrap_or(0xFF_FFFF);
-    Some(DanmuComment {
-        time_sec,
-        text,
-        color,
-        mode,
-    })
+    Some(DanmuComment { time_sec, text, color, mode })
 }
 
-/// 解析评论响应（纯逻辑，可单测）：
-/// {count, comments:[{p:"time,mode,color,uid", m:"text"}]}，
-/// 坏条目跳过，结果按 time_sec 升序（前端播放时顺序消费）。
+/// 解析评论响应：坏条目跳过、按时间升序、关联源重复去重
+/// （同文本 1.5 秒桶内只留一条，防 ASS 堆墙）。
 fn parse_danmu_comments(resp: &Value) -> Vec<DanmuComment> {
     let mut out: Vec<DanmuComment> = resp
         .get("comments")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| {
-                    let p = item.get("p")?.as_str()?;
-                    let m = item.get("m")?.as_str()?;
-                    parse_danmu_comment(p, m)
-                })
+                .filter_map(|item| parse_danmu_comment(item.get("p")?.as_str()?, item.get("m")?.as_str()?))
                 .collect()
         })
         .unwrap_or_default();
-    out.sort_by(|a, b| {
-        a.time_sec
-            .partial_cmp(&b.time_sec)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    out.sort_by(|a, b| a.time_sec.partial_cmp(&b.time_sec).unwrap_or(std::cmp::Ordering::Equal));
+    let mut last_seen: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    out.retain(|c| {
+        let key = crate::danmaku::normalize_key(&c.text);
+        match last_seen.get(&key) {
+            Some(t) if c.time_sec - t < 1.5 => false,
+            _ => {
+                last_seen.insert(key, c.time_sec);
+                true
+            }
+        }
     });
     out
 }
 
-/// 拉取某集全部弹幕（含关联源 withRelated=true）。
 #[tauri::command]
 pub async fn danmu_comments(
     state: State<'_, AppState>,
@@ -1997,21 +1821,40 @@ pub async fn danmu_comments(
             return Err("弹幕条目 id 不正确，请重新匹配弹幕".to_string());
         }
         let base = danmu_base_url(&st)?;
+        let key = hash_key(&[&base, &episode_id.to_string()]);
+        if let Some(hit) = cache_get(comment_cache(), key) {
+            util::log(&format!("[danmu] 评论缓存命中 episode_id={episode_id} {} 条", hit.len()));
+            return Ok(hit);
+        }
         let url = format!("{base}/api/v2/comment/{episode_id}?withRelated=true");
-        let resp = danmu_get_json(&url, "加载弹幕")?;
+        let resp = danmu_get_json(&url, "加载弹幕", 15, true)?;
         let comments = parse_danmu_comments(&resp);
-        util::log(&format!(
-            "[danmu] episode_id={episode_id} 弹幕 {} 条",
-            comments.len()
-        ));
+        util::log(&format!("[danmu] episode_id={episode_id} 弹幕 {} 条（去重后）", comments.len()));
+        // 空结果短缓存（60s）防连环换源反复打同一空源，又不挡源站补数据太久
+        let ttl = if comments.is_empty() {
+            std::time::Duration::from_secs(60)
+        } else {
+            std::time::Duration::from_secs(1800)
+        };
+        if comments.len() <= 30_000 {
+            cache_put(comment_cache(), key, comments.clone(), ttl, 16);
+        }
         Ok(comments)
     })
     .await
 }
 
-#[cfg(test)]
 mod danmu_tests {
     use super::*;
+    fn title_match_score(q: &str, c: &str) -> f64 {
+        crate::danmaku::title_score(&crate::danmaku::parse_title(q), &crate::danmaku::parse_title(c)).0
+    }
+    fn episode_number_from_title(t: &str) -> Option<i64> {
+        crate::danmaku::episode_number_from_title(t)
+    }
+    fn pick_danmu_match(resp: &Value, title: &str, episode: Option<i64>) -> Option<DanmuMatch> {
+        crate::danmaku::pick_candidates(std::slice::from_ref(resp), title, episode).into_iter().next()
+    }
 
     #[test]
     fn parse_p_field_modes_and_colors() {
@@ -2068,6 +1911,13 @@ mod danmu_tests {
         // 响应形状不对 -> 空，不 panic
         assert!(parse_danmu_comments(&json!({})).is_empty());
         assert!(parse_danmu_comments(&json!({"comments": "nope"})).is_empty());
+        // 关联源重复：同文本近时间只留一条
+        let dup = json!({"comments": [
+            {"p": "10.0,1,16777215,a", "m": "前方高能"},
+            {"p": "10.5,1,16777215,b", "m": "前方高能！"},
+            {"p": "30.0,1,16777215,c", "m": "前方高能"}
+        ]});
+        assert_eq!(parse_danmu_comments(&dup).len(), 2);
     }
 
     #[test]
@@ -2075,8 +1925,9 @@ mod danmu_tests {
         assert_eq!(title_match_score("葬送的芙莉莲", "葬送的芙莉莲"), 100.0);
         // 标点/空格差异不影响相等
         assert_eq!(title_match_score("Re:从零开始", "Re 从零开始"), 100.0);
-        // 包含（季名后缀）高分但低于相等
-        let contains = title_match_score("葬送的芙莉莲", "葬送的芙莉莲 第二季");
+        // 季名后缀剥离后 core 相等（季差异在候选总分里另算）
+        assert_eq!(title_match_score("葬送的芙莉莲", "葬送的芙莉莲 第二季"), 100.0);
+        let contains = title_match_score("芙莉莲", "葬送的芙莉莲");
         assert!(contains > 70.0 && contains < 100.0, "{contains}");
         // 无关标题低分
         assert!(title_match_score("葬送的芙莉莲", "进击的巨人") < 30.0);
@@ -2090,7 +1941,7 @@ mod danmu_tests {
         assert_eq!(episode_number_from_title("EP03 开始"), Some(3));
         assert_eq!(episode_number_from_title("剧场版"), None);
         assert_eq!(episode_number_from_title(""), None);
-        // dm.1e.lol 实测标题形态（2026-12-22 探活）
+        // 实测标题形态（2026-12-22 探活）
         assert_eq!(
             episode_number_from_title("【bilibili1】 第1话 冒险的结束"),
             Some(1)

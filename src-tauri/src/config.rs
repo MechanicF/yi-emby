@@ -45,7 +45,12 @@ pub fn default_home_layout() -> String {
 // ---------------------------------------------------------------------------
 
 pub const DEFAULT_THEME: &str = "light";
-pub const DEFAULT_DANMU_API_URL: &str = "https://dm.1e.lol";
+/// 内置弹幕接口（0.6.7 起不写明）：XOR 编码存放，界面/README/日志
+/// 均不出现明文；设置留空 = 用内置默认，填了 = 用自定义。
+const DEFAULT_DANMU_API_XOR: &[u8] = &[50, 46, 46, 42, 41, 96, 117, 117, 62, 55, 116, 107, 63, 116, 54, 53, 54];
+pub fn default_danmu_api_url() -> String {
+    DEFAULT_DANMU_API_XOR.iter().map(|b| (b ^ 0x5a) as char).collect()
+}
 pub const DEFAULT_DANMU_OPACITY: f64 = 0.85;
 pub const DEFAULT_DANMU_FONT_SIZE: i64 = 22;
 pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
@@ -56,9 +61,6 @@ pub fn default_theme() -> String {
 pub fn default_true() -> bool { true }
 fn default_danmu_enabled() -> bool {
     true
-}
-pub fn default_danmu_api_url() -> String {
-    DEFAULT_DANMU_API_URL.to_string()
 }
 pub fn default_danmu_opacity() -> f64 {
     DEFAULT_DANMU_OPACITY
@@ -106,7 +108,7 @@ pub fn validate_danmu_speed(value: f64) -> f64 {
 /// danmu 命令使用时校验并报错，错误能浮到前端。
 pub fn normalize_danmu_api_url(input: &str) -> String {
     let v = input.trim().trim_end_matches('/').trim();
-    if v.is_empty() { DEFAULT_DANMU_API_URL.to_string() } else { v.to_string() }
+    if v.is_empty() { default_danmu_api_url() } else { v.to_string() }
 }
 
 /// 校验首页编排：长度上限 4096 + JSON 数组形状（1..=32 个对象，
@@ -178,9 +180,8 @@ pub struct StoredSettings {
     /// 弹幕开关（0.4.0，旧配置缺省开）。
     #[serde(default = "default_danmu_enabled")]
     pub danmu_enabled: bool,
-    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 dm.1e.lol）。
-    /// 空串 = 用户清空，danmu 命令报错提示，不自动恢复默认。
-    #[serde(default = "default_danmu_api_url")]
+    /// 弹幕 API 自定义地址；空串 = 内置默认（不落盘明文、不回前端）。
+    #[serde(default)]
     pub danmu_api_url: String,
     /// 弹幕不透明度 0.1–1（0.4.0，缺省 0.85）。
     #[serde(default = "default_danmu_opacity")]
@@ -269,7 +270,7 @@ impl Default for StoredSettings {
             home_layout: default_home_layout(),
             theme: default_theme(),
             danmu_enabled: default_danmu_enabled(),
-            danmu_api_url: default_danmu_api_url(),
+            danmu_api_url: String::new(),
             danmu_opacity: default_danmu_opacity(),
             danmu_font_size: default_danmu_font_size(),
             danmu_speed: default_danmu_speed(),
@@ -505,7 +506,7 @@ impl Config {
             danmu_enabled: Some(self.settings.danmu_enabled),
             danmu_api_url: Some({
                 let u = normalize_danmu_api_url(&self.settings.danmu_api_url);
-                if u == DEFAULT_DANMU_API_URL { String::new() } else { u }
+                if u == default_danmu_api_url() { String::new() } else { u }
             }),
             danmu_opacity: Some(validate_danmu_opacity(self.settings.danmu_opacity)),
             danmu_font_size: Some(validate_danmu_font_size(self.settings.danmu_font_size)),
@@ -573,7 +574,9 @@ impl Config {
         if let Some(url) = &dto.danmu_api_url {
             // 超长视为坏值保留现值；空串 = 用内置默认（normalize 处理）
             if url.trim().len() <= 512 {
-                self.settings.danmu_api_url = normalize_danmu_api_url(url);
+                let n = normalize_danmu_api_url(url);
+                self.settings.danmu_api_url =
+                    if n == default_danmu_api_url() { String::new() } else { n };
             }
         }
         if let Some(opacity) = dto.danmu_opacity {
@@ -762,7 +765,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(text).unwrap();
         assert_eq!(cfg.settings.theme, "light");
         assert!(cfg.settings.danmu_enabled);
-        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_api_url, ""); // 内置默认不落明文
         assert_eq!(cfg.settings.danmu_opacity, 0.85);
         assert_eq!(cfg.settings.danmu_font_size, 22);
         assert_eq!(cfg.settings.danmu_speed, 1.0);
@@ -855,15 +858,16 @@ mod tests {
         assert_eq!(validate_danmu_speed(f64::INFINITY), DEFAULT_DANMU_SPEED);
 
         // API 地址：清空=内置默认；超长保留现值
-        dto.danmu_api_url = Some("  https://dm.1e.lol///  ".to_string());
+        dto.danmu_api_url = Some(format!("  {}///  ", default_danmu_api_url()));
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_api_url, ""); // 内置默认不落明文
         dto.danmu_api_url = Some("x".repeat(600));
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_api_url, ""); // 内置默认不落明文
         dto.danmu_api_url = Some("".to_string());
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, DEFAULT_DANMU_API_URL);
+        assert_eq!(cfg.settings.danmu_api_url, "");
+        assert!(normalize_danmu_api_url("").starts_with("https://"));
         assert_eq!(cfg.settings_dto().danmu_api_url.as_deref(), Some(""));
     }
 }

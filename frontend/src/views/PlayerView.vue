@@ -56,6 +56,7 @@ const phase = ref('idle')
 let snapGen = -1
 let snapSeq = -1
 let pendingPause = null // 已发未确认的暂停意图（连点按意图取反，UI 仍等快照）
+let pendingPauseTimer = 0
 const error = ref('')
 const showUi = ref(true)
 const openMenu = ref(null) // speed | audio | subtitle | anime4k
@@ -370,8 +371,12 @@ const togglePause = () => {
   pendingPause = target
   api.playerCmd('ui_log', `togglePause -> ${target ? 'pause' : 'resume'} starting=${starting.value}`).catch(() => {})
   cmd(target ? 'pause' : 'resume').then((ok) => {
-    // 命令失败且无快照确认：清意图，下次 toggle 按快照事实走
-    if (ok === false && pendingPause === target && !starting.value) pendingPause = null
+    // 命令失败且无快照确认：延迟清意图——快速连点仍按意图交替，
+    // 停顿后重试则按快照事实重发同方向（0.6.7 验收实锤立即清会同向连发）
+    if (ok === false && pendingPause === target && !starting.value) {
+      clearTimeout(pendingPauseTimer)
+      pendingPauseTimer = setTimeout(() => { if (pendingPause === target) pendingPause = null }, 800)
+    }
   }); pokeUi()
 }
 const seekBy = (s) => {
@@ -601,6 +606,9 @@ let danmuOnTouched = false // 用户在播放页手动切换后，不再被 sett
 const danmuStatus = ref('idle') // idle | loading | ok | none | error
 const danmuCount = ref(0)
 const danmuSource = ref('')
+const danmuCandidates = ref([]) // 候选源列表（弹窗可看可手动换源）
+const danmuCurrentId = ref(null)
+const danmuTried = ref({}) // episode_id -> 条数（0=空源，弹窗标注）
 const danmuLayerEl = ref(null)
 let danmuList = [] // 已排序 [{time_sec,text,color,mode}]，非响应式
 let assCache = { key: '', ass: '' } // 同集 ASS 缓存（0.6.4）
@@ -703,7 +711,7 @@ function buildDanmaku() {
 }
 // 字号/速度设置变化时重建（播放中改设置即时生效）
 watch(() => [danmuSettings.value.opacity, danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight], () => {
-  if (danmuList.length) buildDanmaku()
+  if (danmuList.length && danmuOn.value) buildDanmaku()
 })
 
 function clearDanmu(atSec = 0) {
@@ -711,6 +719,9 @@ function clearDanmu(atSec = 0) {
   danmuSeq++
   danmuList = []
   danmuCount.value = 0
+  danmuCandidates.value = []
+  danmuCurrentId.value = null
+  danmuTried.value = {}
   danmuStatus.value = 'idle'
   destroyDanmaku()
   danmuClock = atSec
@@ -723,43 +734,54 @@ function resetDanmuClock(t) {
   danmuSyncEvent()
 }
 
-async function loadDanmu(item) {
-  if (!item || typeof api.danmuMatch !== 'function') return
+async function loadDanmu(item, opts = {}) {
+  // 开关关时播放路径零弹幕请求（Batch2 A/B 验收口径）
+  if (!item || !danmuOn.value || typeof api.danmuMatch !== 'function') return
   const seq = ++danmuSeq
   danmuStatus.value = 'loading'
-  // 剧集用剧名 + 集数匹配；电影用片名、集数 null
   const titleForMatch = item.type === 'Episode' ? (item.series_name || item.name) : item.name
   const episode = item.type === 'Episode' ? (item.episode_number ?? null) : null
   try {
-    // 候选链：首选源 0 条自动换下一个（真机错源 0 条实锤）
-    let candidates = []
-    if (typeof api.danmuMatchCandidates === 'function') {
-      candidates = await api.danmuMatchCandidates(titleForMatch, episode).catch(() => [])
+    let candidates = opts.manualId != null ? danmuCandidates.value : []
+    if (opts.manualId == null) {
+      if (typeof api.danmuMatchCandidates === 'function') {
+        candidates = await api.danmuMatchCandidates(titleForMatch, episode, !!opts.force).catch(() => [])
+      }
+      if (!candidates?.length) {
+        const m = await api.danmuMatch(titleForMatch, episode)
+        if (m?.episode_id) candidates = [m]
+      }
+      if (seq !== danmuSeq || disposed || !danmuOn.value) return
+      danmuCandidates.value = candidates || []
+      if (!opts.force) danmuTried.value = {}
     }
-    if (!candidates?.length) {
-      const m = await api.danmuMatch(titleForMatch, episode)
-      if (m?.episode_id) candidates = [m]
+    if (!candidates.length) { danmuStatus.value = 'none'; danmuSource.value = ''; danmuCurrentId.value = null; return }
+    // 手动换源只试所选；自动按评分依次试：0 条换下一个，
+    // 稀疏源（<3 条，疑似错源）也继续找、保留最丰满的兜底。
+    const pool = opts.manualId != null
+      ? candidates.filter((c) => String(c.episode_id) === String(opts.manualId))
+      : candidates.slice(0, 8)
+    let best = null
+    for (const cand of pool) {
+      const comments = await api.danmuComments(cand.episode_id).catch(() => [])
+      if (seq !== danmuSeq || disposed || !danmuOn.value) return
+      const list = (Array.isArray(comments) ? comments : [])
+        .filter((c) => c && Number.isFinite(c.time_sec) && c.text)
+        .sort((a, b) => a.time_sec - b.time_sec)
+      danmuTried.value = { ...danmuTried.value, [cand.episode_id]: list.length }
+      if (!best || list.length > best.list.length) best = { cand, list }
+      if (list.length >= 100) break // 丰满即停；稀疏/中等继续找更丰满的（DS P2）
     }
-    if (seq !== danmuSeq || disposed) return
-    if (!candidates.length) { danmuStatus.value = 'none'; danmuSource.value = ''; return }
-    let comments = []
-    for (const cand of candidates.slice(0, 5)) {
-      danmuSource.value = cand.anime_title || ''
-      comments = await api.danmuComments(cand.episode_id).catch(() => [])
-      if (seq !== danmuSeq || disposed) return
-      if (comments?.length) break
-    }
-    danmuList = (Array.isArray(comments) ? comments : [])
-      .filter((c) => c && Number.isFinite(c.time_sec) && c.text)
-      .sort((a, b) => a.time_sec - b.time_sec)
+    danmuList = best?.list || []
+    danmuCurrentId.value = best?.cand?.episode_id ?? null
+    danmuSource.value = best?.cand?.anime_title || ''
     danmuCount.value = danmuList.length
     danmuStatus.value = danmuList.length ? 'ok' : 'none'
     await nextTick()
-    if (seq !== danmuSeq || disposed) return
+    if (seq !== danmuSeq || disposed || !danmuOn.value) return
     buildDanmaku()
   } catch (e) {
     if (seq !== danmuSeq || disposed) return
-    // 匹配失败静默：只 console，整场最多一次小提示，不刷屏
     console.warn('[danmu] match failed', e)
     danmuStatus.value = 'error'
     if (!danmuNoticeShown) {
@@ -769,10 +791,16 @@ async function loadDanmu(item) {
   }
 }
 
+function switchDanmuCandidate(episodeId) {
+  if (!danmuOn.value) { danmuOn.value = true; danmuOnTouched = true }
+  return loadDanmu(current.value, { manualId: episodeId })
+}
+
 function toggleDanmu() {
   danmuOnTouched = true
   danmuOn.value = !danmuOn.value
   if (!danmuOn.value) {
+    danmuSeq++ // 取消在途匹配/拉取，关后不再注入
     danmaku?.hide()
     if (!api.isMock) cmd('danmu_clear')
   } else {
@@ -809,6 +837,14 @@ function adjustDanmu(kind) {
 // Danmaku 库读 fakeMedia.currentTime 渲染，天然同步倍速。
 let danmuRaf = 0
 let danmuLastTs = 0
+function startDanmuClock() {
+  if (!danmuRaf && danmuOn.value) { danmuLastTs = 0; danmuRaf = requestAnimationFrame(danmuFrame) }
+}
+function stopDanmuClock() {
+  if (danmuRaf) cancelAnimationFrame(danmuRaf)
+  danmuRaf = 0
+}
+watch(danmuOn, (on) => { if (on) startDanmuClock(); else stopDanmuClock() })
 function danmuFrame(ts) {
   danmuRaf = requestAnimationFrame(danmuFrame)
   const dt = danmuLastTs ? Math.min(0.1, (ts - danmuLastTs) / 1000) : 0
@@ -858,7 +894,15 @@ function menuModel(name) {
     return { title: '弹幕', width: 440, layout: 'list', items: [
       { header: true, label: '状态', sub: status },
       { label: danmuOn.value ? '关闭弹幕' : '开启弹幕', value: ['danmu-toggle'], active: danmuOn.value, keepOpen: true },
-      { label: '重新匹配', sub: '换候选源重试', value: ['danmu-rematch'], keepOpen: true },
+      { label: '重新匹配', sub: '绕过缓存重新搜索候选', value: ['danmu-rematch'], keepOpen: true },
+      ...(danmuCandidates.value.length ? [{ header: true, label: '候选源（点选手动换源）' }] : []),
+      ...danmuCandidates.value.slice(0, 8).map((c) => ({
+        label: c.anime_title || '未命名源',
+        sub: [c.episode_title, c.reason, danmuTried.value[c.episode_id] != null ? `${danmuTried.value[c.episode_id]} 条` : ''].filter(Boolean).join(' · '),
+        value: ['danmu-candidate', c.episode_id],
+        active: String(danmuCurrentId.value) === String(c.episode_id),
+        keepOpen: true,
+      })),
       { header: true, label: '样式（即时生效）' },
       step('透明度 −', `${Math.round(s.opacity * 100)}%`, 'danmu-opacity-down'),
       step('透明度 ＋', `${Math.round(s.opacity * 100)}%`, 'danmu-opacity-up'),
@@ -916,7 +960,8 @@ function onMenuAction(payload) {
   else if (kind === 'a4k-restore') { toggleA4kOpt('restore'); showOverlayMenu() }
   else if (kind === 'a4k-enhance') { toggleA4kOpt('enhance'); showOverlayMenu() }
   else if (kind === 'danmu-toggle') { toggleDanmu(); showOverlayMenu() }
-  else if (kind === 'danmu-rematch') { danmuOn.value = true; loadDanmu(current.value).then(() => showOverlayMenu()); showOverlayMenu() }
+  else if (kind === 'danmu-rematch') { danmuOn.value = true; loadDanmu(current.value, { force: true }).then(() => showOverlayMenu()); showOverlayMenu() }
+  else if (kind === 'danmu-candidate') { switchDanmuCandidate(v).then(() => showOverlayMenu()); showOverlayMenu() }
   else if (kind?.startsWith('danmu-')) { adjustDanmu(kind); showOverlayMenu() }
   else if (kind === 'close') { openMenu.value = null; pokeUi() }
 }
@@ -943,7 +988,7 @@ onMounted(async () => {
     resizeObserver.observe(videoArea.value)
     danmaku?.resize()
   }
-  danmuRaf = requestAnimationFrame(danmuFrame)
+  startDanmuClock() // 关弹幕时不跑 rAF，播放路径零影响
   unlisteners.push(await api.on('player-state', ({ payload }) => {
     if (disposed || !payload) return
     // 快照守卫：旧代/同代旧 seq 是迟到事件，丢弃防状态回滚
@@ -954,7 +999,7 @@ onMounted(async () => {
     }
     if (payload.phase) phase.value = payload.phase
     updateRate(payload)
-    if (payload.position_sec != null && scrubbing.value == null) {
+    if (danmuOn.value && payload.position_sec != null && scrubbing.value == null) {
       // 弹幕时钟校准：大跳变（外部 seek/切集）重排，小漂移平滑靠拢
       const drift = payload.position_sec - danmuClock
       if (Math.abs(drift) > 2.5) resetDanmuClock(payload.position_sec)
@@ -1013,7 +1058,7 @@ onBeforeUnmount(() => {
   clearTimeout(hideTimer)
   clearTimeout(blackTimer)
   clearTimeout(resizeTrailTimer)
-  cancelAnimationFrame(danmuRaf)
+  stopDanmuClock()
   destroyDanmaku()
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onWindowResize)
@@ -1244,7 +1289,13 @@ onBeforeUnmount(() => {
         <template v-else-if="openMenu === 'danmu'">
           <span class="ms-title">弹幕 · {{ danmuStatus === 'loading' ? '匹配中…' : danmuStatus === 'ok' ? `已匹配 ${danmuCount} 条` : danmuStatus === 'none' ? '未匹配' : danmuStatus }}</span>
           <button :class="{ on: danmuOn }" @click="toggleDanmu">{{ danmuOn ? '关闭弹幕' : '开启弹幕' }}</button>
-          <button @click="loadDanmu(current)">重新匹配</button>
+          <button @click="loadDanmu(current, { force: true })">重新匹配</button>
+          <button
+            v-for="c in danmuCandidates.slice(0, 8)" :key="c.episode_id"
+            :class="{ on: String(danmuCurrentId) === String(c.episode_id) }"
+            :title="[c.episode_title, c.reason].filter(Boolean).join(' · ')"
+            @click="switchDanmuCandidate(c.episode_id)"
+          >{{ c.anime_title || '未命名源' }}{{ danmuTried[c.episode_id] != null ? ` · ${danmuTried[c.episode_id]}条` : '' }}</button>
           <button @click="adjustDanmu('danmu-opacity-down')">透明度 − {{ Math.round(danmuSettings.opacity * 100) }}%</button>
           <button @click="adjustDanmu('danmu-opacity-up')">透明度 ＋</button>
           <button @click="adjustDanmu('danmu-font-down')">字号 − {{ danmuSettings.fontSize }}px</button>

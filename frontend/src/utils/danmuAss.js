@@ -58,7 +58,13 @@ export function buildDanmuAss(comments, settings) {
     return best
   }
 
-  for (const c of comments) {
+  // 去重（0.6.7）：关联源同文本近时间重复只留一条，防堆墙
+  const seen = new Set()
+  const sorted = [...comments].sort((a, b) => a.time_sec - b.time_sec)
+  for (const c of sorted) {
+    const key = `${Math.floor(c.time_sec / 1.5)}|${String(c.text || '').replace(/\s+/g, '')}`
+    if (seen.has(key)) continue
+    seen.add(key)
     const text = escText(c.text)
     if (!text) continue
     const t = c.time_sec

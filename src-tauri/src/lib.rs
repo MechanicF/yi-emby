@@ -1,6 +1,7 @@
 mod anime4k;
 mod commands;
 mod config;
+mod danmaku;
 mod ducklog;
 mod imgproxy;
 mod emby;

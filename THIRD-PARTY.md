@@ -16,3 +16,4 @@
 - cmdk-vue — MIT (https://github.com/unovue/cmdk-vue), command palette filtering.
 - Lucide icons (@lucide/vue) — ISC (https://lucide.dev).
 - electron-log (MIT), zod (MIT), @vueuse/core (MIT) — 0.6.3 引入，日志/ IPC 校验/防抖。
+- dd-danmaku (https://github.com/9channel/dd-danmaku, MIT) and uosc_danmaku (https://github.com/Tony15246/uosc_danmaku, MIT) — danmaku candidate-matching algorithm flow referenced as ideas only for 0.6.7; reimplemented in Rust (src-tauri/src/danmaku.rs), no JS/Lua code copied, no uosc UI bundled.

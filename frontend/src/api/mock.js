@@ -616,13 +616,15 @@ export const mock = {
     await delay(200)
     // 首候选 0 条，验收自动换源
     return [
-      { episode_id: 'mock-danmu-empty', anime_title: title, episode_title: '空源' },
-      { episode_id: `mock-danmu-${episode ?? 'movie'}`, anime_title: title, episode_title: episode != null ? `第 ${episode} 集` : title },
+      { episode_id: 'mock-danmu-empty', anime_title: title, episode_title: '空源', score: 150, reason: '标题完全匹配 · 集号对上' },
+      { episode_id: `mock-danmu-${episode ?? 'movie'}`, anime_title: title, episode_title: episode != null ? `第 ${episode} 集` : title, score: 142, reason: '别名匹配 · 集号对上' },
+      { episode_id: 'mock-danmu-alt', anime_title: `${title}（备选源）`, episode_title: episode != null ? `第 ${episode} 集` : title, score: 118, reason: '标题包含匹配' },
     ]
   },
   async danmu_comments({ episode_id } = {}) {
     await delay(200)
     if (episode_id === 'mock-danmu-empty') return []
+    if (episode_id === 'mock-danmu-alt') return [{ time_sec: 1, text: '备选源弹幕', color: 16777215, mode: 1 }, { time_sec: 3, text: '手动换源成功', color: 16776960, mode: 5 }]
     const texts = [
       '前方高能', '名场面来了', '这段绝了', '哈哈哈哈哈', '爷青回', '泪目',
       '作画好强', 'BGM 起！', '经典永流传', '弹幕护体', '这谁顶得住啊',

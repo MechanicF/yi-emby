@@ -13,6 +13,8 @@ export const DanmuCandidateSchema = z.object({
   episode_id: z.union([z.number(), z.string()]),
   anime_title: z.string().optional().default(''),
   episode_title: z.string().optional().default(''),
+  score: z.number().optional().default(0),
+  reason: z.string().optional().default(''),
 })
 export const DanmuCandidatesSchema = z.array(DanmuCandidateSchema).catch([])
 
