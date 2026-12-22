@@ -1,0 +1,2710 @@
+//! Emby API 客户端（ureq blocking；命令层用 spawn_blocking 包裹，避免堵 UI 线程）。
+//!
+//! 客户端身份用自己的名字（协议层 ASCII 名 "YiEmby"，显示名「壹Emby」），不冒充任何其他客户端。
+//! 日志脱敏：不打印 token / 密码 / 完整带 api_key 的 URL（见 util::redact_url）。
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+use crate::config::StoredServer;
+use crate::util;
+
+// 协议层客户端标识：会进 X-Emby-Authorization HTTP header，header 值不允许非 ASCII，
+// 故用纯 ASCII "YiEmby"（产品显示名/窗口标题/安装包名仍是「壹Emby」）。
+// 2026-12-22 真机 bug：曾用 "壹Emby" 导致登录 Bad Header。勿改回中文。
+pub const CLIENT_NAME: &str = "YiEmby";
+pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// ---------------------------------------------------------------------------
+// 地址规范化
+// ---------------------------------------------------------------------------
+
+/// 规范化用户填写的服务器地址为 API 基地址：
+/// - 无 scheme 时补 http://
+/// - 去尾斜杠、去首尾空白
+/// - 保留反代路径（如 https://host/emby-proxy）
+/// - 智能补 /emby：路径已以 /emby 结尾则不重复补，否则在路径后追加 /emby
+///
+/// 例：
+/// - "192.168.1.10:8096"            -> "http://192.168.1.10:8096/emby"
+/// - "https://emby.example.com/"    -> "https://emby.example.com/emby"
+/// - "https://host/emby"            -> "https://host/emby"
+/// - "https://host/proxy/emby/"     -> "https://host/proxy/emby"
+/// - "https://host/my-emby"         -> "https://host/my-emby/emby"
+pub fn normalize_address(input: &str) -> Result<String, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("服务器地址不能为空".to_string());
+    }
+    let with_scheme = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    // 拆 scheme 与其余部分
+    let (scheme, rest) = with_scheme
+        .split_once("://")
+        .ok_or_else(|| "服务器地址格式不正确".to_string())?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("不支持的协议: {scheme}（只支持 http/https）"));
+    }
+    // rest = host[:port][/path]，去掉 query/fragment（地址里不该有）
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (host, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if host.trim().is_empty() {
+        return Err("服务器地址缺少主机名".to_string());
+    }
+    let path = path.trim_end_matches('/');
+    let full_path = if path == "/emby" || path.ends_with("/emby") {
+        path.to_string()
+    } else {
+        format!("{path}/emby")
+    };
+    Ok(format!("{scheme}://{host}{full_path}"))
+}
+
+/// 把 Emby 返回的相对 URL（DirectStreamUrl / TranscodingUrl）拼成绝对 URL。
+/// 登录探测候选地址：带 /emby 与不带两种（0.5.1）。
+/// 有些服 API 在根路径（如 plusjp1.younoyes.com:443），强制补 /emby
+/// 会 404 却被误报账号密码错误。顺序：规范化结果（带 /emby）优先，
+/// 其次去掉尾部 /emby 的裸基址；用户显式填了其它路径则只试该路径与
+/// 其 /emby 变体。
+pub fn address_candidates(input: &str) -> Result<Vec<String>, String> {
+    let normalized = normalize_address(input)?;
+    let bare = normalized
+        .strip_suffix("/emby")
+        .map(|b| b.to_string())
+        .unwrap_or_else(|| normalized.clone());
+    let mut out = vec![normalized];
+    if bare != out[0] {
+        out.push(bare);
+    }
+    Ok(out)
+}
+
+/// Emby 返回的相对路径通常形如 "/Videos/{id}/stream?..."（相对 /emby 根），
+/// 也可能已带 "/emby/..." 前缀；两种都处理，避免拼出双份 /emby。
+pub fn join_server_url(base: &str, rel: &str) -> String {
+    if rel.starts_with("http://") || rel.starts_with("https://") {
+        return rel.to_string();
+    }
+    let rel = if rel.starts_with('/') {
+        rel.to_string()
+    } else {
+        format!("/{rel}")
+    };
+    // base 形如 https://host[/prefix]/emby，origin = https://host
+    let origin_end = base
+        .find("://")
+        .and_then(|i| base[i + 3..].find('/').map(|j| i + 3 + j))
+        .unwrap_or(base.len());
+    let origin = &base[..origin_end];
+    let base_path = &base[origin_end..]; // 如 /emby 或 /proxy/emby
+    if rel == base_path || rel.starts_with(&format!("{base_path}/")) {
+        format!("{origin}{rel}")
+    } else {
+        format!("{base}{rel}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 数据形状（契约）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerDto {
+    pub id: String,
+    pub name: String,
+    /// Emby 服务器自报的名字（/System/Info 的 ServerName），取不到为 None
+    pub server_name: Option<String>,
+    pub address: String,
+    pub username: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemDto {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub year: Option<i64>,
+    pub overview: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub logo_url: Option<String>,
+    pub rating: Option<f64>,
+    pub runtime_min: Option<i64>,
+    pub progress_pct: Option<f64>,
+    pub resume_ticks: i64,
+    pub series_name: Option<String>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub genres: Vec<String>,
+    pub is_anime: bool,
+    /// UserData.IsFavorite（无 UserData 时 false）
+    pub is_favorite: bool,
+    /// UserData.Played（无 UserData 时 false）
+    pub played: bool,
+    /// ChildCount：库内条目数 / 剧集季数 / 季集数（服务器不给时 None）
+    pub child_count: Option<i64>,
+    /// CriticRating（烂番茄等影评人评分，0-100）
+    pub critic_rating: Option<f64>,
+    /// OfficialRating（如 "PG-13" / "TV-MA"）
+    pub official_rating: Option<String>,
+    /// CollectionType（媒体库类型：movies/tvshows/...，普通条目为 None）
+    pub collection_type: Option<String>,
+    /// PremiereDate（ISO 日期时间字符串，前端自行格式化；Upcoming 靠它显示播出日）
+    pub premiere_date: Option<String>,
+}
+
+/// EmbyClient::home 的聚合结果（命令层再映射成 HomeDto）。
+/// warnings 只含核心三请求失败；favorites/upcoming 失败只记日志。
+pub struct HomeData {
+    pub views: Vec<ItemDto>,
+    pub resume: Vec<ItemDto>,
+    pub latest: Vec<ItemDto>,
+    pub favorites: Vec<ItemDto>,
+    pub upcoming: Vec<ItemDto>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CastDto {
+    pub name: String,
+    pub role: Option<String>,
+    pub poster_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioTrackDto {
+    pub index: i64,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubtitleTrackDto {
+    pub index: i64,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    pub is_external: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaSourceDto {
+    pub id: String,
+    pub name: Option<String>,
+    pub container: Option<String>,
+    pub video_codec: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub hdr: Option<String>,
+    pub audio_tracks: Vec<AudioTrackDto>,
+    pub subtitle_tracks: Vec<SubtitleTrackDto>,
+    /// 只取 Path（无则 Name）的文件名部分，绝不暴露完整服务器路径
+    pub file_name: Option<String>,
+    /// Size（字节）
+    pub size_bytes: Option<i64>,
+    /// Bitrate（媒体源整体码率；无则退到视频流 BitRate，单位 bps）
+    pub bitrate: Option<i64>,
+}
+
+/// 章节（详情页章节条 / 播放页章节跳转共用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterDto {
+    pub name: Option<String>,
+    /// StartPositionTicks 换算的秒数
+    pub start_sec: f64,
+    /// MarkerType 原样透传（"Chapter" / "IntroStart" / "CreditsStart" 等）
+    pub marker_type: Option<String>,
+    /// 仅章节带 ImageTag 时给（/Items/{id}/Images/Chapter/{index}）
+    pub image_url: Option<String>,
+}
+
+/// 进度条缩略图（Trickplay）。
+/// - kind="tiles"：Jellyfin 风格瓦片图，tile_url_template 含字面 {index}，
+///   前端按 thumbnail_count / tile_width×tile_height 切图。
+/// - kind="bif"：Emby BIF 入口，bif_url 指向 index.bif，前端 fetch 解析，
+///   失败静默不显示（Rust 不预检，免得为不存在的大文件多一次往返）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TrickplayDto {
+    /// "tiles" | "bif"
+    pub kind: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub tile_width: Option<i64>,
+    pub tile_height: Option<i64>,
+    pub thumbnail_count: Option<i64>,
+    pub interval_ms: Option<i64>,
+    /// 含字面 {index} 占位符的瓦片图 URL 模板（kind="tiles" 时有值）
+    pub tile_url_template: Option<String>,
+    /// index.bif URL（kind="bif" 时有值）
+    pub bif_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetailDto {
+    #[serde(flatten)]
+    pub item: ItemDto,
+    pub cast: Vec<CastDto>,
+    pub media_sources: Vec<MediaSourceDto>,
+    pub chapters: Vec<ChapterDto>,
+    pub trickplay: Option<TrickplayDto>,
+}
+
+// ---------------------------------------------------------------------------
+// JSON 小助手
+// ---------------------------------------------------------------------------
+
+/// 取字段：先精确匹配，再大小写不敏感匹配（个别 Emby/反代会改字段大小写）。
+fn get_ci<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(x) = v.get(key) {
+        return Some(x);
+    }
+    v.as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, x)| x)
+}
+
+fn s(v: &Value, key: &str) -> Option<String> {
+    get_ci(v, key)
+        .and_then(|x| x.as_str())
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+}
+
+fn i(v: &Value, key: &str) -> Option<i64> {
+    get_ci(v, key).and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+}
+
+fn f(v: &Value, key: &str) -> Option<f64> {
+    get_ci(v, key).and_then(|x| x.as_f64())
+}
+
+fn b(v: &Value, key: &str) -> bool {
+    get_ci(v, key).and_then(|x| x.as_bool()).unwrap_or(false)
+}
+
+fn arr<'a>(v: &'a Value, key: &str) -> Vec<&'a Value> {
+    get_ci(v, key)
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Item 映射
+// ---------------------------------------------------------------------------
+
+/// is_anime 判断：genres 含 Animation/Anime，或所在库名含「动画」/anime。
+pub fn detect_anime(genres: &[String], library_hint: Option<&str>) -> bool {
+    let genre_hit = genres.iter().any(|g| {
+        let g = g.to_ascii_lowercase();
+        g == "animation" || g == "anime" || g.contains("动画")
+    });
+    if genre_hit {
+        return true;
+    }
+    match library_hint {
+        Some(name) => name.contains("动画") || name.to_ascii_lowercase().contains("anime"),
+        None => false,
+    }
+}
+
+pub struct ImageUrls {
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub logo: Option<String>,
+}
+
+impl EmbyClient {
+    fn image_url(&self, item_id: &str, kind: &str, max_width: u32, tag: Option<&str>) -> String {
+        let mut url = format!(
+            "{}/Items/{}/Images/{}?maxWidth={}&quality=90&api_key={}",
+            self.base, item_id, kind, max_width, self.token
+        );
+        if let Some(tag) = tag {
+            url.push_str(&format!("&tag={tag}"));
+        }
+        url
+    }
+
+    fn images_for(&self, v: &Value, item_id: &str) -> ImageUrls {
+        let tags = get_ci(v, "ImageTags").cloned().unwrap_or(Value::Null);
+        let primary_tag = s(&tags, "Primary");
+        let logo_tag = s(&tags, "Logo");
+        let backdrop_tag = v
+            .get("BackdropImageTags")
+            .and_then(|x| x.as_array())
+            .and_then(|a| a.first())
+            .and_then(|x| x.as_str())
+            .map(|x| x.to_string());
+
+        // 海报：优先自身 Primary；剧集单集没有时退到 SeriesPrimaryImageTag
+        let poster = if primary_tag.is_some() || s(v, "Type").as_deref() != Some("Episode") {
+            Some(self.image_url(item_id, "Primary", 600, primary_tag.as_deref()))
+        } else if let (Some(series_id), Some(tag)) = (s(v, "SeriesId"), s(v, "SeriesPrimaryImageTag"))
+        {
+            Some(self.image_url(&series_id, "Primary", 600, Some(&tag)))
+        } else {
+            Some(self.image_url(item_id, "Primary", 600, None))
+        };
+        // 背景：优先自身 Backdrop，退到 ParentBackdrop
+        let backdrop = if let Some(tag) = &backdrop_tag {
+            Some(self.image_url(item_id, "Backdrop", 1920, Some(tag)))
+        } else if let (Some(parent_id), Some(tag)) = (
+            s(v, "ParentBackdropItemId"),
+            v.get("ParentBackdropImageTags")
+                .and_then(|x| x.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string()),
+        ) {
+            Some(self.image_url(&parent_id, "Backdrop", 1920, Some(&tag)))
+        } else {
+            None
+        };
+        let logo = logo_tag.map(|tag| self.image_url(item_id, "Logo", 800, Some(&tag)));
+        ImageUrls {
+            poster,
+            backdrop,
+            logo,
+        }
+    }
+
+    pub fn map_item(&self, v: &Value, library_hint: Option<&str>) -> ItemDto {
+        let id = s(v, "Id").unwrap_or_default();
+        let genres: Vec<String> = arr(v, "Genres")
+            .iter()
+            .filter_map(|g| g.as_str().map(|x| x.to_string()))
+            .collect();
+        let user_data = get_ci(v, "UserData").cloned().unwrap_or(Value::Null);
+        let resume_ticks = i(&user_data, "PlaybackPositionTicks").unwrap_or(0);
+        let runtime_ticks = i(v, "RunTimeTicks");
+        let progress_pct = f(&user_data, "PlayedPercentage").or_else(|| {
+            match (resume_ticks, runtime_ticks) {
+                (pos, Some(total)) if pos > 0 && total > 0 => {
+                    Some((pos as f64 / total as f64 * 100.0).clamp(0.0, 100.0))
+                }
+                _ => None,
+            }
+        });
+        let images = self.images_for(v, &id);
+        ItemDto {
+            id,
+            name: s(v, "Name").unwrap_or_default(),
+            item_type: s(v, "Type").unwrap_or_default(),
+            year: i(v, "ProductionYear"),
+            overview: s(v, "Overview"),
+            poster_url: images.poster,
+            backdrop_url: images.backdrop,
+            logo_url: images.logo,
+            rating: f(v, "CommunityRating"),
+            runtime_min: runtime_ticks.map(|t| (t / 10_000_000 / 60).max(0)),
+            progress_pct,
+            resume_ticks,
+            series_name: s(v, "SeriesName"),
+            season_number: i(v, "ParentIndexNumber"),
+            episode_number: i(v, "IndexNumber"),
+            tmdb_id: get_ci(v, "ProviderIds")
+                .and_then(|p| s(p, "Tmdb"))
+                .and_then(|x| x.parse::<i64>().ok()),
+            is_anime: detect_anime(&genres, library_hint),
+            genres,
+            is_favorite: b(&user_data, "IsFavorite"),
+            played: b(&user_data, "Played"),
+            child_count: i(v, "ChildCount"),
+            critic_rating: f(v, "CriticRating"),
+            official_rating: s(v, "OfficialRating"),
+            collection_type: s(v, "CollectionType"),
+            premiere_date: s(v, "PremiereDate"),
+        }
+    }
+
+    /// Chapters 数组 -> ChapterDto。章节图片 index 用数组位置
+    /// （Emby /Images/Chapter/{index} 的 index 即章节序号）。
+    pub fn map_chapters(&self, v: &Value) -> Vec<ChapterDto> {
+        let item_id = s(v, "Id").unwrap_or_default();
+        arr(v, "Chapters")
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| {
+                // 章节图必须带 tag（与海报 image_url 一致）：emos 等服
+                // 无 tag 回空图，0.5.1 真机章节封面全裂即此因。
+                let image_url = if let (Some(tag), false) =
+                    (s(ch, "ImageTag"), item_id.is_empty())
+                {
+                    Some(format!(
+                        "{}/Items/{}/Images/Chapter/{}?maxWidth=640&quality=90&tag={}&api_key={}",
+                        self.base,
+                        url_encode(&item_id),
+                        idx,
+                        url_encode(&tag),
+                        self.token
+                    ))
+                } else {
+                    None
+                };
+                ChapterDto {
+                    name: s(ch, "Name"),
+                    start_sec: i(ch, "StartPositionTicks").unwrap_or(0).max(0) as f64
+                        / 10_000_000.0,
+                    marker_type: s(ch, "MarkerType"),
+                    image_url,
+                }
+            })
+            .collect()
+    }
+
+    /// Trickplay 解析：
+    /// - 有 Jellyfin 风格 Trickplay 字段
+    ///   {mediaSourceId: {width: {Width,Height,TileWidth,TileHeight,
+    ///   ThumbnailCount,Interval}}} -> kind="tiles"，选最接近 320 宽的一档。
+    /// - 无该字段（或为空/解析不出）且条目可播放 -> kind="bif"，
+    ///   给 Emby index.bif 入口，前端 fetch 解析、失败静默。
+    /// - Series/Season/CollectionFolder 等不可播放类型不给 bif（免得前端
+    ///   对注定 404 的地址发请求）；tiles 若服务器真给了则照常透传。
+    pub fn map_trickplay(&self, v: &Value) -> Option<TrickplayDto> {
+        let item_id = s(v, "Id").unwrap_or_default();
+        if item_id.is_empty() {
+            return None;
+        }
+        if let Some(tiles) = parse_trickplay_tiles(v) {
+            let width = tiles.width.unwrap_or(320);
+            return Some(TrickplayDto {
+                kind: "tiles".to_string(),
+                tile_url_template: Some(format!(
+                    "{}/Videos/{}/Trickplay/{}/{{index}}.jpg?api_key={}",
+                    self.base,
+                    url_encode(&item_id),
+                    width,
+                    self.token
+                )),
+                bif_url: None,
+                ..tiles
+            });
+        }
+        if is_playable_type(s(v, "Type").as_deref()) {
+            return Some(TrickplayDto {
+                kind: "bif".to_string(),
+                width: None,
+                height: None,
+                tile_width: None,
+                tile_height: None,
+                thumbnail_count: None,
+                interval_ms: None,
+                tile_url_template: None,
+                bif_url: Some(format!(
+                    "{}/Videos/{}/index.bif?api_key={}",
+                    self.base,
+                    url_encode(&item_id),
+                    self.token
+                )),
+            });
+        }
+        None
+    }
+
+    pub fn map_detail(&self, v: &Value) -> DetailDto {
+        let item = self.map_item(v, None);
+        let cast = arr(v, "People")
+            .iter()
+            .filter(|p| matches!(s(p, "Type").as_deref(), Some("Actor") | Some("Director") | None))
+            .take(30)
+            .map(|p| {
+                let person_id = s(p, "Id").unwrap_or_default();
+                let tag = s(p, "PrimaryImageTag");
+                CastDto {
+                    name: s(p, "Name").unwrap_or_default(),
+                    role: s(p, "Role").or_else(|| s(p, "Type")),
+                    poster_url: if person_id.is_empty() {
+                        None
+                    } else {
+                        Some(self.image_url(&person_id, "Primary", 300, tag.as_deref()))
+                    },
+                }
+            })
+            .collect();
+        let media_sources = arr(v, "MediaSources")
+            .iter()
+            .map(|ms| map_media_source(ms))
+            .collect();
+        DetailDto {
+            item,
+            cast,
+            media_sources,
+            chapters: self.map_chapters(v),
+            trickplay: self.map_trickplay(v),
+        }
+    }
+}
+
+/// 可播放类型（给 BIF 入口的白名单）；Series/Season/CollectionFolder/
+/// BoxSet/Playlist/Person 等容器/聚合类型不在内。
+pub fn is_playable_type(item_type: Option<&str>) -> bool {
+    matches!(
+        item_type,
+        Some("Movie" | "Episode" | "Video" | "MusicVideo" | "Trailer")
+    )
+}
+
+/// 从 Trickplay 字段里挑最接近 320 宽的一档（跨媒体源一起比）。
+/// 形状容错：标准 {sourceId:{width:{...}}}；也吃直接 {width:{...}}
+/// 或单档 {Width:...,TileWidth:...}。解析不出返回 None（走 BIF 回退）。
+fn parse_trickplay_tiles(v: &Value) -> Option<TrickplayDto> {
+    let tp = get_ci(v, "Trickplay")?;
+    let mut entries: Vec<TrickplayDto> = Vec::new();
+    let mut collect = |entry: &Value, width_hint: Option<i64>| {
+        // 一档必须至少有 Width（或键名宽度）+ TileWidth/TileHeight，
+        // 否则前端没法切图，视为无效档。
+        let width = i(entry, "Width").or(width_hint);
+        let tile_width = i(entry, "TileWidth");
+        let tile_height = i(entry, "TileHeight");
+        if width.is_none() || tile_width.is_none() || tile_height.is_none() {
+            return;
+        }
+        entries.push(TrickplayDto {
+            kind: "tiles".to_string(),
+            width,
+            height: i(entry, "Height"),
+            tile_width,
+            tile_height,
+            thumbnail_count: i(entry, "ThumbnailCount"),
+            interval_ms: i(entry, "Interval"),
+            tile_url_template: None,
+            bif_url: None,
+        });
+    };
+    if let Some(obj) = tp.as_object() {
+        // 单档直给：{Width:320, TileWidth:10, ...}
+        collect(tp, None);
+        for (k1, v1) in obj {
+            if let Some(inner) = v1.as_object() {
+                // {width: {档}}（k1 是宽度键）
+                collect(v1, k1.parse::<i64>().ok());
+                // {sourceId: {width: {档}}}
+                for (k2, v2) in inner {
+                    collect(v2, k2.parse::<i64>().ok());
+                }
+            }
+        }
+    }
+    // 最接近 320 宽；等距时偏向更大的一档（更清晰）
+    entries.into_iter().min_by_key(|e| {
+        let w = e.width.unwrap_or(320);
+        ((w - 320).abs(), -w)
+    })
+}
+
+/// 取路径/URL 的文件名部分（/ 与 \ 都认，去 query/fragment）。
+/// 只回文件名，完整服务器路径绝不外泄到前端。
+pub fn file_name_of(path_or_name: &str) -> Option<String> {
+    let trimmed = path_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let base = no_query
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+pub fn map_media_source(ms: &Value) -> MediaSourceDto {
+    let mut video_codec = None;
+    let mut width = None;
+    let mut height = None;
+    let mut video_bitrate: Option<i64> = None;
+    let mut hdr: Option<String> = None;
+    let mut audio_tracks = Vec::new();
+    let mut subtitle_tracks = Vec::new();
+    for stream in arr(ms, "MediaStreams") {
+        match s(stream, "Type").as_deref() {
+            Some("Video") => {
+                if video_codec.is_none() {
+                    video_codec = s(stream, "Codec");
+                    width = i(stream, "Width");
+                    height = i(stream, "Height");
+                    video_bitrate = i(stream, "BitRate").or_else(|| i(stream, "Bitrate"));
+                    let range = s(stream, "VideoRangeType")
+                        .or_else(|| s(stream, "VideoRange"))
+                        .unwrap_or_default();
+                    let up = range.to_ascii_uppercase();
+                    hdr = if up.contains("DOVI") || up.contains("DOLBY") {
+                        Some("Dolby Vision".to_string())
+                    } else if up.contains("HDR10PLUS") || up.contains("HDR10+") {
+                        Some("HDR10+".to_string())
+                    } else if up.contains("HDR") {
+                        Some("HDR10".to_string())
+                    } else if up.contains("HLG") {
+                        Some("HLG".to_string())
+                    } else { None };
+                }
+            }
+            Some("Audio") => audio_tracks.push(AudioTrackDto {
+                index: i(stream, "Index").unwrap_or(-1),
+                language: s(stream, "Language"),
+                title: s(stream, "DisplayTitle").or_else(|| s(stream, "Title")),
+                codec: s(stream, "Codec"),
+                channels: i(stream, "Channels"),
+            }),
+            Some("Subtitle") => subtitle_tracks.push(SubtitleTrackDto {
+                index: i(stream, "Index").unwrap_or(-1),
+                language: s(stream, "Language"),
+                title: s(stream, "DisplayTitle").or_else(|| s(stream, "Title")),
+                codec: s(stream, "Codec"),
+                is_external: b(stream, "IsExternal"),
+            }),
+            _ => {}
+        }
+    }
+    MediaSourceDto {
+        id: s(ms, "Id").unwrap_or_default(),
+        name: s(ms, "Name"),
+        container: s(ms, "Container"),
+        video_codec,
+        width,
+        height,
+        hdr,
+        audio_tracks,
+        subtitle_tracks,
+        // Path 优先、Name 兜底，都只取文件名（不暴露服务器目录结构）
+        file_name: s(ms, "Path")
+            .and_then(|p| file_name_of(&p))
+            .or_else(|| s(ms, "Name").and_then(|n| file_name_of(&n))),
+        size_bytes: i(ms, "Size").filter(|n| *n > 0),
+        bitrate: i(ms, "Bitrate")
+            .or_else(|| i(ms, "BitRate"))
+            .filter(|n| *n > 0)
+            .or(video_bitrate.filter(|n| *n > 0)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 服务器命名
+// ---------------------------------------------------------------------------
+
+/// 显示名优先级：用户填写 > 服务器自报 ServerName > 回退名（用户名 @ 主机）。
+pub fn resolve_display_name(
+    user_input: &str,
+    server_name: Option<&str>,
+    fallback: &str,
+) -> String {
+    let user = user_input.trim();
+    if !user.is_empty() {
+        return user.to_string();
+    }
+    if let Some(name) = server_name.map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        return name.to_string();
+    }
+    fallback.to_string()
+}
+
+/// 旧服务器自动补名判断：当前名字是自动生成的（用户名 @ 主机 / 地址 / 主机名）
+/// 才允许被 ServerName 覆盖；用户手动改过的名字不动。
+pub fn is_auto_generated_name(name: &str, username: &str, address: &str) -> bool {
+    let host = address
+        .split("://")
+        .nth(1)
+        .unwrap_or(address)
+        .split('/')
+        .next()
+        .unwrap_or(address);
+    name == format!("{username} @ {host}") || name == address || name == host
+}
+
+// ---------------------------------------------------------------------------
+// 客户端
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct EmbyClient {
+    pub base: String,
+    pub token: String,
+    pub user_id: String,
+    pub device_id: String,
+    agent: ureq::Agent,
+}
+
+/// 全局共享 Agent：ureq Agent 克隆共享同一连接池。以前每个 EmbyClient
+/// 新建 Agent，命令之间无法复用 keep-alive/TLS，慢服务器上每次都付
+/// TCP+TLS 握手（真机点播放详情 10060 的放大因素之一）。
+fn make_agent() -> ureq::Agent {
+    // 连接池共享，但代理改了要即时生效：按当前代理地址缓存 Agent，
+    // 地址变了就重建（旧池随引用释放）。
+    static AGENT: std::sync::Mutex<Option<(Option<String>, ureq::Agent)>> =
+        std::sync::Mutex::new(None);
+    let proxy = crate::util::current_proxy();
+    let mut slot = AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_proxy, agent)) = slot.as_ref() {
+        if *cached_proxy == proxy {
+            return agent.clone();
+        }
+    }
+    let agent = crate::util::with_current_proxy(
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(10)),
+    )
+    .build();
+    *slot = Some((proxy, agent.clone()));
+    agent
+}
+
+/// 请求策略：普通请求总超时 15s；详情/PlaybackInfo 放宽到 30s 并对
+/// 连接类错误自动重试 1 次（间隔 1s）。都有上限，不无限等。
+#[derive(Clone, Copy)]
+struct ReqPolicy {
+    timeout: Duration,
+    retry_transport: bool,
+}
+const POLICY_NORMAL: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(15), retry_transport: false };
+const POLICY_LONG: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(30), retry_transport: true };
+/// 首页锦上添花区块（收藏）：失败只记日志不进 warnings，超时单独收紧，
+/// 别让慢服务器（okemby 单请求 6-15s）把首页拖满 15 秒。
+const POLICY_OPTIONAL: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(5), retry_transport: false };
+/// Upcoming 在 okemby 上必超时：单独 6 秒兜底，失败静默降级为空。
+const POLICY_UPCOMING: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(3), retry_transport: false };
+
+fn auth_header(device_id: &str, token: Option<&str>) -> String {
+    let mut header = format!(
+        "MediaBrowser Client=\"{CLIENT_NAME}\", Device=\"Windows PC\", DeviceId=\"{device_id}\", Version=\"{CLIENT_VERSION}\""
+    );
+    if let Some(token) = token {
+        if !token.is_empty() {
+            header.push_str(&format!(", Token=\"{token}\""));
+        }
+    }
+    header
+}
+
+/// ureq 错误拆两份：user 只给人话（绝不含 URL/UserId/状态码/os error，
+/// 2026-12-22 真机错误页把完整 URL 裸露给用户），detail 只进 yiemby.log。
+struct MappedError {
+    user: String,
+    detail: String,
+    retryable: bool,
+    /// HTTP 状态码（传输层错误为 None）。降级决策靠它，如 Latest 的
+    /// 422「parentid should not be empty」要逐库带 ParentId 重拉。
+    status: Option<u16>,
+}
+
+fn is_timeout_text(t: &str) -> bool {
+    let l = t.to_ascii_lowercase();
+    l.contains("timed out") || l.contains("timeout") || l.contains("10060") || t.contains("超时")
+}
+
+fn map_ureq_error(err: ureq::Error, action: &str) -> MappedError {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            let user = match code {
+                401 | 403 => format!("{action}失败：登录已失效或无权限，请重新添加服务器"),
+                404 => format!("{action}失败：服务器上找不到该内容"),
+                500..=599 => format!("{action}失败：服务器繁忙，请稍后重试"),
+                _ => format!("{action}失败，请稍后重试"),
+            };
+            MappedError {
+                user,
+                detail: format!("HTTP {code} {}", util::truncate(body.trim(), 300)),
+                retryable: false,
+                status: Some(code),
+            }
+        }
+        ureq::Error::Transport(t) => {
+            let detail = t.to_string();
+            let user = if is_timeout_text(&detail) {
+                format!("{action}失败：连接服务器超时，请重试")
+            } else {
+                format!("{action}失败：无法连接服务器，请检查网络或服务器地址")
+            };
+            MappedError { user, detail, retryable: true, status: None }
+        }
+    }
+}
+
+/// Latest 失败后的降级决策（纯逻辑，可单测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatestDegrade {
+    /// 422 / parentid 相关：逐库带 ParentId 拉
+    PerView,
+    /// 其他 HTTP 错误：疑似不认 Fields，裸请求小 Limit 重试
+    BareRetry,
+    /// 超时/连不上/登录失效：不重试
+    None,
+}
+
+fn latest_degrade(err: &MappedError) -> LatestDegrade {
+    match err.status {
+        Some(422) => LatestDegrade::PerView,
+        Some(401) | Some(403) => LatestDegrade::None,
+        Some(_) => {
+            if err.detail.to_ascii_lowercase().contains("parentid") {
+                LatestDegrade::PerView
+            } else {
+                LatestDegrade::BareRetry
+            }
+        }
+        None => LatestDegrade::None,
+    }
+}
+
+/// 逐库 Latest 每库条数（纯逻辑）：库少时每库多拉，库多时收紧，
+/// 合并后统一截断 36，避免 10 个库 × 36 条的大响应。
+fn latest_per_view_limit(view_count: usize) -> usize {
+    if view_count == 0 {
+        return 36;
+    }
+    (72 / view_count).clamp(6, 36)
+}
+
+/// 从 Latest 响应里抽原始条目数组（裸数组或 {Items:[...]} 都吃）。
+fn raw_items(v: &Value) -> Vec<Value> {
+    match v.as_array() {
+        Some(a) => a.clone(),
+        None => arr(v, "Items").into_iter().cloned().collect(),
+    }
+}
+
+/// 合并逐库 Latest 原始条目（纯逻辑，可单测）：按 Id 去重（先到为准，
+/// 无 Id 的条目保留），按 DateCreated 倒序（ISO 字符串可直接比，
+/// 缺失的排最后且保持相对顺序），截断到 limit。
+fn merge_latest_raw(items: Vec<Value>, limit: usize) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut deduped: Vec<Value> = Vec::new();
+    for item in items {
+        match s(&item, "Id") {
+            Some(id) if !id.is_empty() => {
+                if seen.insert(id) {
+                    deduped.push(item);
+                }
+            }
+            _ => deduped.push(item),
+        }
+    }
+    // sort_by 是稳定排序：DateCreated 相同/缺失时保持原相对顺序
+    deduped.sort_by(|a, b| {
+        let da = s(a, "DateCreated").unwrap_or_default();
+        let db = s(b, "DateCreated").unwrap_or_default();
+        db.cmp(&da)
+    });
+    deduped.truncate(limit);
+    deduped
+}
+
+/// 有界并发池：jobs 按提交顺序被 workers 个线程依次领取执行，
+/// 结果按提交顺序返回。慢服务器上限制同时在飞的请求数。
+fn run_bounded_pool<T: Send>(
+    jobs: Vec<Box<dyn FnOnce() -> T + Send>>,
+    workers: usize,
+) -> Vec<T> {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    let total = jobs.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let queue: Mutex<VecDeque<(usize, Box<dyn FnOnce() -> T + Send>)>> =
+        Mutex::new(jobs.into_iter().enumerate().collect());
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..total).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(total).max(1) {
+            scope.spawn(|| loop {
+                let job = queue.lock().unwrap().pop_front();
+                let Some((idx, job)) = job else { return };
+                let value = job();
+                results.lock().unwrap()[idx] = Some(value);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("bounded pool job missing result"))
+        .collect()
+}
+
+impl EmbyClient {
+    pub fn new(base: String, token: String, user_id: String, device_id: String) -> Self {
+        Self { base, token, user_id, device_id, agent: make_agent() }
+    }
+
+    pub fn from_server(server: &StoredServer, device_id: &str) -> Self {
+        Self {
+            base: server.address.clone(),
+            token: server.token.clone(),
+            user_id: server.user_id.clone(),
+            device_id: device_id.to_string(),
+            agent: make_agent(),
+        }
+    }
+
+    fn get_json(&self, path_and_query: &str, action: &str) -> Result<Value, String> {
+        self.get_json_policy(path_and_query, action, POLICY_NORMAL)
+    }
+
+    fn get_json_long(&self, path_and_query: &str, action: &str) -> Result<Value, String> {
+        self.get_json_policy(path_and_query, action, POLICY_LONG)
+    }
+
+    fn get_json_policy(
+        &self,
+        path_and_query: &str,
+        action: &str,
+        policy: ReqPolicy,
+    ) -> Result<Value, String> {
+        self.get_json_req(path_and_query, action, policy)
+            .map_err(|e| e.user)
+    }
+
+    /// 同 get_json_policy，但错误保留状态码/细节供降级决策（Latest 422 等）。
+    fn get_json_req(
+        &self,
+        path_and_query: &str,
+        action: &str,
+        policy: ReqPolicy,
+    ) -> Result<Value, MappedError> {
+        let url = format!("{}{}", self.base, path_and_query);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let started = std::time::Instant::now();
+            let result = self
+                .agent
+                .get(&url)
+                .timeout(policy.timeout)
+                .set("X-Emby-Authorization", &auth_header(&self.device_id, Some(&self.token)))
+                .set("Accept", "application/json")
+                .call();
+            let ms = started.elapsed().as_millis();
+            match result {
+                Ok(resp) => {
+                    let status = resp.status();
+                    match resp.into_json::<Value>() {
+                        Ok(v) => {
+                            util::log(&format!("GET {} -> HTTP {status} {ms}ms", util::redact_url(&url)));
+                            return Ok(v);
+                        }
+                        Err(e) => {
+                            util::log(&format!(
+                                "GET {} -> HTTP {status} {ms}ms JSON 解析失败: {e}",
+                                util::redact_url(&url)
+                            ));
+                            return Err(MappedError {
+                                user: format!("{action}失败：服务器响应异常，请重试"),
+                                detail: format!("HTTP {status} JSON 解析失败: {e}"),
+                                retryable: false,
+                                status: Some(status),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    let mapped = map_ureq_error(e, action);
+                    util::log(&format!(
+                        "GET {} -> 失败(第{attempt}次) {ms}ms: {}",
+                        util::redact_url(&url),
+                        mapped.detail
+                    ));
+                    if policy.retry_transport && mapped.retryable && attempt == 1 {
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                    return Err(mapped);
+                }
+            }
+        }
+    }
+
+    fn post_json(&self, path_and_query: &str, body: &Value, action: &str) -> Result<Value, String> {
+        self.post_json_policy(path_and_query, body, action, POLICY_NORMAL)
+    }
+
+    fn post_json_policy(
+        &self,
+        path_and_query: &str,
+        body: &Value,
+        action: &str,
+        policy: ReqPolicy,
+    ) -> Result<Value, String> {
+        let url = format!("{}{}", self.base, path_and_query);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let started = std::time::Instant::now();
+            match self
+                .agent
+                .post(&url)
+                .timeout(policy.timeout)
+                .set("X-Emby-Authorization", &auth_header(&self.device_id, Some(&self.token)))
+                .set("Accept", "application/json")
+                .send_json(body.clone())
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    util::log(&format!(
+                        "POST {} -> HTTP {status} {}ms",
+                        util::redact_url(&url),
+                        started.elapsed().as_millis()
+                    ));
+                    let text = resp.into_string().unwrap_or_default();
+                    if text.trim().is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    return serde_json::from_str(&text).map_err(|e| {
+                        util::log(&format!("POST {} JSON 解析失败: {e}", util::redact_url(&url)));
+                        format!("{action}失败：服务器响应异常，请重试")
+                    });
+                }
+                Err(e) => {
+                    let mapped = map_ureq_error(e, action);
+                    util::log(&format!(
+                        "POST {} -> 失败(第{attempt}次) {}ms: {}",
+                        util::redact_url(&url),
+                        started.elapsed().as_millis(),
+                        mapped.detail
+                    ));
+                    if policy.retry_transport && mapped.retryable && attempt == 1 {
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                    return Err(mapped.user);
+                }
+            }
+        }
+    }
+
+    /// 无 body 请求（收藏 POST / 取消收藏 DELETE）。响应体只消费不解析，
+    /// 错误走同一套脱敏映射（用户只见人话，细节进日志）。
+    fn request_no_body(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        action: &str,
+    ) -> Result<(), String> {
+        let url = format!("{}{}", self.base, path_and_query);
+        let started = std::time::Instant::now();
+        match self
+            .agent
+            .request(method, &url)
+            .timeout(POLICY_NORMAL.timeout)
+            .set("X-Emby-Authorization", &auth_header(&self.device_id, Some(&self.token)))
+            .set("Accept", "application/json")
+            .call()
+        {
+            Ok(resp) => {
+                let status = resp.status();
+                let _ = resp.into_string();
+                util::log(&format!(
+                    "{method} {} -> HTTP {status} {}ms",
+                    util::redact_url(&url),
+                    started.elapsed().as_millis()
+                ));
+                Ok(())
+            }
+            Err(e) => {
+                let mapped = map_ureq_error(e, action);
+                util::log(&format!(
+                    "{method} {} -> 失败 {}ms: {}",
+                    util::redact_url(&url),
+                    started.elapsed().as_millis(),
+                    mapped.detail
+                ));
+                Err(mapped.user)
+            }
+        }
+    }
+
+    // ---- 登录 ------------------------------------------------------------
+
+    /// 单地址登录尝试；失败带 HTTP 状态码供上层区分 401/404。
+    fn login_attempt(
+        address: &str,
+        username: &str,
+        password: &str,
+        device_id: &str,
+    ) -> Result<(String, String), (Option<u16>, String)> {
+        let agent = make_agent();
+        let url = format!("{address}/Users/AuthenticateByName");
+        let resp = agent
+            .post(&url)
+            .set("X-Emby-Authorization", &auth_header(device_id, None))
+            .set("Accept", "application/json")
+            .send_json(json!({ "Username": username, "Pw": password }))
+            .map_err(|e| {
+                let m = map_ureq_error(e, "登录");
+                util::log(&format!(
+                    "POST {}/Users/AuthenticateByName 失败: {}",
+                    util::redact_url(address),
+                    m.detail
+                ));
+                (m.status, m.user)
+            })?;
+        let v: Value = resp.into_json().map_err(|e| {
+            util::log(&format!("登录响应 JSON 解析失败: {e}"));
+            (None, "登录失败：服务器响应异常，请重试".to_string())
+        })?;
+        let token = s(&v, "AccessToken")
+            .ok_or((None, "登录失败：服务器未返回 AccessToken".to_string()))?;
+        let user_id = v
+            .get("User")
+            .and_then(|u| s(u, "Id"))
+            .ok_or((None, "登录失败：服务器未返回用户 ID".to_string()))?;
+        Ok((token, user_id))
+    }
+
+    /// 探测候选地址是不是 Emby API 根：GET /System/Info/Public。
+    /// 返回 Some(true)=200 且像 Emby，Some(false)=明确 404，
+    /// None=探不出（超时/其它状态），不据此下结论。
+    fn probe_emby_root(address: &str) -> Option<bool> {
+        let agent = make_agent();
+        match agent
+            .get(&format!("{address}/System/Info/Public"))
+            .set("Accept", "application/json")
+            .call()
+        {
+            Ok(resp) => {
+                let v: Value = resp.into_json().unwrap_or(Value::Null);
+                let looks = s(&v, "ServerName").is_some()
+                    || s(&v, "Version").is_some()
+                    || s(&v, "Id").is_some();
+                util::log(&format!(
+                    "[login] 探测 {} -> 200 looks_emby={looks}",
+                    util::redact_url(address)
+                ));
+                Some(looks)
+            }
+            Err(e) => {
+                let m = map_ureq_error(e, "探测");
+                util::log(&format!(
+                    "[login] 探测 {} -> {}",
+                    util::redact_url(address),
+                    m.detail
+                ));
+                if m.status == Some(404) { Some(false) } else { None }
+            }
+        }
+    }
+
+    /// AuthenticateByName 登录（带地址探测）。密码只在此函数内存中使用，
+    /// 绝不落盘/打日志。返回 (token, user_id, 实际命中的基地址)。
+    /// 区分失败：401/403=账号密码错误；两候选都 404=地址路径不对。
+    pub fn login(
+        input_address: &str,
+        username: &str,
+        password: &str,
+        device_id: &str,
+    ) -> Result<(String, String, String), String> {
+        let candidates = address_candidates(input_address)?;
+        // 探测排序：探明是 Emby 的排前，明确 404 的排后/跳过
+        let mut scored: Vec<(i32, String)> = candidates
+            .iter()
+            .map(|c| {
+                let score = match Self::probe_emby_root(c) {
+                    Some(true) => 0,
+                    None => 1,
+                    Some(false) => 2,
+                };
+                (score, c.clone())
+            })
+            .collect();
+        scored.sort_by_key(|(score, _)| *score);
+        let mut saw_auth_error = false;
+        let mut saw_not_found = false;
+        let mut last_user_msg = String::new();
+        for (score, cand) in &scored {
+            if *score == 2 && scored.iter().any(|(sc, _)| *sc < 2) {
+                continue; // 已有更可信候选，明确 404 的不用再试登录
+            }
+            match Self::login_attempt(cand, username, password, device_id) {
+                Ok((token, user_id)) => return Ok((token, user_id, cand.clone())),
+                Err((status, user)) => {
+                    last_user_msg = user;
+                    match status {
+                        Some(401) | Some(403) => {
+                            saw_auth_error = true;
+                            // 探明是 Emby 根还 401，就是账号密码问题，不再换路径
+                            if *score == 0 {
+                                break;
+                            }
+                        }
+                        Some(404) => saw_not_found = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if saw_auth_error && !saw_not_found {
+            Err("登录失败：账号或密码错误".to_string())
+        } else if saw_not_found && !saw_auth_error {
+            Err("登录失败：该地址下找不到 Emby 接口（已试带 /emby 与不带两种路径），请检查服务器地址与端口".to_string())
+        } else if saw_auth_error && saw_not_found {
+            Err("登录失败：账号或密码错误（另一路径无 Emby 接口）".to_string())
+        } else if !last_user_msg.is_empty() {
+            Err(last_user_msg)
+        } else {
+            Err("登录失败：无法连接服务器，请检查地址".to_string())
+        }
+    }
+
+    // ---- 浏览 ------------------------------------------------------------
+
+    /// 列表/海报墙瘦身 Fields：用不到 MediaSources/MediaStreams，
+    /// 带上它们在大库服务器上响应巨大且慢（真机首页转圈元凶之一）。
+    const FIELDS: &'static str =
+        "Overview,Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount";
+    const HOME_FIELDS: &'static str = Self::FIELDS;
+    /// Latest（最新入库海报行）Fields：在 HOME_FIELDS 基础上去掉 Overview
+    /// （每条一段简介 ×36 是响应体积大头，海报行用不上）。
+    const LATEST_FIELDS: &'static str =
+        "Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount";
+    /// 媒体库（Views）Fields：尽量带 ChildCount（库内条目数）/
+    /// CollectionType（库类型）/ UserData。个别服务器不认 Fields 参数时
+    /// views() 会降级重试不带 Fields 的请求（见 views 注释），不拖死首页。
+    const VIEWS_FIELDS: &'static str =
+        "ChildCount,CollectionType,PrimaryImageAspectRatio,UserData";
+    /// 详情页 Fields：要演职员与媒体版本，但 MediaStreams 已嵌在
+    /// MediaSources 里，单独再要一份纯属翻倍响应。
+    /// 0.2.0 只新增 Chapters,Trickplay（章节条 + 进度条缩略图），
+    /// 慢服务器上字段别再加别的。
+    const DETAIL_FIELDS: &'static str =
+        "Overview,Genres,ProviderIds,People,MediaSources,UserData,PrimaryImageAspectRatio,Chapters,Trickplay";
+    /// 播放前 Fields：只需类型/季集号（基础字段）+ Genres（is_anime）
+    /// + ProviderIds（DuckLog tmdb）+ UserData；媒体源由 PlaybackInfo 给，
+    /// People/Overview/MediaSources 全不要，慢服务器上快一个量级。
+    /// 0.2.0 只新增 Chapters,Trickplay（播放页章节/缩略图随 play 返回）。
+    const PLAY_FIELDS: &'static str = "Genres,ProviderIds,UserData,Chapters,Trickplay";
+
+    /// {Items:[...]} 形状（Views/Resume/Items/Search 通用）；裸数组也容错。
+    pub fn parse_items_envelope(&self, v: &Value) -> Vec<ItemDto> {
+        let items: Vec<&Value> = match v.as_array() {
+            Some(a) => a.iter().collect(),
+            None => arr(v, "Items"),
+        };
+        items.iter().map(|item| self.map_item(item, None)).collect()
+    }
+
+    fn parse_views(&self, v: &Value) -> Vec<ItemDto> {
+        let mut views = self.parse_items_envelope(v);
+        for view in &mut views {
+            if !view.is_anime {
+                view.is_anime = detect_anime(&view.genres, Some(&view.name.clone()));
+            }
+        }
+        views
+    }
+
+    pub fn views(&self) -> Result<Vec<ItemDto>, String> {
+        // 先带 Fields 拿 ChildCount/CollectionType；服务器不认参数
+        // （400/404/响应异常类）时降级重试裸请求，媒体库不能因多要
+        // 两个字段就整个挂掉。超时/连不上/登录失效不重试（重试只会更慢）。
+        let with_fields = format!(
+            "/Users/{}/Views?Fields={}",
+            self.user_id,
+            Self::VIEWS_FIELDS
+        );
+        match self.get_json(&with_fields, "获取媒体库") {
+            Ok(v) => Ok(self.parse_views(&v)),
+            Err(e) => {
+                if e.contains("超时") || e.contains("无法连接") || e.contains("登录已失效") {
+                    return Err(e);
+                }
+                util::log(&format!("[views] 带 Fields 请求失败，降级重试裸请求: {e}"));
+                let v = self.get_json(
+                    &format!("/Users/{}/Views", self.user_id),
+                    "获取媒体库",
+                )?;
+                Ok(self.parse_views(&v))
+            }
+        }
+    }
+
+    /// 服务器自报名字：先已认证 /System/Info，失败再 /System/Info/Public。
+    pub fn server_name(&self) -> Option<String> {
+        for path in ["/System/Info", "/System/Info/Public"] {
+            if let Ok(v) = self.get_json(path, "获取服务器信息") {
+                if let Some(name) = s(&v, "ServerName") {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    /// 首页五请求限并发 + 独立降级：任一失败不拖死整页。
+    /// 并发上限 3（提交顺序即优先级 Views>Resume>Latest>收藏>Upcoming）：
+    /// 慢服务器（okemby 单请求 6-15s）上 5 并发互相抢连接/带宽只会更慢。
+    /// warnings 只收核心三请求（views/resume/latest）的失败；
+    /// favorites/upcoming 是锦上添花（旧服务器可能没 Upcoming 接口），
+    /// 失败只记日志、不进 warnings，避免黄条常驻。Upcoming/收藏另有
+    /// 短超时策略（6s/8s），不阻塞首页返回超过其超时上限。
+    pub fn home(&self) -> HomeData {
+        type JobResult = Result<Vec<ItemDto>, String>;
+        let c = self.clone();
+        let jobs: Vec<Box<dyn FnOnce() -> JobResult + Send>> = vec![
+            Box::new(move || c.views()),
+            {
+                let c = self.clone();
+                Box::new(move || c.resume())
+            },
+            {
+                let c = self.clone();
+                Box::new(move || c.latest())
+            },
+            {
+                let c = self.clone();
+                Box::new(move || c.favorites())
+            },
+            {
+                let c = self.clone();
+                Box::new(move || c.upcoming())
+            },
+        ];
+        let mut results = run_bounded_pool(jobs, 3).into_iter();
+        let views_r = results.next().unwrap();
+        let resume_r = results.next().unwrap();
+        let latest_r = results.next().unwrap();
+        let favorites_r = results.next().unwrap();
+        let upcoming_r = results.next().unwrap();
+        let mut warnings = Vec::new();
+        let mut take_core = |r: JobResult| match r {
+            Ok(v) => v,
+            Err(e) => {
+                util::log(&format!("[home] {e}"));
+                warnings.push(e);
+                Vec::new()
+            }
+        };
+        let views = take_core(views_r);
+        let resume = take_core(resume_r);
+        let latest = take_core(latest_r);
+        // 非核心：失败只记日志，区块为空前端自然不渲染
+        let favorites = match favorites_r {
+            Ok(v) => v,
+            Err(e) => {
+                util::log(&format!("[home] 收藏区块降级为空: {e}"));
+                Vec::new()
+            }
+        };
+        let upcoming = match upcoming_r {
+            Ok(v) => v,
+            Err(e) => {
+                util::log(&format!("[home] 即将播出区块降级为空: {e}"));
+                Vec::new()
+            }
+        };
+        HomeData {
+            views,
+            resume,
+            latest,
+            favorites,
+            upcoming,
+            warnings,
+        }
+    }
+
+    /// 我的收藏（首页区块 + get_favorites 命令共用）。
+    pub fn favorites(&self) -> Result<Vec<ItemDto>, String> {
+        let path = format!(
+            "/Users/{}/Items?Filters=IsFavorite&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=24&Fields={}",
+            self.user_id,
+            Self::HOME_FIELDS
+        );
+        let v = self.get_json_policy(&path, "获取收藏", POLICY_OPTIONAL)?;
+        Ok(self.parse_items_envelope(&v))
+    }
+
+    /// 即将播出（/Shows/Upcoming，旧服务器可能 404，调用方降级）。
+    pub fn upcoming(&self) -> Result<Vec<ItemDto>, String> {
+        let path = format!(
+            "/Shows/Upcoming?UserId={}&Limit=12&Fields={}",
+            self.user_id,
+            Self::HOME_FIELDS
+        );
+        let v = self.get_json_policy(&path, "获取即将播出", POLICY_UPCOMING)?;
+        Ok(self.parse_items_envelope(&v))
+    }
+
+    /// 收藏 / 取消收藏：POST 或 DELETE /Users/{uid}/FavoriteItems/{itemId}。
+    pub fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<(), String> {
+        let path = format!(
+            "/Users/{}/FavoriteItems/{}",
+            self.user_id,
+            url_encode(item_id)
+        );
+        if favorite {
+            self.request_no_body("POST", &path, "收藏")
+        } else {
+            self.request_no_body("DELETE", &path, "取消收藏")
+        }
+    }
+
+    pub fn resume(&self) -> Result<Vec<ItemDto>, String> {
+        let path = format!(
+            "/Users/{}/Items/Resume?Limit=24&MediaTypes=Video&Fields={}",
+            self.user_id,
+            Self::HOME_FIELDS
+        );
+        let v = self.get_json(&path, "获取继续观看")?;
+        Ok(self.parse_items_envelope(&v))
+    }
+
+    /// 最新入库。先无 ParentId 全局拉（标准 Emby 行为）；emos
+    /// （video.1e.lol）实锤回 HTTP 422「parentid should not be empty」，
+    /// 此时降级为逐个媒体库带 ParentId 拉、合并去重按 DateCreated
+    /// 倒序截断。其他 HTTP 错误（服务器不认 Fields 等）降级裸请求
+    /// 小 Limit 重试一次；超时/连不上/登录失效不重试（只会更慢）。
+    pub fn latest(&self) -> Result<Vec<ItemDto>, String> {
+        let path = format!(
+            "/Users/{}/Items/Latest?Limit=36&Fields={}",
+            self.user_id,
+            Self::LATEST_FIELDS
+        );
+        match self.get_json_req(&path, "获取最近添加", POLICY_NORMAL) {
+            Ok(v) => Ok(self.parse_items_envelope(&v)),
+            Err(e) => match latest_degrade(&e) {
+                LatestDegrade::PerView => {
+                    util::log(&format!(
+                        "[latest] 全局 Latest 被拒（{}），降级逐库带 ParentId 拉",
+                        e.detail
+                    ));
+                    self.latest_per_view()
+                }
+                LatestDegrade::BareRetry => {
+                    // goemby 类服务器 Latest 接口直接 500，裸重试也 500；
+                    // 改走通用 Items 按入库时间倒序，效果等同最近添加。
+                    util::log(&format!(
+                        "[latest] Latest 接口失败（{}），降级 Items 按 DateCreated 倒序",
+                        e.detail
+                    ));
+                    let path = format!(
+                        "/Users/{}/Items?SortBy=DateCreated&SortOrder=Descending&Recursive=true&IncludeItemTypes=Movie,Episode&Limit=36&Fields={}",
+                        self.user_id,
+                        Self::LATEST_FIELDS
+                    );
+                    match self.get_json(&path, "获取最近添加") {
+                        Ok(v) => Ok(self.parse_items_envelope(&v)),
+                        Err(_) => Err(e.user),
+                    }
+                }
+                LatestDegrade::None => Err(e.user),
+            },
+        }
+    }
+
+    /// 逐库 Latest：先拿 Views 的库 id（首页 Views 请求与此独立，
+    /// 只有 422 的服务器才多付这一次），每库带 ParentId 拉，
+    /// 并发上限 3；单库失败只记日志跳过，全失败才报错。
+    fn latest_per_view(&self) -> Result<Vec<ItemDto>, String> {
+        let views = self.views()?;
+        let view_ids: Vec<String> = views.iter().map(|v| v.id.clone()).collect();
+        if view_ids.is_empty() {
+            util::log("[latest] 逐库降级但媒体库为空，返回空");
+            return Ok(Vec::new());
+        }
+        let per_view_limit = latest_per_view_limit(view_ids.len());
+        util::log(&format!(
+            "[latest] 逐库拉取 {} 个库，每库 Limit={per_view_limit}",
+            view_ids.len()
+        ));
+        type JobResult = Result<Vec<Value>, String>;
+        let jobs: Vec<Box<dyn FnOnce() -> JobResult + Send>> = view_ids
+            .iter()
+            .map(|view_id| {
+                let c = self.clone();
+                let view_id = view_id.clone();
+                Box::new(move || {
+                    let path = format!(
+                        "/Users/{}/Items/Latest?ParentId={}&Limit={}&Fields={}",
+                        c.user_id,
+                        url_encode(&view_id),
+                        per_view_limit,
+                        Self::LATEST_FIELDS
+                    );
+                    let v = c.get_json(&path, "获取最近添加")?;
+                    Ok(raw_items(&v))
+                }) as Box<dyn FnOnce() -> JobResult + Send>
+            })
+            .collect();
+        let mut raw: Vec<Value> = Vec::new();
+        let mut first_err: Option<String> = None;
+        let mut ok_views = 0usize;
+        for (view_id, result) in view_ids.iter().zip(run_bounded_pool(jobs, 3)) {
+            match result {
+                Ok(items) => {
+                    ok_views += 1;
+                    raw.extend(items);
+                }
+                Err(e) => {
+                    util::log(&format!("[latest] 库 {view_id} Latest 失败，跳过: {e}"));
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if ok_views == 0 {
+            return Err(first_err.unwrap_or_else(|| "获取最近添加失败，请稍后重试".to_string()));
+        }
+        let merged = merge_latest_raw(raw, 36);
+        util::log(&format!(
+            "[latest] 逐库合并完成：{ok_views}/{} 库成功，合并去重后 {} 条",
+            view_ids.len(),
+            merged.len()
+        ));
+        Ok(merged.iter().map(|item| self.map_item(item, None)).collect())
+    }
+
+    pub fn items(
+        &self,
+        parent_id: &str,
+        start: i64,
+        limit: i64,
+        sort: Option<&str>,
+        library_hint: Option<&str>,
+    ) -> Result<(Vec<ItemDto>, i64), String> {
+        let (sort_by, sort_order) = map_sort(sort);
+        let path = format!(
+            "/Users/{}/Items?ParentId={}&StartIndex={}&Limit={}&SortBy={}&SortOrder={}&Recursive=false&Fields={}",
+            self.user_id,
+            url_encode(parent_id),
+            start.max(0),
+            limit.clamp(1, 500),
+            sort_by,
+            sort_order,
+            Self::FIELDS
+        );
+        let v = self.get_json(&path, "获取列表")?;
+        let total = i(&v, "TotalRecordCount").unwrap_or(0);
+        let items = arr(&v, "Items")
+            .iter()
+            .map(|item| self.map_item(item, library_hint))
+            .collect();
+        Ok((items, total))
+    }
+
+    pub fn search(&self, query: &str) -> Result<Vec<ItemDto>, String> {
+        let path = format!(
+            "/Users/{}/Items?SearchTerm={}&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=60&Fields={}",
+            self.user_id,
+            url_encode(query),
+            Self::FIELDS
+        );
+        let v = self.get_json(&path, "搜索")?;
+        Ok(arr(&v, "Items")
+            .iter()
+            .map(|item| self.map_item(item, None))
+            .collect())
+    }
+
+    /// 单条目请求带 Trickplay 字段兼容降级：老 Emby 不认 Trickplay
+    /// 这个 Fields 枚举值时可能整请求报错，降级去掉它重试一次
+    /// （trickplay 解析自动走 BIF 回退），详情/播放不能因此挂掉。
+    /// 超时/连不上/登录失效不重试（重试只会更慢）。
+    fn item_raw_with_fields(
+        &self,
+        item_id: &str,
+        fields: &str,
+        action: &str,
+    ) -> Result<Value, String> {
+        let path = format!(
+            "/Users/{}/Items/{}?Fields={}",
+            self.user_id,
+            url_encode(item_id),
+            fields
+        );
+        match self.get_json_long(&path, action) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if !fields.contains("Trickplay")
+                    || e.contains("超时")
+                    || e.contains("无法连接")
+                    || e.contains("登录已失效")
+                {
+                    return Err(e);
+                }
+                util::log(&format!(
+                    "[item] 带 Trickplay 字段请求失败，降级去掉重试: {e}"
+                ));
+                let fallback_fields = fields.replace(",Trickplay", "");
+                let fallback_path = format!(
+                    "/Users/{}/Items/{}?Fields={}",
+                    self.user_id,
+                    url_encode(item_id),
+                    fallback_fields
+                );
+                self.get_json_long(&fallback_path, action)
+            }
+        }
+    }
+
+    pub fn detail_raw(&self, item_id: &str) -> Result<Value, String> {
+        self.item_raw_with_fields(item_id, Self::DETAIL_FIELDS, "获取详情")
+    }
+
+    /// 播放前条目信息（瘦身版，见 PLAY_FIELDS）。
+    pub fn play_item_raw(&self, item_id: &str) -> Result<Value, String> {
+        self.item_raw_with_fields(item_id, Self::PLAY_FIELDS, "获取播放信息")
+    }
+
+    pub fn seasons(&self, series_id: &str) -> Result<Vec<ItemDto>, String> {
+        let path = format!(
+            "/Shows/{}/Seasons?UserId={}&Fields={}",
+            url_encode(series_id),
+            self.user_id,
+            Self::FIELDS
+        );
+        let v = self.get_json(&path, "获取季列表")?;
+        Ok(arr(&v, "Items")
+            .iter()
+            .map(|item| self.map_item(item, None))
+            .collect())
+    }
+
+    pub fn episodes_raw(&self, series_id: &str, season_id: &str) -> Result<Vec<Value>, String> {
+        let path = format!(
+            "/Shows/{}/Episodes?SeasonId={}&UserId={}&Fields={}",
+            url_encode(series_id),
+            url_encode(season_id),
+            self.user_id,
+            Self::FIELDS
+        );
+        let v = self.get_json(&path, "获取集列表")?;
+        Ok(arr(&v, "Items").into_iter().cloned().collect())
+    }
+
+    // ---- 播放 ------------------------------------------------------------
+
+    pub fn playback_info(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        start_ticks: i64,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "UserId": self.user_id,
+            "MaxStreamingBitrate": 200_000_000,
+            "StartTimeTicks": start_ticks.max(0),
+            "EnableDirectPlay": true,
+            "EnableDirectStream": true,
+            "EnableTranscoding": true,
+            "AllowVideoStreamCopy": true,
+            "AllowAudioStreamCopy": true,
+            "DeviceProfile": device_profile(),
+        });
+        if let Some(msid) = media_source_id {
+            body["MediaSourceId"] = json!(msid);
+        }
+        let path = format!(
+            "/Items/{}/PlaybackInfo?UserId={}",
+            url_encode(item_id),
+            self.user_id
+        );
+        self.post_json_policy(&path, &body, "获取播放信息", POLICY_LONG)
+    }
+
+    /// 由 PlaybackInfo 选源并生成播放 URL 候选链（0.2.3）。
+    ///
+    /// 候选顺序（服务器给的地址优先，自拼兜底）：
+    /// ① DirectStreamUrl（相对拼 base、绝对直用；已含 api_key 不重复拼）
+    /// ② TranscodingUrl（同上）
+    /// ③ Path 若是 http(s) 直链（原样用，不加 api_key，可能是外部签名直链）
+    /// ④ 自拼 /Videos/{id}/stream.{container}?Static=true&api_key=...
+    ///    MediaSourceId 带 _null 后缀时再追加一条去掉后缀的自拼候选。
+    ///
+    /// 背景：0.2.2 真机 emos（video.1e.lol，非真 Emby）SupportsDirectPlay
+    /// 为真时优先自拼 stream URL，服务器不认自拼形态回 HTTP 404，
+    /// 而 PlaybackInfo 给的 DirectStreamUrl 被跳过了。mpv 打开失败
+    /// （stderr HTTP 404/403）时由 mpv 层按候选链顺序换下一种形态重试。
+    /// 不再按 SupportsDirectPlay/DirectStream 布尔门控候选：服务器既然
+    /// 给了地址就先试它；自拼永远排最后兜底。
+    pub fn resolve_stream(
+        &self,
+        item_id: &str,
+        info: &Value,
+        media_source_id: Option<&str>,
+    ) -> Result<ResolvedStream, String> {
+        let sources = arr(info, "MediaSources");
+        if sources.is_empty() {
+            return Err("服务器未返回可播放的媒体源".to_string());
+        }
+        let play_session_id = s(info, "PlaySessionId");
+        // 选源：指定 id 优先；否则 DirectPlay > DirectStream > 有
+        // DirectStreamUrl/TranscodingUrl > 第一个
+        let chosen: &Value = if let Some(want) = media_source_id {
+            sources
+                .iter()
+                .find(|ms| s(ms, "Id").as_deref() == Some(want))
+                .copied()
+                .unwrap_or(sources[0])
+        } else {
+            sources
+                .iter()
+                .find(|ms| b(ms, "SupportsDirectPlay"))
+                .or_else(|| sources.iter().find(|ms| b(ms, "SupportsDirectStream")))
+                .or_else(|| {
+                    sources.iter().find(|ms| {
+                        s(ms, "DirectStreamUrl").is_some()
+                            || s(ms, "TranscodingUrl").is_some()
+                    })
+                })
+                .copied()
+                .unwrap_or(sources[0])
+        };
+        // MediaSourceId 原样保留服务器返回值（emos 实测为
+        // "9mnkqg5kmn2r_null" 形态；本代码从不拼接 _null，map_media_source
+        // 与此处都只是 s(ms,"Id") 原样读）。上报（Playing/Progress/Stopped）
+        // 必须用原样值；只有自拼 URL 时才额外试去掉 _null 后缀的形态。
+        let ms_id = s(chosen, "Id");
+        let duration_sec = i(chosen, "RunTimeTicks")
+            .map(|t| t as f64 / 10_000_000.0)
+            .unwrap_or(0.0);
+        let dto = map_media_source(chosen);
+        let width = dto.width.unwrap_or(0);
+
+        let mut candidates: Vec<StreamCandidate> = Vec::new();
+        let mut push = |kind: &'static str, play_method: &'static str, url: String| {
+            // 同一 URL 不重复进链（DirectStreamUrl 与 Path 相同等情形，
+            // 比较时忽略 api_key 参数差异），保证重试永不重复同一地址。
+            if !candidates
+                .iter()
+                .any(|c| url_dedup_key(&c.url) == url_dedup_key(&url))
+            {
+                candidates.push(StreamCandidate {
+                    kind: kind.to_string(),
+                    play_method: play_method.to_string(),
+                    url,
+                });
+            }
+        };
+
+        if let Some(rel) = s(chosen, "DirectStreamUrl") {
+            let url = self.with_api_key(join_server_url(&self.base, &rel));
+            push("DirectStreamUrl", "DirectStream", url);
+        }
+        if let Some(rel) = s(chosen, "TranscodingUrl") {
+            let url = self.with_api_key(join_server_url(&self.base, &rel));
+            push("TranscodingUrl", "Transcode", url);
+        }
+        if let Some(path) = s(chosen, "Path") {
+            if path.starts_with("http://") || path.starts_with("https://") {
+                push("Path", "DirectPlay", path);
+            }
+        }
+        // 自拼兜底：原样 MediaSourceId 一条；带 _null 后缀再加去后缀一条
+        let container = s(chosen, "Container").unwrap_or_else(|| "mkv".to_string());
+        let self_built = |msid: Option<&str>| {
+            let mut url = format!(
+                "{}/Videos/{}/stream.{}?Static=true&api_key={}",
+                self.base,
+                url_encode(item_id),
+                container,
+                self.token
+            );
+            if let Some(id) = msid {
+                url.push_str(&format!("&MediaSourceId={}", url_encode(id)));
+            }
+            if let Some(psid) = &play_session_id {
+                url.push_str(&format!("&PlaySessionId={}", url_encode(psid)));
+            }
+            url
+        };
+        push("SelfBuilt", "DirectPlay", self_built(ms_id.as_deref()));
+        if let Some(stripped) = ms_id.as_deref().and_then(strip_null_suffix) {
+            push(
+                "SelfBuiltStripNull",
+                "DirectPlay",
+                self_built(Some(stripped)),
+            );
+        }
+
+        // 日志只记形态与脱敏 URL（api_key 值不进日志）
+        let kinds: Vec<&str> = candidates.iter().map(|c| c.kind.as_str()).collect();
+        util::log(&format!(
+            "[emby] 播放候选链 {} 种: [{}]，先试 {} 流={}",
+            candidates.len(),
+            kinds.join(" > "),
+            candidates[0].kind,
+            util::redact_url(&candidates[0].url)
+        ));
+        Ok(ResolvedStream {
+            candidates,
+            media_source_id: ms_id,
+            duration_sec,
+            video_width: width,
+        })
+    }
+
+    fn with_api_key(&self, url: String) -> String {
+        // 已含 api_key（大小写不敏感）不重复拼，服务器给的签名原样保留
+        if url.to_ascii_lowercase().contains("api_key=") {
+            url
+        } else if url.contains('?') {
+            format!("{url}&api_key={}", self.token)
+        } else {
+            format!("{url}?api_key={}", self.token)
+        }
+    }
+
+    // ---- 进度上报 ----------------------------------------------------------
+
+    pub fn report_playing(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        play_session_id: Option<&str>,
+        play_method: &str,
+        position_ticks: i64,
+    ) {
+        let body = json!({
+            "ItemId": item_id,
+            "MediaSourceId": media_source_id,
+            "PlaySessionId": play_session_id,
+            "PositionTicks": position_ticks.max(0),
+            "CanSeek": true,
+            "IsPaused": false,
+            "PlayMethod": play_method,
+        });
+        if let Err(e) = self.post_json("/Sessions/Playing", &body, "上报播放开始") {
+            eprintln!("[emby] {e}");
+        }
+    }
+
+    pub fn report_progress(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        play_session_id: Option<&str>,
+        play_method: &str,
+        position_ticks: i64,
+        is_paused: bool,
+    ) {
+        let body = json!({
+            "ItemId": item_id,
+            "MediaSourceId": media_source_id,
+            "PlaySessionId": play_session_id,
+            "PositionTicks": position_ticks.max(0),
+            "CanSeek": true,
+            "IsPaused": is_paused,
+            "PlayMethod": play_method,
+            "EventName": if is_paused { "pause" } else { "timeupdate" },
+        });
+        if let Err(e) = self.post_json("/Sessions/Playing/Progress", &body, "上报播放进度") {
+            eprintln!("[emby] {e}");
+        }
+    }
+
+    pub fn report_stopped(
+        &self,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        play_session_id: Option<&str>,
+        position_ticks: i64,
+    ) {
+        let body = json!({
+            "ItemId": item_id,
+            "MediaSourceId": media_source_id,
+            "PlaySessionId": play_session_id,
+            "PositionTicks": position_ticks.max(0),
+        });
+        if let Err(e) = self.post_json("/Sessions/Playing/Stopped", &body, "上报播放停止") {
+            eprintln!("[emby] {e}");
+        }
+    }
+}
+
+/// 一条播放 URL 候选：kind 是形态名（日志/重试用），
+/// play_method 是上报 Emby 的 PlayMethod。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamCandidate {
+    /// "DirectStreamUrl" | "TranscodingUrl" | "Path" | "SelfBuilt"
+    /// | "SelfBuiltStripNull"
+    pub kind: String,
+    /// "DirectPlay" | "DirectStream" | "Transcode"
+    pub play_method: String,
+    pub url: String,
+}
+
+/// resolve_stream 结果：候选链（至少一条）+ 选源信息。
+/// media_source_id 为服务器原样返回的 Id（可能带 _null 后缀），
+/// 上报用它，不要改写。
+pub struct ResolvedStream {
+    pub candidates: Vec<StreamCandidate>,
+    pub media_source_id: Option<String>,
+    pub duration_sec: f64,
+    pub video_width: i64,
+}
+
+/// MediaSourceId 的 _null 后缀剥离（纯逻辑）：emos 返回的 Id 实测为
+/// "<id>_null" 形态（服务器原样返回，本代码从不拼接）。自拼 URL 时
+/// 额外试去后缀形态；上报仍用原样值。无后缀/剥完为空返回 None。
+/// 候选去重键：去掉 query 里的 api_key 参数后比较
+/// （DirectStreamUrl 补了 api_key、Path 没补，指向同一资源只试一次）。
+pub fn url_dedup_key(url: &str) -> String {
+    match url.split_once('?') {
+        None => url.to_string(),
+        Some((base, query)) => {
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|pair| {
+                    !pair
+                        .split('=')
+                        .next()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case("api_key")
+                })
+                .collect();
+            if kept.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}?{}", kept.join("&"))
+            }
+        }
+    }
+}
+
+pub fn strip_null_suffix(id: &str) -> Option<&str> {
+    id.strip_suffix("_null").filter(|s| !s.is_empty())
+}
+
+/// DeviceProfile：声明 mpv 的直放能力，尽量让服务器走 DirectPlay/DirectStream，
+/// 转码只作兜底。容器/编码覆盖 mkv/hevc/h264/av1/aac/flac/ass 等。
+pub fn device_profile() -> Value {
+    json!({
+        "Name": CLIENT_NAME,
+        "MaxStreamingBitrate": 200_000_000,
+        "MaxStaticBitrate": 200_000_000,
+        "MusicStreamingTranscodingBitrate": 320_000,
+        "DirectPlayProfiles": [
+            {
+                "Container": "mkv,mp4,m4v,avi,mov,wmv,flv,ts,m2ts,mts,webm,mpg,mpeg,rmvb,iso",
+                "Type": "Video",
+                "VideoCodec": "h264,hevc,av1,vp9,vp8,mpeg4,mpeg2video,vc1,wmv3,rv40",
+                "AudioCodec": "aac,mp3,flac,opus,vorbis,ac3,eac3,dts,truehd,pcm,alac,wma,mp2"
+            },
+            {
+                "Container": "mp3,flac,aac,ogg,opus,wav,m4a,ape,dsf",
+                "Type": "Audio"
+            }
+        ],
+        "TranscodingProfiles": [
+            {
+                "Container": "ts",
+                "Type": "Video",
+                "VideoCodec": "h264",
+                "AudioCodec": "aac,mp3",
+                "Protocol": "hls",
+                "Context": "Streaming",
+                "MaxAudioChannels": "2",
+                "MinSegments": 1,
+                "BreakOnNonKeyFrames": true
+            }
+        ],
+        "SubtitleProfiles": [
+            { "Format": "ass", "Method": "Embed" },
+            { "Format": "ssa", "Method": "Embed" },
+            { "Format": "srt", "Method": "Embed" },
+            { "Format": "subrip", "Method": "Embed" },
+            { "Format": "vtt", "Method": "Embed" },
+            { "Format": "pgs", "Method": "Embed" },
+            { "Format": "pgssub", "Method": "Embed" },
+            { "Format": "dvdsub", "Method": "Embed" },
+            { "Format": "ass", "Method": "External" },
+            { "Format": "srt", "Method": "External" },
+            { "Format": "vtt", "Method": "External" }
+        ],
+        "CodecProfiles": [],
+        "ResponseProfiles": []
+    })
+}
+
+/// 前端 sort 字符串 -> Emby SortBy/SortOrder。未知值原样透传给 SortBy。
+fn map_sort(sort: Option<&str>) -> (String, String) {
+    match sort.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "" | "name" | "sortname" => ("SortName".into(), "Ascending".into()),
+        "date_added" | "dateadded" | "added" => ("DateCreated".into(), "Descending".into()),
+        "rating" => ("CommunityRating".into(), "Descending".into()),
+        "year" | "premiere" => ("PremiereDate".into(), "Descending".into()),
+        "date_played" | "played" => ("DatePlayed".into(), "Descending".into()),
+        other => (other.to_string(), "Ascending".into()),
+    }
+}
+
+/// 最小 URL 编码（query 值 / 路径段）：保留 RFC3986 unreserved，其余 %XX。
+pub fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_bare_host_port() {
+        assert_eq!(
+            normalize_address("192.168.1.10:8096").unwrap(),
+            "http://192.168.1.10:8096/emby"
+        );
+        assert_eq!(
+            normalize_address("  emby.example.com  ").unwrap(),
+            "http://emby.example.com/emby"
+        );
+    }
+
+    #[test]
+    #[test]
+    fn address_candidates_both_forms() {
+        assert_eq!(
+            address_candidates("plusjp1.younoyes.com:443").unwrap(),
+            vec![
+                "http://plusjp1.younoyes.com:443/emby".to_string(),
+                "http://plusjp1.younoyes.com:443".to_string(),
+            ]
+        );
+        assert_eq!(
+            address_candidates("https://host/emby").unwrap(),
+            vec![
+                "https://host/emby".to_string(),
+                "https://host".to_string(),
+            ]
+        );
+        assert_eq!(
+            address_candidates("https://host/proxy").unwrap(),
+            vec![
+                "https://host/proxy/emby".to_string(),
+                "https://host/proxy".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_https_and_trailing_slash() {
+        assert_eq!(
+            normalize_address("https://emby.example.com/").unwrap(),
+            "https://emby.example.com/emby"
+        );
+        assert_eq!(
+            normalize_address("HTTPS://emby.example.com:8920").unwrap(),
+            "https://emby.example.com:8920/emby"
+        );
+    }
+
+    #[test]
+    fn normalize_no_duplicate_emby() {
+        assert_eq!(
+            normalize_address("https://host/emby").unwrap(),
+            "https://host/emby"
+        );
+        assert_eq!(
+            normalize_address("https://host/emby/").unwrap(),
+            "https://host/emby"
+        );
+        assert_eq!(
+            normalize_address("http://host:8096/emby///").unwrap(),
+            "http://host:8096/emby"
+        );
+    }
+
+    #[test]
+    fn normalize_keeps_reverse_proxy_path() {
+        assert_eq!(
+            normalize_address("https://host/proxy/emby").unwrap(),
+            "https://host/proxy/emby"
+        );
+        // 反代路径不以 /emby 结尾时在其后补 /emby
+        assert_eq!(
+            normalize_address("https://host/my-emby").unwrap(),
+            "https://host/my-emby/emby"
+        );
+    }
+
+    #[test]
+    fn normalize_rejects_bad_input() {
+        assert!(normalize_address("").is_err());
+        assert!(normalize_address("ftp://host").is_err());
+        assert!(normalize_address("https:///emby").is_err());
+    }
+
+    #[test]
+    fn join_relative_urls() {
+        let base = "https://host/emby";
+        assert_eq!(
+            join_server_url(base, "/Videos/1/stream?x=1"),
+            "https://host/emby/Videos/1/stream?x=1"
+        );
+        // 已带 /emby 前缀不重复
+        assert_eq!(
+            join_server_url(base, "/emby/Videos/1/stream"),
+            "https://host/emby/Videos/1/stream"
+        );
+        // 绝对 URL 原样
+        assert_eq!(
+            join_server_url(base, "https://cdn.example/v.mkv"),
+            "https://cdn.example/v.mkv"
+        );
+        // 反代前缀
+        assert_eq!(
+            join_server_url("https://host/proxy/emby", "/Videos/1/stream"),
+            "https://host/proxy/emby/Videos/1/stream"
+        );
+    }
+
+    #[test]
+    fn anime_detection() {
+        assert!(detect_anime(&["Animation".into()], None));
+        assert!(detect_anime(&["anime".into()], None));
+        assert!(detect_anime(&["动画".into()], None));
+        assert!(detect_anime(&["Drama".into()], Some("动画电影")));
+        assert!(!detect_anime(&["Drama".into(), "Action".into()], Some("电影")));
+    }
+
+    #[test]
+    fn auth_header_is_ascii_and_well_formed() {
+        // 防回归：header 值含非 ASCII 会被 ureq 拒（Bad Header），登录直接失败。
+        for token in [None, Some("abc123")] {
+            let h = auth_header("nep-emby-0123456789abcdef", token);
+            assert!(h.is_ascii(), "auth header must be ASCII: {h}");
+            assert!(h.starts_with("MediaBrowser Client=\"YiEmby\", Device=\"Windows PC\", DeviceId=\"nep-emby-0123456789abcdef\", Version=\""));
+        }
+        assert!(CLIENT_NAME.is_ascii());
+        assert!(CLIENT_VERSION.is_ascii());
+    }
+
+    fn test_client() -> EmbyClient {
+        EmbyClient {
+            base: "https://video.example.com/emby".into(),
+            token: "tok".into(),
+            user_id: "u1".into(),
+            device_id: "dev".into(),
+            agent: make_agent(),
+        }
+    }
+
+    #[test]
+    fn parse_latest_bare_array_shape() {
+        // 真实 Emby Items/Latest 返回裸数组
+        let v: Value = serde_json::from_str(r#"[
+            {"Id":"1","Name":"电影A","Type":"Movie","ProductionYear":2024,
+             "CommunityRating":8.5,"RunTimeTicks":54000000000,
+             "ImageTags":{"Primary":"tag1"},"BackdropImageTags":["bd1"],
+             "ProviderIds":{"Tmdb":"603"},"Genres":["Drama"]},
+            {"Id":"2","Name":"剧B S01E02","Type":"Episode","SeriesName":"剧B",
+             "ParentIndexNumber":1,"IndexNumber":2}
+        ]"#).unwrap();
+        let items = test_client().parse_items_envelope(&v);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "电影A");
+        assert_eq!(items[0].tmdb_id, Some(603));
+        assert!(items[0].poster_url.as_deref().unwrap().contains("/Items/1/Images/Primary"));
+        // 无 UserData 不崩，进度为空
+        assert_eq!(items[1].progress_pct, None);
+        assert_eq!(items[1].season_number, Some(1));
+    }
+
+    #[test]
+    fn parse_resume_and_views_envelope_shape() {
+        // Resume/Views 返回 {Items:[...], TotalRecordCount:n}
+        let resume: Value = serde_json::from_str(r#"{"Items":[
+            {"Id":"9","Name":"看到一半","Type":"Movie","RunTimeTicks":60000000000,
+             "UserData":{"PlaybackPositionTicks":30000000000,"PlayedPercentage":50.0}}
+        ],"TotalRecordCount":1}"#).unwrap();
+        let items = test_client().parse_items_envelope(&resume);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].progress_pct, Some(50.0));
+        assert_eq!(items[0].resume_ticks, 30000000000);
+
+        let views: Value = serde_json::from_str(r#"{"Items":[
+            {"Id":"lib1","Name":"电影","Type":"CollectionFolder","CollectionType":"movies"}
+        ],"TotalRecordCount":1}"#).unwrap();
+        let libs = test_client().parse_items_envelope(&views);
+        assert_eq!(libs[0].item_type, "CollectionFolder");
+    }
+
+    #[test]
+    fn parse_tolerates_lowercase_keys_and_missing_fields() {
+        let v: Value = serde_json::from_str(
+            r#"{"items":[{"id":"7","name":"小写字段","type":"Movie","productionyear":2020}]}"#,
+        ).unwrap();
+        let items = test_client().parse_items_envelope(&v);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "小写字段");
+        assert_eq!(items[0].year, Some(2020));
+        // 空/异常形状不崩
+        assert!(test_client().parse_items_envelope(&Value::Null).is_empty());
+        assert!(test_client().parse_items_envelope(&json!({"Items": null})).is_empty());
+    }
+
+    #[test]
+    fn user_error_messages_are_sanitized() {
+        // 真机错误页曾裸露完整 URL/UserId/os error：用户文案只许人话
+        assert!(is_timeout_text("Network Error: os error 10060"));
+        assert!(is_timeout_text("connection timed out"));
+        assert!(!is_timeout_text("dns error"));
+        for f in [EmbyClient::DETAIL_FIELDS, EmbyClient::PLAY_FIELDS, EmbyClient::FIELDS] {
+            assert!(!f.contains("MediaStreams"), "Fields 不应含 MediaStreams: {f}");
+        }
+        assert!(!EmbyClient::PLAY_FIELDS.contains("People"));
+        assert!(!EmbyClient::PLAY_FIELDS.contains("MediaSources"));
+    }
+
+    #[test]
+    fn latest_degrade_decision() {
+        let err = |status: Option<u16>, detail: &str| MappedError {
+            user: "x".into(),
+            detail: detail.into(),
+            retryable: false,
+            status,
+        };
+        // emos 实锤：422 parentid should not be empty -> 逐库
+        assert_eq!(
+            latest_degrade(&err(Some(422), "HTTP 422 parentid should not be empty")),
+            LatestDegrade::PerView
+        );
+        assert_eq!(
+            latest_degrade(&err(Some(400), "HTTP 400 ParentId required")),
+            LatestDegrade::PerView
+        );
+        // 其他 HTTP 错误 -> 裸重试；登录失效/传输错误 -> 不重试
+        assert_eq!(latest_degrade(&err(Some(500), "HTTP 500")), LatestDegrade::BareRetry);
+        assert_eq!(latest_degrade(&err(Some(401), "HTTP 401")), LatestDegrade::None);
+        assert_eq!(latest_degrade(&err(None, "timed out")), LatestDegrade::None);
+        // Latest Fields 不含 Overview/MediaStreams
+        assert!(!EmbyClient::LATEST_FIELDS.contains("Overview"));
+        assert!(!EmbyClient::LATEST_FIELDS.contains("MediaStreams"));
+    }
+
+    #[test]
+    fn latest_per_view_limit_bounds() {
+        assert_eq!(latest_per_view_limit(0), 36);
+        assert_eq!(latest_per_view_limit(1), 36);
+        assert_eq!(latest_per_view_limit(2), 36);
+        assert_eq!(latest_per_view_limit(4), 18);
+        assert_eq!(latest_per_view_limit(12), 6);
+        assert_eq!(latest_per_view_limit(100), 6);
+    }
+
+    #[test]
+    fn merge_latest_dedupes_sorts_truncates() {
+        let raw = vec![
+            json!({"Id":"1","DateCreated":"2026-12-20T10:00:00.0000000Z"}),
+            json!({"Id":"2","DateCreated":"2026-12-22T10:00:00.0000000Z"}),
+            // 跨库重复 Id 去重
+            json!({"Id":"1","DateCreated":"2026-12-20T10:00:00.0000000Z"}),
+            json!({"Id":"3"}), // 无 DateCreated 排最后
+            json!({"Id":"4","DateCreated":"2026-12-21T10:00:00.0000000Z"}),
+        ];
+        let merged = merge_latest_raw(raw, 36);
+        let ids: Vec<&str> = merged.iter().map(|v| v["Id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["2", "4", "1", "3"]);
+        let merged = merge_latest_raw(
+            vec![json!({"Id":"a","DateCreated":"2026-01-02"}), json!({"Id":"b","DateCreated":"2026-01-03"})],
+            1,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["Id"], "b");
+    }
+
+    #[test]
+    fn bounded_pool_limits_concurrency_and_keeps_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let running = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let jobs: Vec<Box<dyn FnOnce() -> usize + Send>> = (0usize..8)
+            .map(|i| {
+                let running = running.clone();
+                let peak = peak.clone();
+                Box::new(move || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    i * 10
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        let results = run_bounded_pool(jobs, 3);
+        assert_eq!(results, vec![0, 10, 20, 30, 40, 50, 60, 70]);
+        assert!(peak.load(Ordering::SeqCst) <= 3, "peak={}", peak.load(Ordering::SeqCst));
+        assert!(run_bounded_pool::<usize>(Vec::new(), 3).is_empty());
+    }
+
+    #[test]
+    fn display_name_priority() {
+        // 用户填写最优先
+        assert_eq!(resolve_display_name("家里 NAS", Some("EMOS"), "simon @ host"), "家里 NAS");
+        // 没填用服务器自报名
+        assert_eq!(resolve_display_name("", Some("EMOS"), "simon @ host"), "EMOS");
+        assert_eq!(resolve_display_name("  ", Some(" EMOS "), "simon @ host"), "EMOS");
+        // 取不到服务器名回退
+        assert_eq!(resolve_display_name("", None, "simon @ host"), "simon @ host");
+        assert_eq!(resolve_display_name("", Some(""), "simon @ host"), "simon @ host");
+    }
+
+    #[test]
+    fn auto_generated_name_detection() {
+        let addr = "https://video.example.com/emby";
+        assert!(is_auto_generated_name("simon @ video.example.com", "simon", addr));
+        assert!(is_auto_generated_name(addr, "simon", addr));
+        assert!(is_auto_generated_name("video.example.com", "simon", addr));
+        // 用户手动改过的名字不算自动生成，不会被 ServerName 覆盖
+        assert!(!is_auto_generated_name("我的影院", "simon", addr));
+        assert!(!is_auto_generated_name("EMOS", "simon", addr));
+    }
+
+    #[test]
+    fn item_favorite_played_child_count_mapping() {
+        let v: Value = serde_json::from_str(r#"{"Items":[
+            {"Id":"s1","Name":"某剧","Type":"Series","ChildCount":3,
+             "CriticRating":92,"OfficialRating":"TV-MA",
+             "PremiereDate":"2024-03-01T00:00:00.0000000Z",
+             "UserData":{"IsFavorite":true,"Played":false}},
+            {"Id":"lib1","Name":"电影","Type":"CollectionFolder",
+             "CollectionType":"movies","ChildCount":128},
+            {"Id":"m1","Name":"看完的电影","Type":"Movie",
+             "UserData":{"IsFavorite":false,"Played":true}}
+        ]}"#).unwrap();
+        let items = test_client().parse_items_envelope(&v);
+        assert!(items[0].is_favorite);
+        assert!(!items[0].played);
+        assert_eq!(items[0].child_count, Some(3));
+        assert_eq!(items[0].critic_rating, Some(92.0));
+        assert_eq!(items[0].official_rating.as_deref(), Some("TV-MA"));
+        assert_eq!(
+            items[0].premiere_date.as_deref(),
+            Some("2024-03-01T00:00:00.0000000Z")
+        );
+        // 媒体库：CollectionType + ChildCount，无 UserData 不崩且默认 false
+        assert_eq!(items[1].collection_type.as_deref(), Some("movies"));
+        assert_eq!(items[1].child_count, Some(128));
+        assert!(!items[1].is_favorite);
+        assert!(!items[1].played);
+        assert!(items[2].played);
+        assert_eq!(items[2].child_count, None);
+    }
+
+    #[test]
+    fn media_source_file_name_size_bitrate() {
+        // Windows 服务器路径：只取文件名，不暴露目录
+        let ms: Value = serde_json::from_str(r#"{
+            "Id":"ms1","Name":"1080p","Container":"mkv",
+            "Path":"D:\\Media\\Movies\\某电影.2024.1080p.mkv",
+            "Size":8589934592,"Bitrate":12000000,
+            "MediaStreams":[
+                {"Type":"Video","Codec":"hevc","Width":1920,"Height":1080,"BitRate":10000000},
+                {"Type":"Audio","Codec":"aac","Index":1}
+            ]}"#).unwrap();
+        let dto = map_media_source(&ms);
+        assert_eq!(dto.file_name.as_deref(), Some("某电影.2024.1080p.mkv"));
+        assert_eq!(dto.size_bytes, Some(8589934592));
+        // 媒体源整体 Bitrate 优先于视频流 BitRate
+        assert_eq!(dto.bitrate, Some(12000000));
+
+        // Unix 路径 + 无整体 Bitrate 时退视频流 BitRate
+        let ms2: Value = serde_json::from_str(r#"{
+            "Id":"ms2","Container":"mp4","Path":"/mnt/nas/剧集/S01E01.mp4",
+            "MediaStreams":[
+                {"Type":"Video","Codec":"h264","Width":1280,"Height":720,"BitRate":4500000}
+            ]}"#).unwrap();
+        let dto2 = map_media_source(&ms2);
+        assert_eq!(dto2.file_name.as_deref(), Some("S01E01.mp4"));
+        assert_eq!(dto2.size_bytes, None);
+        assert_eq!(dto2.bitrate, Some(4500000));
+
+        // 无 Path 时 Name 兜底；URL 型 Path 去 query
+        let ms3: Value = serde_json::from_str(
+            r#"{"Id":"ms3","Name":"第01集.mkv","MediaStreams":[]}"#,
+        ).unwrap();
+        assert_eq!(map_media_source(&ms3).file_name.as_deref(), Some("第01集.mkv"));
+        assert_eq!(
+            file_name_of("https://cdn.example/v/movie.mkv?token=x").as_deref(),
+            Some("movie.mkv")
+        );
+        assert_eq!(file_name_of(""), None);
+        assert_eq!(file_name_of("/"), None);
+    }
+
+    #[test]
+    fn chapters_parsing() {
+        let v: Value = serde_json::from_str(r#"{
+            "Id":"m1","Name":"电影","Type":"Movie",
+            "Chapters":[
+                {"Name":"片头","StartPositionTicks":0,"MarkerType":"IntroStart","ImageTag":"tag0"},
+                {"Name":"第二章","StartPositionTicks":7540000000,"MarkerType":"Chapter"},
+                {"StartPositionTicks":36000000000,"MarkerType":"CreditsStart","ImageTag":"tag2"}
+            ]}"#).unwrap();
+        let chapters = test_client().map_chapters(&v);
+        assert_eq!(chapters.len(), 3);
+        assert_eq!(chapters[0].name.as_deref(), Some("片头"));
+        assert_eq!(chapters[0].start_sec, 0.0);
+        assert_eq!(chapters[0].marker_type.as_deref(), Some("IntroStart"));
+        let url0 = chapters[0].image_url.as_deref().unwrap();
+        assert!(url0.contains("/Items/m1/Images/Chapter/0?maxWidth=640&quality=90&tag=tag0&api_key="), "{url0}");
+        assert_eq!(chapters[1].start_sec, 754.0);
+        // 无 ImageTag 不给图片 URL
+        assert_eq!(chapters[1].image_url, None);
+        assert_eq!(chapters[2].name, None);
+        assert!(chapters[2]
+            .image_url
+            .as_deref()
+            .unwrap()
+            .contains("/Images/Chapter/2?"));
+        // 无 Chapters 字段为空数组不崩
+        assert!(test_client().map_chapters(&json!({"Id":"x"})).is_empty());
+    }
+
+    #[test]
+    fn trickplay_tiles_picks_closest_to_320() {
+        // Jellyfin 风格：{mediaSourceId:{width:{档}}}
+        let v: Value = serde_json::from_str(r#"{
+            "Id":"m1","Type":"Movie",
+            "Trickplay":{"ms1":{
+                "160":{"Width":160,"Height":90,"TileWidth":10,"TileHeight":10,"ThumbnailCount":120,"Interval":10000},
+                "320":{"Width":320,"Height":180,"TileWidth":10,"TileHeight":10,"ThumbnailCount":120,"Interval":10000},
+                "640":{"Width":640,"Height":360,"TileWidth":5,"TileHeight":5,"ThumbnailCount":120,"Interval":10000}
+            }}}"#).unwrap();
+        let tp = test_client().map_trickplay(&v).unwrap();
+        assert_eq!(tp.kind, "tiles");
+        assert_eq!(tp.width, Some(320));
+        assert_eq!(tp.height, Some(180));
+        assert_eq!(tp.tile_width, Some(10));
+        assert_eq!(tp.thumbnail_count, Some(120));
+        assert_eq!(tp.interval_ms, Some(10000));
+        let template = tp.tile_url_template.as_deref().unwrap();
+        assert!(
+            template.contains("/Videos/m1/Trickplay/320/{index}.jpg?api_key="),
+            "{template}"
+        );
+        assert_eq!(tp.bif_url, None);
+
+        // 没有正好 320 时选最接近的
+        let v2: Value = serde_json::from_str(r#"{
+            "Id":"m2","Type":"Episode",
+            "Trickplay":{"ms1":{
+                "160":{"Width":160,"Height":90,"TileWidth":10,"TileHeight":10,"ThumbnailCount":60,"Interval":10000},
+                "480":{"Width":480,"Height":270,"TileWidth":8,"TileHeight":8,"ThumbnailCount":60,"Interval":10000}
+            }}}"#).unwrap();
+        let tp2 = test_client().map_trickplay(&v2).unwrap();
+        assert_eq!(tp2.width, Some(480));
+    }
+
+    #[test]
+    fn trickplay_bif_fallback_and_non_playable() {
+        // 无 Trickplay 字段的可播放条目 -> bif 入口
+        let movie = json!({"Id":"m1","Type":"Movie"});
+        let tp = test_client().map_trickplay(&movie).unwrap();
+        assert_eq!(tp.kind, "bif");
+        assert!(tp
+            .bif_url
+            .as_deref()
+            .unwrap()
+            .contains("/Videos/m1/index.bif?api_key="));
+        assert_eq!(tp.tile_url_template, None);
+        assert_eq!(tp.width, None);
+
+        // Trickplay 为空对象同样回退 bif
+        let empty = json!({"Id":"e1","Type":"Episode","Trickplay":{}});
+        assert_eq!(test_client().map_trickplay(&empty).unwrap().kind, "bif");
+
+        // 不可播放类型不给 bif
+        for t in ["Series", "Season", "CollectionFolder", "BoxSet", "Playlist"] {
+            let item = json!({"Id":"x1","Type":t});
+            assert!(test_client().map_trickplay(&item).is_none(), "{t} 不应给 bif");
+        }
+        // 无 Id 不给任何 trickplay
+        assert!(test_client().map_trickplay(&json!({"Type":"Movie"})).is_none());
+    }
+
+    #[test]
+    fn detail_and_play_fields_include_chapters_trickplay() {
+        for f in [EmbyClient::DETAIL_FIELDS, EmbyClient::PLAY_FIELDS] {
+            assert!(f.contains("Chapters"), "Fields 应含 Chapters: {f}");
+            assert!(f.contains("Trickplay"), "Fields 应含 Trickplay: {f}");
+        }
+        assert!(EmbyClient::VIEWS_FIELDS.contains("ChildCount"));
+        assert!(EmbyClient::VIEWS_FIELDS.contains("CollectionType"));
+    }
+    // ---- 0.2.3 播放候选链 ------------------------------------------------
+
+    fn kinds(r: &ResolvedStream) -> Vec<&str> {
+        r.candidates.iter().map(|c| c.kind.as_str()).collect()
+    }
+
+    #[test]
+    fn resolve_direct_stream_url_relative_first() {
+        // emos 真机形状：SupportsDirectPlay 为真也先试服务器给的
+        // DirectStreamUrl（相对路径拼 base），自拼只兜底
+        let info = json!({
+            "PlaySessionId": "ps1",
+            "MediaSources": [{
+                "Id": "9mnkqg5kmn2r_null",
+                "Container": "mkv",
+                "SupportsDirectPlay": true,
+                "SupportsDirectStream": true,
+                "DirectStreamUrl": "/Videos/vl-152689/stream.mkv?MediaSourceId=9mnkqg5kmn2r_null&PlaySessionId=ps1",
+                "RunTimeTicks": 54000000000i64
+            }]
+        });
+        let r = test_client().resolve_stream("vl-152689", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["DirectStreamUrl", "SelfBuilt", "SelfBuiltStripNull"]);
+        assert_eq!(
+            r.candidates[0].url,
+            "https://video.example.com/emby/Videos/vl-152689/stream.mkv?MediaSourceId=9mnkqg5kmn2r_null&PlaySessionId=ps1&api_key=tok"
+        );
+        assert_eq!(r.candidates[0].play_method, "DirectStream");
+        // 上报用原样 Id（含 _null），不改写
+        assert_eq!(r.media_source_id.as_deref(), Some("9mnkqg5kmn2r_null"));
+        assert!(r.candidates[1].url.contains("MediaSourceId=9mnkqg5kmn2r_null"));
+        assert!(r.candidates[2].url.contains("MediaSourceId=9mnkqg5kmn2r&"));
+        assert!(!r.candidates[2].url.contains("_null"));
+    }
+
+    #[test]
+    fn resolve_direct_stream_url_absolute_with_api_key_not_duplicated() {
+        let info = json!({
+            "MediaSources": [{
+                "Id": "ms1",
+                "Container": "mp4",
+                "DirectStreamUrl": "https://cdn.example.com/v/abc.mp4?api_key=serverkey&x=1"
+            }]
+        });
+        let r = test_client().resolve_stream("item1", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["DirectStreamUrl", "SelfBuilt"]);
+        // 绝对地址直用，已含 api_key 不重复拼、不用自己的 token 覆盖
+        assert_eq!(
+            r.candidates[0].url,
+            "https://cdn.example.com/v/abc.mp4?api_key=serverkey&x=1"
+        );
+        assert_eq!(r.candidates[0].url.matches("api_key=").count(), 1);
+    }
+
+    #[test]
+    fn resolve_transcoding_when_no_direct_stream_url() {
+        let info = json!({
+            "PlaySessionId": "ps2",
+            "MediaSources": [{
+                "Id": "ms2",
+                "Container": "mkv",
+                "SupportsDirectPlay": false,
+                "TranscodingUrl": "/Videos/item2/master.m3u8?MediaSourceId=ms2"
+            }]
+        });
+        let r = test_client().resolve_stream("item2", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["TranscodingUrl", "SelfBuilt"]);
+        assert_eq!(r.candidates[0].play_method, "Transcode");
+        assert!(r.candidates[0].url.contains("/emby/Videos/item2/master.m3u8"));
+        assert!(r.candidates[0].url.ends_with("&api_key=tok"));
+    }
+
+    #[test]
+    fn resolve_path_http_direct_link() {
+        let info = json!({
+            "MediaSources": [{
+                "Id": "ms3",
+                "Container": "mkv",
+                "Path": "https://files.example.com/movie.mkv?sig=abc"
+            }]
+        });
+        let r = test_client().resolve_stream("item3", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["Path", "SelfBuilt"]);
+        // Path 直链原样用，不加 api_key（外部签名直链）
+        assert_eq!(r.candidates[0].url, "https://files.example.com/movie.mkv?sig=abc");
+        // 本地路径 Path 不进候选
+        let info = json!({
+            "MediaSources": [{ "Id": "ms3", "Container": "mkv", "Path": "/mnt/media/movie.mkv" }]
+        });
+        let r = test_client().resolve_stream("item3", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["SelfBuilt"]);
+    }
+
+    #[test]
+    fn resolve_self_built_only() {
+        let info = json!({
+            "PlaySessionId": "ps4",
+            "MediaSources": [{ "Id": "ms4", "Container": "ts", "SupportsDirectPlay": true }]
+        });
+        let r = test_client().resolve_stream("item4", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["SelfBuilt"]);
+        assert_eq!(
+            r.candidates[0].url,
+            "https://video.example.com/emby/Videos/item4/stream.ts?Static=true&api_key=tok&MediaSourceId=ms4&PlaySessionId=ps4"
+        );
+        assert_eq!(r.candidates[0].play_method, "DirectPlay");
+        // 无媒体源报错
+        assert!(test_client()
+            .resolve_stream("x", &json!({"MediaSources": []}), None)
+            .is_err());
+    }
+
+    #[test]
+    fn resolve_full_chain_order_and_dedup() {
+        let info = json!({
+            "MediaSources": [{
+                "Id": "ms5_null",
+                "Container": "mkv",
+                "DirectStreamUrl": "/Videos/i5/stream.mkv?api_key=tok",
+                "TranscodingUrl": "/Videos/i5/master.m3u8",
+                "Path": "https://files.example.com/i5.mkv"
+            }]
+        });
+        let r = test_client().resolve_stream("i5", &info, None).unwrap();
+        assert_eq!(
+            kinds(&r),
+            ["DirectStreamUrl", "TranscodingUrl", "Path", "SelfBuilt", "SelfBuiltStripNull"]
+        );
+        // 候选 URL 互不重复
+        let mut urls: Vec<&str> = r.candidates.iter().map(|c| c.url.as_str()).collect();
+        urls.sort();
+        urls.dedup();
+        assert_eq!(urls.len(), r.candidates.len());
+        // DirectStreamUrl 与 Path 相同只留第一条
+        let info = json!({
+            "MediaSources": [{
+                "Id": "ms6",
+                "Container": "mkv",
+                "DirectStreamUrl": "https://files.example.com/i6.mkv",
+                "Path": "https://files.example.com/i6.mkv"
+            }]
+        });
+        let r = test_client().resolve_stream("i6", &info, None).unwrap();
+        assert_eq!(kinds(&r), ["DirectStreamUrl", "SelfBuilt"]);
+    }
+
+    #[test]
+    fn strip_null_suffix_cases() {
+        assert_eq!(strip_null_suffix("9mnkqg5kmn2r_null"), Some("9mnkqg5kmn2r"));
+        assert_eq!(strip_null_suffix("ms1"), None);
+        assert_eq!(strip_null_suffix("_null"), None);
+        assert_eq!(strip_null_suffix("a_null_null"), Some("a_null"));
+        assert_eq!(strip_null_suffix(""), None);
+    }
+}

@@ -1,0 +1,230 @@
+<script setup>
+import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { api } from './api/client.js'
+import { store, navigate, toast } from './store.js'
+import { prefersReducedMotion } from './utils/color.js'
+import TopBar from './components/TopBar.vue'
+import HomeView from './views/HomeView.vue'
+import LibraryView from './views/LibraryView.vue'
+import SearchView from './views/SearchView.vue'
+import FavoritesView from './views/FavoritesView.vue'
+import DetailView from './views/DetailView.vue'
+import PlayerView from './views/PlayerView.vue'
+import ServersView from './views/ServersView.vue'
+import SettingsView from './views/SettingsView.vue'
+
+const booting = ref(true)
+const route = computed(() => store.route)
+const noServer = computed(() => store.serversLoaded && store.servers.length === 0)
+// Without a server only the server/settings pages make sense.
+const effectiveRoute = computed(() => {
+  if (noServer.value && !['servers', 'settings'].includes(route.value.name)) {
+    return { name: 'servers', params: {} }
+  }
+  return route.value
+})
+
+// View identity for transitions/remounts. Home is keyed by homeEpoch
+// (server switch) only — anchor/edit params must not remount it (that
+// would re-issue getHome). Search similarly keeps its state and reacts
+// to the query prop.
+const viewKey = computed(() => {
+  const r = effectiveRoute.value
+  switch (r.name) {
+    case 'home': return `home-${store.homeEpoch}`
+    case 'library': return `library-${r.params.parentId}`
+    case 'detail': return `detail-${r.params.itemId}`
+    case 'search': return 'search'
+    default: return r.name
+  }
+})
+
+// 主题：默认浅色（暖纸白），settings.theme='dark' 时切深色；
+// 播放页由 CSS .player 作用域强制深色，不受此影响。
+function applyTheme(theme) {
+  const t = theme === 'dark' ? 'dark' : 'light'
+  document.documentElement.dataset.theme = t
+  // 标题栏颜色跟随主题背景（播放页由 PlayerView 设黑，退出时恢复）
+  if (store.route?.name !== 'player') api.setCaptionColor(t)
+}
+watch(() => store.settings?.theme, (t) => { if (t) applyTheme(t) })
+
+onMounted(async () => {
+  applyTheme('light')
+  try {
+    store.servers = await api.listServers()
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    store.serversLoaded = true
+    booting.value = false
+    if (store.servers.length === 0) navigate('servers', {}, { replace: true })
+  }
+  // 注意：不要在这里再发一次 getHome——HomeView 自己会加载并填充
+  // store.views；双发重请求曾让慢服务器首页雪上加霜（2026-12-22 真机转圈）。
+  api.getSettings().then((s) => {
+    store.settings = s
+    applyTheme(s?.theme)
+    // Mock QA：#xxx-dark 深链强制深色截图（不持久化；改 store 值免 watch 覆盖）
+    if (api.isMock && location.hash.endsWith('-dark')) {
+      store.settings = { ...s, theme: 'dark' }
+      applyTheme('dark')
+    }
+  }).catch(() => {})
+  // Mock-only QA deep links (#detail / #player / #settings /
+  // #settings-advanced / #detail-movie) for screenshot checks in a
+  // plain browser. Never active inside Tauri.
+  if (api.isMock && store.servers.length) {
+    const qaHash = location.hash.replace(/-dark$/, '')
+    // QA 深链直达详情/播放时也填顶栏分类（真实流程由首页 getHome 填充）
+    if (qaHash && qaHash !== '#welcome') {
+      api.getHome().then((h) => {
+        store.views = h.views || []
+        store.resumeCount = h.resume?.length ?? null
+        store.favoritesCount = h.favorites?.length ?? null
+      }).catch(() => {})
+    }
+    if (qaHash === '#detail') navigate('detail', { itemId: 'mock-1' }, { replace: true })
+    else if (qaHash === '#detail-zhonggui') navigate('detail', { itemId: 'mock-zhonggui' }, { replace: true })
+    else if (qaHash === '#library') navigate('library', { parentId: 'view-movie', title: '电影' }, { replace: true })
+    else if (qaHash === '#search') navigate('search', { query: '鬼' }, { replace: true })
+    else if (qaHash === '#favorites') navigate('favorites', {}, { replace: true })
+    else if (qaHash === '#servers') navigate('servers', {}, { replace: true })
+    else if (qaHash === '#welcome') { store.servers = []; navigate('servers', {}, { replace: true }) }
+    else if (qaHash === '#detail-movie') {
+      // 真人电影详情（超长音轨名 mock）+ 自动展开音轨下拉
+      navigate('detail', { itemId: 'mock-27' }, { replace: true })
+      setTimeout(() => document.querySelector('[data-qa="audio-select"]')?.click(), 900)
+    } else if (qaHash === '#settings' || qaHash === '#settings-advanced') {
+      navigate('settings', {}, { replace: true })
+      if (qaHash === '#settings-advanced') {
+        setTimeout(() => document.querySelector('[data-qa="duck-advanced"]')?.click(), 500)
+      }
+    }
+    else if (qaHash === '#player') {
+      try {
+        const eps = await api.getEpisodes('mock-1', 'mock-1-season-1')
+        const idx = Math.min(17, eps.length - 1)
+        navigate('player', {
+          item: eps[idx], playlist: eps, playlistIndex: idx,
+          startTicks: eps[idx]?.resume_ticks || 0, anime4k: 'hq',
+        }, { replace: true })
+      } catch { /* QA only */ }
+    }
+  }
+})
+
+// ---- 共享元素飞入（FLIP 克隆层）----
+// PosterCard 点击时 captureShared 记录海报几何；进入详情后克隆图从
+// 原位置飞到详情海报落位（DetailView 加载中也会渲染落位占位）。
+// 不用 View Transitions：详情数据异步到达、海报落位时序不稳，
+// FLIP 在 WebView2/浏览器行为一致且可控。
+const flyEl = ref(null)
+let flyTimer = null
+watch(() => effectiveRoute.value.name, async (name) => {
+  if (name !== 'detail' || !store.shared || prefersReducedMotion()) return
+  const shared = store.shared
+  if (Date.now() - shared.t > 1500) { store.shared = null; return }
+  await nextTick()
+  // 等详情落位元素出现（最多 ~700ms）
+  let target = null
+  for (let i = 0; i < 14 && !target; i++) {
+    target = document.querySelector('[data-shared-target]')
+    if (!target) await new Promise((r) => setTimeout(r, 50))
+  }
+  const el = flyEl.value
+  if (!el) { store.shared = null; return }
+  const { rect, src } = shared
+  el.src = src
+  el.style.display = 'block'
+  el.style.left = rect.x + 'px'
+  el.style.top = rect.y + 'px'
+  el.style.width = rect.width + 'px'
+  el.style.height = rect.height + 'px'
+  el.style.opacity = '1'
+  const finish = () => { el.style.display = 'none'; store.shared = null }
+  if (!target) {
+    el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease' }).onfinish = finish
+    return
+  }
+  const t = target.getBoundingClientRect()
+  const anim = el.animate([
+    { transform: 'translate(0,0) scale(1,1)', borderRadius: '12px', opacity: 1 },
+    {
+      transform: `translate(${t.x - rect.x}px, ${t.y - rect.y}px) scale(${t.width / rect.width}, ${t.height / rect.height})`,
+      borderRadius: '16px', opacity: 1,
+    },
+  ], { duration: 460, easing: 'cubic-bezier(.22,.9,.26,1)' })
+  clearTimeout(flyTimer)
+  anim.onfinish = () => {
+    el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140 }).onfinish = finish
+  }
+  flyTimer = setTimeout(finish, 900) // 兜底清理
+})
+</script>
+
+<template>
+  <div v-if="booting" class="boot">
+    <div>
+      <div class="logo-mark boot-mark">壹</div>
+      <div class="spinner" style="margin:0 auto" />
+    </div>
+  </div>
+
+  <PlayerView
+    v-else-if="effectiveRoute.name === 'player'"
+    :key="effectiveRoute.params.item.id"
+    :item="effectiveRoute.params.item"
+    :media-source-id="effectiveRoute.params.mediaSourceId ?? null"
+    :start-ticks="effectiveRoute.params.startTicks ?? 0"
+    :anime4k="effectiveRoute.params.anime4k ?? 'auto'"
+    :playlist="effectiveRoute.params.playlist ?? []"
+    :playlist-index="effectiveRoute.params.playlistIndex ?? null"
+    :audio-track="effectiveRoute.params.audioTrack ?? null"
+    :subtitle-track="effectiveRoute.params.subtitleTrack ?? null"
+    :secondary-subtitle-track="effectiveRoute.params.secondarySubtitleTrack ?? null"
+  />
+
+  <div v-else class="shell">
+    <TopBar />
+    <main class="main">
+      <div :key="viewKey" class="page-anim" :class="`dir-${store.direction}`">
+        <HomeView
+          v-if="effectiveRoute.name === 'home'"
+          :scroll-to="effectiveRoute.params.scrollTo || ''"
+          :anchor-nonce="effectiveRoute.params.nonce || 0"
+          :edit-nonce="effectiveRoute.params.editNonce || 0"
+        />
+        <LibraryView
+          v-else-if="effectiveRoute.name === 'library'"
+          :parent-id="effectiveRoute.params.parentId"
+          :title="effectiveRoute.params.title || '媒体库'"
+        />
+        <SearchView
+          v-else-if="effectiveRoute.name === 'search'"
+          :initial-query="effectiveRoute.params.query || ''"
+        />
+        <FavoritesView v-else-if="effectiveRoute.name === 'favorites'" />
+        <DetailView
+          v-else-if="effectiveRoute.name === 'detail'"
+          :item-id="effectiveRoute.params.itemId"
+        />
+        <ServersView v-else-if="effectiveRoute.name === 'servers'" />
+        <SettingsView v-else-if="effectiveRoute.name === 'settings'" />
+        <HomeView v-else />
+      </div>
+    </main>
+  </div>
+
+  <img ref="flyEl" class="shared-fly" alt="" aria-hidden="true" />
+
+  <transition-group name="toast" tag="div" class="toast-stack" aria-live="polite">
+    <div
+      v-for="t in store.toasts" :key="t.id" class="toast"
+      :class="{ error: t.kind === 'error' }"
+    >
+      <span class="toast-ico">{{ t.kind === 'error' ? '!' : '✓' }}</span>
+      {{ t.message }}<span v-if="t.count > 1" class="toast-count">×{{ t.count }}</span>
+    </div>
+  </transition-group>
+</template>

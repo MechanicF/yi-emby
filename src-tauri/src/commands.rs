@@ -1,0 +1,1669 @@
+//! Tauri 命令层（契约见 CONTRACT.md）。
+//! - 参数名 snake_case（rename_all = "snake_case"），与契约的 {parent_id} 等写法一致
+//! - 网络/阻塞操作一律 spawn_blocking，不堵 UI 线程
+//! - 失败返回 Err(String) 中文可读信息
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, State, WebviewWindow};
+
+use crate::anime4k;
+use crate::config::{SettingsDto, StoredServer};
+use crate::ducklog;
+use crate::emby::{self, DetailDto, EmbyClient, ItemDto, ServerDto};
+use crate::mpv;
+use crate::state::{AppState, CachedPlayback, SessionInfo, VideoRect};
+use crate::util;
+
+async fn blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("后台任务异常: {e}"))?
+}
+
+fn gv(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|x| x.to_string())
+        .filter(|x| !x.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// 服务器管理
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_servers(state: State<'_, AppState>) -> Vec<ServerDto> {
+    let cfg = state.config.lock().unwrap();
+    let active_id = cfg.active_server_id.clone();
+    cfg.servers
+        .iter()
+        .map(|s| ServerDto {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            server_name: s.server_name.clone(),
+            address: s.address.clone(),
+            username: s.username.clone(),
+            active: active_id.as_deref() == Some(s.id.as_str()),
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn add_server(
+    state: State<'_, AppState>,
+    name: String,
+    address: String,
+    username: String,
+    password: String,
+) -> Result<ServerDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        // 地址校验（规范化只做格式检查）；实际基地址由登录探测决定
+        // （带 /emby 与不带两种都试，命中哪个存哪个）
+        let _ = emby::normalize_address(&address)?;
+        let username = username.trim().to_string();
+        if username.is_empty() {
+            return Err("用户名不能为空".to_string());
+        }
+        // 登录验证；密码只在此处内存中使用，绝不落盘
+        let (token, user_id, normalized) =
+            EmbyClient::login(&address, &username, &password, &st.device_id())?;
+        drop(password);
+
+        // 自动获取 Emby 服务器自报名字（取不到不影响添加）
+        let fetched_server_name = EmbyClient::new(
+            normalized.clone(),
+            token.clone(),
+            user_id.clone(),
+            st.device_id(),
+        )
+        .server_name();
+        let host = normalized
+            .split("://")
+            .nth(1)
+            .unwrap_or(&normalized)
+            .split('/')
+            .next()
+            .unwrap_or(&normalized)
+            .to_string();
+        // 命名优先级：用户填写 > ServerName > 用户名 @ 主机
+        let display_name = emby::resolve_display_name(
+            &name,
+            fetched_server_name.as_deref(),
+            &format!("{username} @ {host}"),
+        );
+
+        let server_id = {
+            let mut cfg = st.config.lock().unwrap();
+            // 同地址+同用户已存在则更新 token/名称，不重复添加
+            if let Some(existing) = cfg
+                .servers
+                .iter_mut()
+                .find(|s| s.address == normalized && s.username == username)
+            {
+                existing.name = display_name.clone();
+                existing.token = token;
+                existing.user_id = user_id;
+                if fetched_server_name.is_some() {
+                    existing.server_name = fetched_server_name.clone();
+                }
+                existing.id.clone()
+            } else {
+                let id = util::random_hex(8);
+                cfg.servers.push(StoredServer {
+                    id: id.clone(),
+                    name: display_name.clone(),
+                    address: normalized.clone(),
+                    username: username.clone(),
+                    user_id,
+                    token,
+                    server_name: fetched_server_name.clone(),
+                });
+                id
+            }
+        };
+        {
+            let mut cfg = st.config.lock().unwrap();
+            cfg.active_server_id = Some(server_id.clone());
+        }
+        st.save_config();
+        Ok(ServerDto {
+            id: server_id,
+            name: display_name,
+            server_name: fetched_server_name,
+            address: normalized,
+            username,
+            active: true,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn remove_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().unwrap();
+        let before = cfg.servers.len();
+        cfg.servers.retain(|s| s.id != id);
+        if cfg.servers.len() == before {
+            return Err("服务器不存在".to_string());
+        }
+        if cfg.active_server_id.as_deref() == Some(id.as_str()) {
+            cfg.active_server_id = cfg.servers.first().map(|s| s.id.clone());
+        }
+    }
+    state.save_config();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_active_server(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().unwrap();
+        if !cfg.servers.iter().any(|s| s.id == id) {
+            return Err("服务器不存在".to_string());
+        }
+        cfg.active_server_id = Some(id);
+    }
+    state.save_config();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 浏览
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct HomeDto {
+    pub views: Vec<ItemDto>,
+    pub resume: Vec<ItemDto>,
+    pub latest: Vec<ItemDto>,
+    /// 我的收藏（失败降级为空，不进 warnings）
+    pub favorites: Vec<ItemDto>,
+    /// 即将播出（旧服务器无此接口时降级为空，不进 warnings）
+    pub upcoming: Vec<ItemDto>,
+    /// 核心子请求（views/resume/latest）失败时的降级警告
+    /// （前端显示 + 重试）；五请求全无结果则整体 Err
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct ItemsPageDto {
+    pub items: Vec<ItemDto>,
+    pub total: i64,
+}
+
+fn active_client(st: &AppState) -> Result<EmbyClient, String> {
+    let server = st.active_server()?;
+    Ok(EmbyClient::from_server(&server, &st.device_id()))
+}
+
+fn backfill_server_name(st: &AppState, client: &EmbyClient) {
+    let needs = {
+        let cfg = st.config.lock().unwrap();
+        cfg.active_server()
+            .map(|s| s.server_name.is_none())
+            .unwrap_or(false)
+    };
+    if !needs {
+        return;
+    }
+    let Some(server_name) = client.server_name() else {
+        return;
+    };
+    let mut changed = false;
+    {
+        let mut cfg = st.config.lock().unwrap();
+        if let Some(active_id) = cfg.active_server_id.clone() {
+            if let Some(srv) = cfg.servers.iter_mut().find(|s| s.id == active_id) {
+                if emby::is_auto_generated_name(&srv.name, &srv.username, &srv.address) {
+                    util::log(&format!("[server] 自动补名：{} -> {server_name}", srv.name));
+                    srv.name = server_name.clone();
+                }
+                srv.server_name = Some(server_name);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        st.save_config();
+    }
+}
+
+#[tauri::command]
+pub async fn get_home(state: State<'_, AppState>) -> Result<HomeDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let client = active_client(&st)?;
+        let started = std::time::Instant::now();
+        // 五请求并行、独立降级（见 EmbyClient::home）；总超时 15s 兜底不无限转圈。
+        // warnings 只含核心三请求失败，favorites/upcoming 失败只记日志。
+        let home = client.home();
+        util::log(&format!(
+            "[home] views={} resume={} latest={} favorites={} upcoming={} warnings={} {}ms",
+            home.views.len(),
+            home.resume.len(),
+            home.latest.len(),
+            home.favorites.len(),
+            home.upcoming.len(),
+            home.warnings.len(),
+            started.elapsed().as_millis()
+        ));
+        // 全败判断：核心三请求全挂（warnings>=3）且收藏/即将播出也
+        // 无内容可显示时才整体 Err；只要还有区块有内容就降级展示。
+        // （旧服务器 upcoming 404 不进 warnings，不会误触发。）
+        if home.warnings.len() >= 3 && home.favorites.is_empty() && home.upcoming.is_empty() {
+            return Err(format!(
+                "首页加载失败：{}",
+                home.warnings.join("；")
+            ));
+        }
+        // 旧服务器自动补名后台线程做，不阻塞首页返回（DS P2-4）；
+        // 显示名是自动生成的才覆盖，用户改过的名字不动。
+        {
+            let st2 = st.clone();
+            let client2 = client.clone();
+            std::thread::spawn(move || backfill_server_name(&st2, &client2));
+        }
+        Ok(HomeDto {
+            views: home.views,
+            resume: home.resume,
+            latest: home.latest,
+            favorites: home.favorites,
+            upcoming: home.upcoming,
+            warnings: home.warnings,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_items(
+    state: State<'_, AppState>,
+    parent_id: String,
+    start: i64,
+    limit: i64,
+    sort: Option<String>,
+) -> Result<ItemsPageDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let client = active_client(&st)?;
+        // 库名提示（is_anime 判断）：parent 是某个媒体库时取其名称；失败忽略
+        let library_hint = client
+            .views()
+            .ok()
+            .and_then(|views| views.into_iter().find(|v| v.id == parent_id))
+            .map(|v| v.name);
+        let (items, total) = client.items(
+            &parent_id,
+            start,
+            limit,
+            sort.as_deref(),
+            library_hint.as_deref(),
+        )?;
+        Ok(ItemsPageDto { items, total })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn search_items(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        active_client(&st)?.search(&query)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_detail(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<DetailDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let client = active_client(&st)?;
+        let raw = client.detail_raw(&item_id)?;
+        Ok(client.map_detail(&raw))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_seasons(
+    state: State<'_, AppState>,
+    series_id: String,
+) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || active_client(&st)?.seasons(&series_id)).await
+}
+
+#[tauri::command]
+pub async fn get_episodes(
+    state: State<'_, AppState>,
+    series_id: String,
+    season_id: String,
+) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let client = active_client(&st)?;
+        let raw = client.episodes_raw(&series_id, &season_id)?;
+        Ok(raw.iter().map(|v| client.map_item(v, None)).collect())
+    })
+    .await
+}
+
+/// 收藏 / 取消收藏（POST/DELETE /Users/{uid}/FavoriteItems/{itemId}）。
+#[tauri::command]
+pub async fn set_favorite(
+    state: State<'_, AppState>,
+    item_id: String,
+    favorite: bool,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    blocking(move || active_client(&st)?.set_favorite(&item_id, favorite)).await
+}
+
+/// 我的收藏列表（与首页 favorites 区块同一查询）。
+#[tauri::command]
+pub async fn get_favorites(state: State<'_, AppState>) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || active_client(&st)?.favorites()).await
+}
+
+// ---------------------------------------------------------------------------
+// 播放
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+pub struct PlayResultDto {
+    pub title: String,
+    pub duration_sec: f64,
+    /// 选中媒体源（音轨/字幕菜单用）：随 play 返回，播放页不再
+    /// 并发重复拉一次详情（慢服务器上两请求互抢带宽/连接）。
+    pub media_source: Option<emby::MediaSourceDto>,
+    /// 章节（播放页章节跳转；无章节为空数组）
+    pub chapters: Vec<emby::ChapterDto>,
+    /// 进度条缩略图（tiles 瓦片或 bif 入口；不可播放/无数据为 None）
+    pub trickplay: Option<emby::TrickplayDto>,
+    /// "DirectPlay" | "DirectStream" | "Transcode"（播放信息浮层显示）
+    pub play_method: String,
+    /// 降级提示（如嵌入失败改独立窗口）；正常嵌入播放为 None。
+    /// 前端可 toast 展示，忽略也不影响播放。
+    pub notice: Option<String>,
+}
+
+#[tauri::command]
+pub async fn play(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    item_id: String,
+    media_source_id: Option<String>,
+    start_ticks: i64,
+    anime4k: String,
+) -> Result<PlayResultDto, String> {
+    let st = state.inner().clone();
+    #[cfg(windows)]
+    let main_hwnd: isize = window
+        .hwnd()
+        .map(|h| h.0 as isize)
+        .map_err(|e| format!("获取主窗口句柄失败: {e}"))?;
+    #[cfg(not(windows))]
+    let main_hwnd: isize = {
+        let _ = &window;
+        0
+    };
+
+    blocking(move || {
+        // 换集/重播：先停掉旧播放（上报 Stopped + DuckLog stop）
+        mpv::stop_current(&st, Some(&app));
+
+        let server = st.active_server()?;
+        let client = EmbyClient::from_server(&server, &st.device_id());
+
+        // 条目信息（标题/类型/tmdb/is_anime/季集号）
+        // PLAY_FIELDS 已含 Chapters,Trickplay，章节/缩略图直接从 raw 解析，
+        // 不为播放页再多发一次详情请求。
+        let raw = client.play_item_raw(&item_id)?;
+        let item = client.map_item(&raw, None);
+        let chapters = client.map_chapters(&raw);
+        let trickplay = client.map_trickplay(&raw);
+        let is_episode = item.item_type == "Episode";
+        let series_id = gv(&raw, "SeriesId");
+        let season_id = gv(&raw, "SeasonId");
+
+        // 单集的 tmdb/genres 以剧集为准（DuckLog episode 需要 show 的 tmdb id）
+        let (tmdb_id, is_anime) = if is_episode {
+            match &series_id {
+                Some(sid) => match client.play_item_raw(sid) {
+                    Ok(series_raw) => {
+                        let series = client.map_item(&series_raw, None);
+                        (series.tmdb_id, series.is_anime || item.is_anime)
+                    }
+                    Err(e) => {
+                        util::log(&format!("[emby] 获取剧集信息失败（DuckLog 可能跳过）: {e}"));
+                        (None, item.is_anime)
+                    }
+                },
+                None => (None, item.is_anime),
+            }
+        } else {
+            (item.tmdb_id, item.is_anime)
+        };
+
+        // PlaybackInfo：优先用下一集预取缓存（10 分钟内、未指定媒体源时）
+        let info = {
+            let cached = {
+                let mut cache = st.next_cache.lock().unwrap();
+                match cache.take() {
+                    Some(c)
+                        if c.item_id == item_id
+                            && media_source_id.is_none()
+                            && util::now_unix() - c.fetched_at < 600 =>
+                    {
+                        Some(c.playback_info)
+                    }
+                    other => {
+                        *cache = other;
+                        None
+                    }
+                }
+            };
+            match cached {
+                Some(info) => info,
+                None => client.playback_info(&item_id, media_source_id.as_deref(), start_ticks)?,
+            }
+        };
+        let play_session_id = gv(&info, "PlaySessionId");
+        // 候选链：DirectStreamUrl > TranscodingUrl > Path > 自拼，
+        // mpv 打开 404/403 时按序换形态（见 emby::resolve_stream）
+        let resolved =
+            client.resolve_stream(&item_id, &info, media_source_id.as_deref())?;
+        let candidates = resolved.candidates;
+        let play_method = candidates[0].play_method.clone();
+        let chosen_ms_id = resolved.media_source_id;
+        let mut duration_sec = resolved.duration_sec;
+        let video_width = resolved.video_width;
+        if duration_sec <= 0.0 {
+            duration_sec = item.runtime_min.unwrap_or(0) as f64 * 60.0;
+        }
+
+        let (settings_default, cache_mb) = {
+            let cfg = st.config.lock().unwrap();
+            (
+                cfg.settings.anime4k_default.clone(),
+                cfg.settings.cache_mb,
+            )
+        };
+        let anime4k_mode = anime4k::resolve_mode(&anime4k, is_anime, &settings_default);
+        let glsl_arg = anime4k::build_glsl_shaders_arg(
+            &anime4k_mode,
+            video_width,
+            st.resource_dir.as_deref(),
+        );
+
+        let generation = {
+            let mut player = st.player.lock().unwrap();
+            player.generation += 1;
+            player.generation
+        };
+        let session = SessionInfo {
+            generation,
+            item_id: item_id.clone(),
+            title: item.name.clone(),
+            server: server.clone(),
+            media_source_id: chosen_ms_id.clone(),
+            play_session_id: play_session_id.clone(),
+            play_method: play_method.clone(),
+            duration_sec,
+            is_episode,
+            tmdb_id,
+            season_number: item.season_number,
+            episode_number: item.episode_number,
+            stopped_reported: false,
+        };
+        let start_sec = (start_ticks.max(0) as f64) / 10_000_000.0;
+        let outcome = mpv::start(
+            &app,
+            &st,
+            session,
+            mpv::PlayRequest {
+                candidates,
+                title: item.name.clone(),
+                start_sec,
+                cache_mb,
+                glsl_shaders_arg: glsl_arg,
+                anime4k_mode,
+                video_width,
+                main_hwnd,
+            },
+        )?;
+
+        // 上报播放开始（Emby + DuckLog）
+        client.report_playing(
+            &item_id,
+            chosen_ms_id.as_deref(),
+            play_session_id.as_deref(),
+            &play_method,
+            start_ticks,
+        );
+        let start_pct = if duration_sec > 0.0 {
+            (start_sec / duration_sec * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        ducklog::scrobble(
+            &st.config,
+            &st.config_path,
+            "start",
+            is_episode,
+            tmdb_id,
+            item.season_number,
+            item.episode_number,
+            start_pct,
+        );
+
+        // 下一集预加载（简单实现）：后台预取下一集 PlaybackInfo 并缓存，
+        // 前端播完决定切集时 play 可直接命中缓存，省一次往返。
+        // 注意：PlaySessionId 可能有时效，缓存 10 分钟过期（见上方取用处）。
+        if is_episode {
+            if let (Some(sid), Some(season)) = (series_id.clone(), season_id.clone()) {
+                let st2 = st.clone();
+                let current_id = item_id.clone();
+                std::thread::spawn(move || {
+                    prefetch_next_episode(&st2, &sid, &season, &current_id);
+                });
+            }
+        }
+
+        let media_source = info
+            .get("MediaSources")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter().find(|ms| {
+                    chosen_ms_id.is_some()
+                        && ms.get("Id").and_then(|x| x.as_str()) == chosen_ms_id.as_deref()
+                })
+                .or_else(|| arr.first())
+            })
+            .map(|ms| emby::map_media_source(ms));
+        Ok(PlayResultDto {
+            title: item.name,
+            duration_sec,
+            media_source,
+            chapters,
+            trickplay,
+            play_method,
+            notice: outcome.notice,
+        })
+    })
+    .await
+}
+
+fn prefetch_next_episode(st: &AppState, series_id: &str, season_id: &str, current_item_id: &str) {
+    let Ok(server) = st.active_server() else {
+        return;
+    };
+    let client = EmbyClient::from_server(&server, &st.device_id());
+    let Ok(episodes) = client.episodes_raw(series_id, season_id) else {
+        return;
+    };
+    let Some(pos) = episodes
+        .iter()
+        .position(|ep| gv(ep, "Id").as_deref() == Some(current_item_id))
+    else {
+        return;
+    };
+    let Some(next) = episodes.get(pos + 1) else {
+        return; // 本季最后一集，不预取（跨季由前端处理）
+    };
+    let Some(next_id) = gv(next, "Id") else {
+        return;
+    };
+    match client.playback_info(&next_id, None, 0) {
+        Ok(info) => {
+            *st.next_cache.lock().unwrap() = Some(CachedPlayback {
+                item_id: next_id,
+                playback_info: info,
+                fetched_at: util::now_unix(),
+            });
+        }
+        Err(e) => eprintln!("[emby] 下一集预取失败（不影响播放）: {e}"),
+    }
+}
+
+fn value_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+fn value_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f as i64))
+        .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+/// 暂停/恢复的连带上报（Emby Progress + DuckLog pause/start）
+fn report_pause_change(st: &AppState, paused: bool) {
+    let snapshot = {
+        let player = st.player.lock().unwrap();
+        player
+            .session
+            .clone()
+            .map(|s| (s, player.state.position_sec))
+    };
+    let Some((session, position_sec)) = snapshot else {
+        return;
+    };
+    let client = EmbyClient::from_server(&session.server, &st.device_id());
+    client.report_progress(
+        &session.item_id,
+        session.media_source_id.as_deref(),
+        session.play_session_id.as_deref(),
+        &session.play_method,
+        (position_sec * 10_000_000.0) as i64,
+        paused,
+    );
+    let pct = if session.duration_sec > 0.0 {
+        (position_sec / session.duration_sec * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    ducklog::scrobble(
+        &st.config,
+        &st.config_path,
+        if paused { "pause" } else { "start" },
+        session.is_episode,
+        session.tmdb_id,
+        session.season_number,
+        session.episode_number,
+        pct,
+    );
+}
+
+#[tauri::command]
+pub async fn player_cmd(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    cmd: String,
+    value: Value,
+) -> Result<(), String> {
+    // 全屏走 Tauri 窗口（mpv 是子窗口，随主窗口一起全屏，前端再上报 rect）
+    if cmd == "fullscreen" {
+        let fullscreen = value.as_bool().unwrap_or(false);
+        return window
+            .set_fullscreen(fullscreen)
+            .map_err(|e| format!("切换全屏失败: {e}"));
+    }
+    let st = state.inner().clone();
+    blocking(move || {
+        match cmd.as_str() {
+            "pause" => {
+                mpv::set_property(&st, "pause", json!(true))?;
+                report_pause_change(&st, true);
+            }
+            "resume" => {
+                mpv::set_property(&st, "pause", json!(false))?;
+                report_pause_change(&st, false);
+            }
+            "toggle" => {
+                // mpv cycle avoids acting on a stale observed paused value;
+                // flip local state optimistically for progress reporting.
+                let new_paused = {
+                    let mut p = st.player.lock().unwrap();
+                    p.state.paused = !p.state.paused;
+                    p.state.paused
+                };
+                mpv::send_command(&st, json!(["cycle", "pause"]))?;
+                report_pause_change(&st, new_paused);
+            }
+            "seek_to" => {
+                let sec = value_f64(&value).ok_or("seek_to 需要秒数")?;
+                mpv::send_command(&st, json!(["seek", sec.max(0.0), "absolute"]))?;
+            }
+            "seek_by" => {
+                let sec = value_f64(&value).ok_or("seek_by 需要秒数")?;
+                mpv::send_command(&st, json!(["seek", sec, "relative"]))?;
+            }
+            "volume" => {
+                let vol = value_f64(&value).ok_or("volume 需要 0-100")?;
+                mpv::set_property(&st, "volume", json!(vol.clamp(0.0, 100.0)))?;
+            }
+            "speed" => {
+                let speed = value_f64(&value).ok_or("speed 需要倍速数值")?;
+                mpv::set_property(&st, "speed", json!(speed.clamp(0.25, 4.0)))?;
+            }
+            "audio_track" => {
+                let index = value_i64(&value).ok_or("audio_track 需要轨道 index")?;
+                if index < 0 {
+                    mpv::set_property(&st, "aid", json!("no"))?;
+                } else {
+                    mpv::set_property(&st, "aid", json!(index))?;
+                }
+            }
+            "subtitle_track" => {
+                let index = value_i64(&value).ok_or("subtitle_track 需要轨道 index（-1=关）")?;
+                if index < 0 {
+                    mpv::set_property(&st, "sid", json!("no"))?;
+                } else {
+                    mpv::set_property(&st, "sid", json!(index))?;
+                }
+            }
+            "secondary_subtitle_track" => {
+                // 双字幕副轨：mpv secondary-sid，-1 关
+                let index = value_i64(&value)
+                    .ok_or("secondary_subtitle_track 需要轨道 index（-1=关）")?;
+                if index < 0 {
+                    mpv::set_property(&st, "secondary-sid", json!("no"))?;
+                } else {
+                    mpv::set_property(&st, "secondary-sid", json!(index))?;
+                }
+            }
+            "anime4k" => {
+                // 播放中热切换：重算链并 IPC set glsl-shaders（空字符串=清除）
+                let mode = value
+                    .as_str()
+                    .ok_or("anime4k 需要 \"off\"|\"fast\"|\"hq\"")?
+                    .trim()
+                    .to_ascii_lowercase();
+                if !matches!(mode.as_str(), "off" | "fast" | "hq") {
+                    return Err(format!("未知 Anime4K 档位: {mode}"));
+                }
+                let video_width = st.player.lock().unwrap().video_width;
+                let glsl_arg = anime4k::build_glsl_shaders_arg(
+                    &mode,
+                    video_width,
+                    st.resource_dir.as_deref(),
+                );
+                mpv::set_property(&st, "glsl-shaders", json!(glsl_arg))?;
+                st.player.lock().unwrap().anime4k_mode = mode;
+            }
+            other => return Err(format!("未知播放命令: {other}")),
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// 截图当前画面到 cache_dir/screenshots/yiemby-{timestamp}.png，
+/// 返回文件路径字符串。mpv 未播放时给人话错误。
+/// screenshot-to-file 是异步落盘，发命令后短暂轮询文件出现再返回，
+/// 免得前端拿到路径时文件还没写好。
+#[tauri::command]
+pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let playing = st.player.lock().unwrap().session.is_some();
+        if !playing {
+            return Err("当前没有正在播放的视频，无法截图".to_string());
+        }
+        let dir = st.cache_dir.join("screenshots");
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            util::log(&format!("[screenshot] 创建截图目录失败: {e}"));
+            "截图失败：无法创建截图目录".to_string()
+        })?;
+        // 毫秒级时间戳：同秒连截不互相覆盖
+        let timestamp = util::now_nanos() / 1_000_000;
+        let path = dir.join(format!("yiemby-{timestamp}.png"));
+        let path_str = path.to_string_lossy().to_string();
+        // "subtitles" = 画面 + 当前字幕（mpv screenshot 默认口径）
+        mpv::send_command(
+            &st,
+            json!(["screenshot-to-file", path_str.clone(), "subtitles"]),
+        )
+            .map_err(|e| {
+                util::log(&format!("[screenshot] 发送截图命令失败: {e}"));
+                "截图失败：播放器未响应，请重试".to_string()
+            })?;
+        for _ in 0..30 {
+            if std::fs::metadata(&path)
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+            {
+                util::log(&format!("[screenshot] 已保存 {path_str}"));
+                return Ok(path_str);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        util::log(&format!("[screenshot] 3 秒内未生成文件 {path_str}"));
+        Err("截图失败：播放器未生成图片文件，请重试".to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_player(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        mpv::stop_current(&st, Some(&app));
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn set_video_rect(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        state.player.lock().unwrap().main_hwnd = Some(hwnd.0 as isize);
+    }
+    mpv::set_video_rect(
+        &state,
+        VideoRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        scale,
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 设置 / DuckLog
+// ---------------------------------------------------------------------------
+
+
+// ---------------------------------------------------------------------------
+// 原生标题栏颜色（0.5.1）：DWM caption color 跟随主题背景，
+// 浅色暖纸白 #f6f3ec / 深色近黑 #0b0b0c / 播放页影院黑 #000000。
+// set_theme 只切明暗，标题栏是系统蓝灰与纸白割裂，必须显式设色。
+// ---------------------------------------------------------------------------
+
+/// mode -> (caption COLORREF, text COLORREF)，COLORREF = 0x00BBGGRR。
+pub fn caption_colors(mode: &str) -> (u32, u32) {
+    match mode {
+        "dark" => (0x000c_0b0b, 0x00e6_e2da),   // #0b0b0c / 暖白字
+        "player" => (0x0000_0000, 0x00f2_f2f2), // 纯黑 / 近白字
+        _ => (0x00ec_f3f6, 0x0020_262a),        // #f6f3ec / 墨字 #2a2620
+    }
+}
+
+pub fn apply_caption_color(window: &WebviewWindow, mode: &str) {
+    let theme = if mode == "light" { tauri::Theme::Light } else { tauri::Theme::Dark };
+    let _ = window.set_theme(Some(theme));
+    #[cfg(windows)]
+    {
+        if let Ok(hwnd) = window.hwnd() {
+            let (caption, text) = caption_colors(mode);
+            // DWMWA_CAPTION_COLOR=35, DWMWA_TEXT_COLOR=36 (Win11 22000+；
+            // 旧系统返回错误码，忽略即可，退回 set_theme 明暗)
+            #[link(name = "dwmapi")]
+            extern "system" {
+                fn DwmSetWindowAttribute(
+                    hwnd: *mut core::ffi::c_void,
+                    attr: u32,
+                    value: *const core::ffi::c_void,
+                    size: u32,
+                ) -> i32;
+            }
+            unsafe {
+                let h = hwnd.0 as *mut core::ffi::c_void;
+                DwmSetWindowAttribute(h, 35, &caption as *const u32 as *const _, 4);
+                DwmSetWindowAttribute(h, 36, &text as *const u32 as *const _, 4);
+            }
+        }
+    }
+}
+
+/// 前端主题/进出播放页时同步标题栏颜色（light|dark|player）。
+#[tauri::command]
+pub fn set_caption_color(window: WebviewWindow, mode: String) {
+    apply_caption_color(&window, &mode);
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> SettingsDto {
+    state.config.lock().unwrap().settings_dto()
+}
+
+#[tauri::command]
+pub fn set_settings(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    settings: SettingsDto,
+) -> Result<SettingsDto, String> {
+    let dto = {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.apply_settings(&settings);
+        cfg.settings_dto()
+    };
+    state.save_config();
+    // 代理改后即时生效：写全局当前代理，后续请求/mpv 启动直接读
+    {
+        let cfg = state.config.lock().unwrap();
+        util::set_current_proxy(cfg.effective_proxy());
+    }
+    // 同步原生标题栏主题（与前端 UI 主题一致）；失败不拦保存，
+    // 下次启动 lib.rs 会按 config 再 set 一次。
+    apply_caption_color(&window, dto.theme.as_deref().unwrap_or("light"));
+    Ok(dto)
+}
+
+/// 测试代理连接：用给定地址（前端未保存的输入）或已保存代理，
+/// 经代理 GET DuckLog 域名根路径，回报耗时。密码不进日志/报错。
+#[tauri::command]
+pub async fn test_proxy(
+    state: State<'_, AppState>,
+    proxy_url: Option<String>,
+) -> Result<String, String> {
+    let saved = {
+        let cfg = state.config.lock().unwrap();
+        cfg.settings.proxy_url.clone()
+    };
+    let raw = proxy_url.unwrap_or(saved);
+    let url = util::validate_proxy_url(&raw)?
+        .ok_or_else(|| "请先填写代理地址".to_string())?;
+    blocking(move || {
+        let proxy = ureq::Proxy::new(&url)
+            .map_err(|_| "代理地址无法解析，请检查格式".to_string())?;
+        let agent = ureq::AgentBuilder::new()
+            .proxy(proxy)
+            .timeout(std::time::Duration::from_secs(10))
+            .timeout_connect(std::time::Duration::from_secs(8))
+            .build();
+        let started = std::time::Instant::now();
+        let result = agent.get("https://ducklog.feifeiduck.cn/").call();
+        let ms = started.elapsed().as_millis();
+        match result {
+            Ok(resp) => {
+                util::log(&format!(
+                    "[proxy] 测试 {} -> HTTP {} {ms}ms",
+                    util::redact_userinfo(&url),
+                    resp.status()
+                ));
+                Ok(format!("代理可用，{ms}ms"))
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                util::log(&format!(
+                    "[proxy] 测试 {} -> HTTP {code} {ms}ms",
+                    util::redact_userinfo(&url)
+                ));
+                Ok(format!("代理可用（目标返回 HTTP {code}），{ms}ms"))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                util::log(&format!(
+                    "[proxy] 测试 {} 失败 {ms}ms: {}",
+                    util::redact_userinfo(&url),
+                    util::redact_text(&t.to_string())
+                ));
+                Err("代理连接失败，请检查地址、端口与账号密码".to_string())
+            }
+        }
+    })
+    .await
+}
+
+#[derive(Serialize)]
+pub struct DucklogLoginDto {
+    pub username: String,
+}
+
+#[tauri::command]
+pub async fn ducklog_login(
+    state: State<'_, AppState>,
+) -> Result<DucklogLoginDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let username = ducklog::login(&st.config, &st.config_path)?;
+        Ok(DucklogLoginDto { username })
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.ducklog = None;
+    }
+    state.save_config();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 dm.1e.lol，
+// 已探活无 token）。匹配与解析都是纯逻辑可单测；网络走 spawn_blocking，
+// 超时 15s，错误给人话、细节脱敏进日志。
+// danmu_enabled 开关由前端决定调不调命令，后端不拦截。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DanmuMatch {
+    pub episode_id: i64,
+    pub anime_title: String,
+    pub episode_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DanmuComment {
+    pub time_sec: f64,
+    pub text: String,
+    /// 十进制 RGB（如 16777215 = 白色），前端转 CSS 颜色
+    pub color: i64,
+    /// 1 滚动 / 4 底部 / 5 顶部（其余模式归一为 1，前端只处理这三种）
+    pub mode: i64,
+}
+
+/// 读并校验弹幕 API 基地址：空 / 非 http(s) 给人话错误（设置里可改）。
+fn danmu_base_url(st: &AppState) -> Result<String, String> {
+    let raw = st.config.lock().unwrap().settings.danmu_api_url.clone();
+    let base = crate::config::normalize_danmu_api_url(&raw);
+    if base.is_empty() {
+        return Err("弹幕 API 地址未设置，请在设置里填写弹幕接口地址".to_string());
+    }
+    let lower = base.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        util::log(&format!(
+            "[danmu] API 地址 scheme 不合法: {}",
+            util::truncate(&util::redact_text(&base), 200)
+        ));
+        return Err(
+            "弹幕 API 地址不正确（需以 http:// 或 https:// 开头），请在设置里检查".to_string(),
+        );
+    }
+    Ok(base)
+}
+
+/// GET JSON（超时 15s）。错误只给人话；状态码/传输细节脱敏进日志。
+fn danmu_get_json(url: &str, action: &str) -> Result<Value, String> {
+    let agent = crate::util::with_current_proxy(
+        ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(15))
+            .timeout_connect(std::time::Duration::from_secs(8))
+            .timeout_read(std::time::Duration::from_secs(15)),
+    )
+    .build();
+    let started = std::time::Instant::now();
+    let result = agent
+        .get(url)
+        .set("Accept", "application/json")
+        .set(
+            "User-Agent",
+            &format!("YiEmby/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .call();
+    let ms = started.elapsed().as_millis();
+    match result {
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.into_json::<Value>() {
+                Ok(v) => {
+                    util::log(&format!(
+                        "[danmu] GET {} -> HTTP {status} {ms}ms",
+                        util::truncate(&util::redact_url(url), 300)
+                    ));
+                    Ok(v)
+                }
+                Err(e) => {
+                    util::log(&format!(
+                        "[danmu] GET {} -> HTTP {status} {ms}ms JSON 解析失败: {e}",
+                        util::truncate(&util::redact_url(url), 300)
+                    ));
+                    Err(format!("{action}失败：弹幕服务响应异常，请稍后重试"))
+                }
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            util::log(&format!(
+                "[danmu] GET {} -> HTTP {code} {ms}ms",
+                util::truncate(&util::redact_url(url), 300)
+            ));
+            Err(format!("{action}失败：弹幕服务返回 HTTP {code}"))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let detail = t.to_string();
+            util::log(&format!(
+                "[danmu] GET {} -> 传输失败 {ms}ms: {}",
+                util::truncate(&util::redact_url(url), 300),
+                util::truncate(&util::redact_text(&detail), 300)
+            ));
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                Err(format!(
+                    "{action}失败：请求弹幕服务超时，请检查网络或设置里的弹幕接口地址"
+                ))
+            } else {
+                Err(format!(
+                    "{action}失败：无法连接弹幕服务，请检查网络或设置里的弹幕接口地址"
+                ))
+            }
+        }
+    }
+}
+
+/// 标题规范化（打分用）：只留字母数字（含 CJK），英文转小写，
+/// 空格/标点/全半角符号差异不影响匹配。
+fn normalize_title(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 标题相似度打分（纯逻辑，可单测）：完全相等 100；一方包含另一方
+/// 70–100（按长度比，季名后缀类差异走这里）；否则字符二元组 Dice ×60。
+fn title_match_score(query: &str, candidate: &str) -> f64 {
+    let q = normalize_title(query);
+    let c = normalize_title(candidate);
+    if q.is_empty() || c.is_empty() {
+        return 0.0;
+    }
+    if q == c {
+        return 100.0;
+    }
+    if c.contains(&q) || q.contains(&c) {
+        let (short, long) = if q.chars().count() <= c.chars().count() {
+            (q.chars().count(), c.chars().count())
+        } else {
+            (c.chars().count(), q.chars().count())
+        };
+        return 70.0 + 30.0 * (short as f64 / long as f64);
+    }
+    let bigrams = |s: &str| -> Vec<(char, char)> {
+        let chars: Vec<char> = s.chars().collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let qb = bigrams(&q);
+    let cb = bigrams(&c);
+    if qb.is_empty() || cb.is_empty() {
+        return 0.0;
+    }
+    let mut cb_rest = cb.clone();
+    let mut hits = 0usize;
+    for gram in &qb {
+        if let Some(pos) = cb_rest.iter().position(|g| g == gram) {
+            cb_rest.remove(pos);
+            hits += 1;
+        }
+    }
+    60.0 * (2.0 * hits as f64 / (qb.len() + cb.len()) as f64)
+}
+
+/// 从集标题里抠集号（纯逻辑，可单测）。dm.1e.lol 实测标题形态：
+/// 「【bilibili1】 第1话 冒险的结束」「【qq】 第1季[普通话版] 第12话」
+/// 「【migu】 《葬送的芙莉莲》01冒险的结束」「【qq】 铃芽之旅（原声版）」。
+/// 优先级：第N话/集/回（取最后一个）> EPn > 最后一个 <=999 的数字串
+/// （年份 2023 这类四位数不算集号）；都没有 -> None。
+fn episode_number_from_title(title: &str) -> Option<i64> {
+    let chars: Vec<char> = title.chars().collect();
+    let mut found: Option<i64> = None;
+    for i in 0..chars.len() {
+        if chars[i] == '第' {
+            let mut j = i + 1;
+            let mut num = String::new();
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                num.push(chars[j]);
+                j += 1;
+            }
+            if !num.is_empty()
+                && j < chars.len()
+                && matches!(chars[j], '话' | '話' | '集' | '回' | '期')
+            {
+                found = num.parse::<i64>().ok().or(found);
+            }
+        }
+    }
+    if let Some(n) = found.filter(|n| *n > 0) {
+        return Some(n);
+    }
+    // EPn（大小写不敏感；"episode" 的 ep 后跟字母不算）
+    let lower = title.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'e' && bytes[i + 1] == b'p' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                if let Ok(n) = lower[start..j].parse::<i64>() {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    // 兜底：最后一个 <=999 的数字串（源站前缀 bilibili1 的 1 也会命中，
+    // 电影条目当第 1 集处理无害；年份被排除）
+    let mut current = String::new();
+    let mut last: Option<i64> = None;
+    for ch in title.chars() {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            if let Ok(n) = current.parse::<i64>() {
+                if (1..=999).contains(&n) {
+                    last = Some(n);
+                }
+            }
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        if let Ok(n) = current.parse::<i64>() {
+            if (1..=999).contains(&n) {
+                last = Some(n);
+            }
+        }
+    }
+    last
+}
+
+/// 从搜索响应里选最匹配的一集（纯逻辑，可单测）。
+/// 响应形状：{animes:[{animeId,animeTitle,episodes:[{episodeId,episodeTitle}]}]}
+/// 评分 = 标题分 + 集数分：集号对上 +50；API 已按 episode 过滤到单集
+/// （集标题抠不出号）+20；集号明确不对上直接排除。电影（episode=None）
+/// 偏好单集条目/第 1 集。多个候选时标题分 <30 视为没匹配上（宁缺毋滥，
+/// 挂错弹幕比没弹幕更难受）；只有一个候选时信任服务端搜索结果。
+fn pick_danmu_match(resp: &Value, title: &str, episode: Option<i64>) -> Option<DanmuMatch> {
+    let animes = resp.get("animes")?.as_array()?;
+    let mut best: Option<(f64, DanmuMatch)> = None;
+    for anime in animes {
+        let anime_title = anime
+            .get("animeTitle")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let title_score = title_match_score(title, &anime_title);
+        if animes.len() > 1 && title_score < 30.0 {
+            continue;
+        }
+        let Some(episodes) = anime.get("episodes").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for ep in episodes {
+            let episode_id = ep
+                .get("episodeId")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                })
+                .filter(|id| *id > 0);
+            let Some(episode_id) = episode_id else {
+                continue;
+            };
+            let episode_title = ep
+                .get("episodeTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let parsed = episode_number_from_title(&episode_title);
+            let episode_score = match episode {
+                Some(want) => match parsed {
+                    Some(n) if n == want => 50.0,
+                    Some(_) => continue, // 集号明确不对，排除
+                    None if episodes.len() == 1 => 20.0,
+                    None => 0.0,
+                },
+                None => {
+                    let mut score = 0.0;
+                    if episodes.len() == 1 {
+                        score += 10.0; // 电影通常单集条目
+                    }
+                    match parsed {
+                        Some(1) => score += 10.0,
+                        None => score += 5.0, // 「剧场版」类无集号标题
+                        Some(_) => {}
+                    }
+                    score
+                }
+            };
+            let total = title_score + episode_score;
+            if best.as_ref().map(|(s, _)| total > *s).unwrap_or(true) {
+                best = Some((
+                    total,
+                    DanmuMatch {
+                        episode_id,
+                        anime_title: anime_title.clone(),
+                        episode_title,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+/// 按标题（+集号）匹配弹幕库条目。没匹配上返回 Ok(None)（前端静默无弹幕），
+/// 只有地址没配/网络/服务错误才 Err。
+/// 兼容策略：带 episode 参数查不到就去掉参数重查（服务端集号口径可能与
+/// Emby 不一致，如绝对集号 vs 季内集号），靠集标题抠号选集；电影
+/// （episode=None）先不带参数，查不到再带 episode=1 重查。
+#[tauri::command]
+pub async fn danmu_match(
+    state: State<'_, AppState>,
+    title: String,
+    episode: Option<i64>,
+) -> Result<Option<DanmuMatch>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Ok(None);
+        }
+        let base = danmu_base_url(&st)?;
+        let episode = episode.filter(|n| *n > 0);
+        let attempts: Vec<Option<i64>> = match episode {
+            Some(n) => vec![Some(n), None],
+            None => vec![None, Some(1)],
+        };
+        let last = attempts.len() - 1;
+        for (i, attempt_episode) in attempts.into_iter().enumerate() {
+            let mut url = format!(
+                "{base}/api/v2/search/episodes?anime={}",
+                emby::url_encode(&title)
+            );
+            if let Some(n) = attempt_episode {
+                url.push_str(&format!("&episode={n}"));
+            }
+            match danmu_get_json(&url, "匹配弹幕") {
+                Ok(resp) => {
+                    let matched = pick_danmu_match(&resp, &title, episode);
+                    if matched.is_some() || i == last {
+                        match &matched {
+                            Some(m) => util::log(&format!(
+                                "[danmu] 匹配成功 title={title:?} episode={episode:?} -> episode_id={} anime={:?} ep={:?}",
+                                m.episode_id, m.anime_title, m.episode_title
+                            )),
+                            None => util::log(&format!(
+                                "[danmu] 未匹配到弹幕 title={title:?} episode={episode:?}"
+                            )),
+                        }
+                        return Ok(matched);
+                    }
+                    // 本轮没匹配上，换一种 episode 参数口径再试
+                }
+                Err(e) => {
+                    if i == last {
+                        return Err(e);
+                    }
+                    util::log(&format!(
+                        "[danmu] 搜索失败，换 episode 参数口径重试: {e}"
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    })
+    .await
+}
+
+/// 解析单条弹幕的 p 字段（纯逻辑，可单测）：
+/// p = "time,mode,color,uid"（弹弹play 格式），m = 文本。
+/// 容错：time 解析不出/为负/文本为空 -> None（跳过该条）；
+/// mode 解析不出或非 1/4/5 -> 1 滚动；color 解析不出/越界 -> 白色。
+fn parse_danmu_comment(p: &str, m: &str) -> Option<DanmuComment> {
+    let text = m.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let mut fields = p.split(',');
+    let time_sec: f64 = fields.next()?.trim().parse().ok()?;
+    if !time_sec.is_finite() || time_sec < 0.0 {
+        return None;
+    }
+    let mode_raw: i64 = fields
+        .next()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|f| f as i64)
+        .unwrap_or(1);
+    let mode = match mode_raw {
+        4 => 4,
+        5 => 5,
+        _ => 1,
+    };
+    let color: i64 = fields
+        .next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|c| (0..=0xFF_FFFF).contains(c))
+        .unwrap_or(0xFF_FFFF);
+    Some(DanmuComment {
+        time_sec,
+        text,
+        color,
+        mode,
+    })
+}
+
+/// 解析评论响应（纯逻辑，可单测）：
+/// {count, comments:[{p:"time,mode,color,uid", m:"text"}]}，
+/// 坏条目跳过，结果按 time_sec 升序（前端播放时顺序消费）。
+fn parse_danmu_comments(resp: &Value) -> Vec<DanmuComment> {
+    let mut out: Vec<DanmuComment> = resp
+        .get("comments")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let p = item.get("p")?.as_str()?;
+                    let m = item.get("m")?.as_str()?;
+                    parse_danmu_comment(p, m)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| {
+        a.time_sec
+            .partial_cmp(&b.time_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// 拉取某集全部弹幕（含关联源 withRelated=true）。
+#[tauri::command]
+pub async fn danmu_comments(
+    state: State<'_, AppState>,
+    episode_id: i64,
+) -> Result<Vec<DanmuComment>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        if episode_id <= 0 {
+            return Err("弹幕条目 id 不正确，请重新匹配弹幕".to_string());
+        }
+        let base = danmu_base_url(&st)?;
+        let url = format!("{base}/api/v2/comment/{episode_id}?withRelated=true");
+        let resp = danmu_get_json(&url, "加载弹幕")?;
+        let comments = parse_danmu_comments(&resp);
+        util::log(&format!(
+            "[danmu] episode_id={episode_id} 弹幕 {} 条",
+            comments.len()
+        ));
+        Ok(comments)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod danmu_tests {
+    use super::*;
+
+    #[test]
+    fn parse_p_field_modes_and_colors() {
+        // 滚动 / 底部 / 顶部
+        let c = parse_danmu_comment("12.5,1,16777215,uid123", "前方高能").unwrap();
+        assert_eq!(c.time_sec, 12.5);
+        assert_eq!(c.mode, 1);
+        assert_eq!(c.color, 16777215);
+        assert_eq!(c.text, "前方高能");
+        assert_eq!(parse_danmu_comment("3,4,16711680,u", "底部").unwrap().mode, 4);
+        assert_eq!(parse_danmu_comment("3,5,255,u", "顶部").unwrap().mode, 5);
+        // 未知模式（6 逆向/7 精准等）归一滚动
+        assert_eq!(parse_danmu_comment("3,6,255,u", "逆向").unwrap().mode, 1);
+        assert_eq!(parse_danmu_comment("3,7,255,u", "精准").unwrap().mode, 1);
+        // color 坏值/越界回退白色，mode 坏值回退滚动，条目保留
+        let c = parse_danmu_comment("1.0,abc,notacolor,u", "容错").unwrap();
+        assert_eq!(c.mode, 1);
+        assert_eq!(c.color, 16777215);
+        assert_eq!(
+            parse_danmu_comment("1.0,1,99999999,u", "越界色").unwrap().color,
+            16777215
+        );
+        // 只有 time,mode 两段也能解析
+        assert!(parse_danmu_comment("2.0,1", "短 p").is_some());
+    }
+
+    #[test]
+    fn parse_p_field_rejects_unplaceable() {
+        // time 坏/负/空文本 -> 跳过
+        assert!(parse_danmu_comment("abc,1,16777215,u", "x").is_none());
+        assert!(parse_danmu_comment("-1,1,16777215,u", "x").is_none());
+        assert!(parse_danmu_comment("", "x").is_none());
+        assert!(parse_danmu_comment("1,1,16777215,u", "   ").is_none());
+        assert!(parse_danmu_comment("1,1,16777215,u", "").is_none());
+    }
+
+    #[test]
+    fn parse_comments_skips_bad_and_sorts() {
+        let resp = json!({
+            "count": 4,
+            "comments": [
+                {"p": "30.0,1,16777215,u1", "m": "后"},
+                {"p": "bad,1,16777215,u2", "m": "坏时间"},
+                {"p": "5.0,5,16711680,u3", "m": "先"},
+                {"m": "缺 p"},
+                {"p": "10.0,4,255,u4"}
+            ]
+        });
+        let comments = parse_danmu_comments(&resp);
+        assert_eq!(comments.len(), 2);
+        assert_eq!(comments[0].text, "先");
+        assert_eq!(comments[0].mode, 5);
+        assert_eq!(comments[1].text, "后");
+        // 响应形状不对 -> 空，不 panic
+        assert!(parse_danmu_comments(&json!({})).is_empty());
+        assert!(parse_danmu_comments(&json!({"comments": "nope"})).is_empty());
+    }
+
+    #[test]
+    fn title_score_ordering() {
+        assert_eq!(title_match_score("葬送的芙莉莲", "葬送的芙莉莲"), 100.0);
+        // 标点/空格差异不影响相等
+        assert_eq!(title_match_score("Re:从零开始", "Re 从零开始"), 100.0);
+        // 包含（季名后缀）高分但低于相等
+        let contains = title_match_score("葬送的芙莉莲", "葬送的芙莉莲 第二季");
+        assert!(contains > 70.0 && contains < 100.0, "{contains}");
+        // 无关标题低分
+        assert!(title_match_score("葬送的芙莉莲", "进击的巨人") < 30.0);
+        assert_eq!(title_match_score("", "任意"), 0.0);
+    }
+
+    #[test]
+    fn episode_number_extraction() {
+        assert_eq!(episode_number_from_title("第12话"), Some(12));
+        assert_eq!(episode_number_from_title("第2季 第12话"), Some(12));
+        assert_eq!(episode_number_from_title("EP03 开始"), Some(3));
+        assert_eq!(episode_number_from_title("剧场版"), None);
+        assert_eq!(episode_number_from_title(""), None);
+        // dm.1e.lol 实测标题形态（2026-12-22 探活）
+        assert_eq!(
+            episode_number_from_title("【bilibili1】 第1话 冒险的结束"),
+            Some(1)
+        );
+        assert_eq!(
+            episode_number_from_title("【qq】 第1季[普通话版] 第12话"),
+            Some(12)
+        );
+        assert_eq!(
+            episode_number_from_title("【migu】 《葬送的芙莉莲》01冒险的结束"),
+            Some(1)
+        );
+        assert_eq!(episode_number_from_title("【qq】 铃芽之旅（原声版）"), None);
+        // 集号后的年份不抢集号
+        assert_eq!(episode_number_from_title("第12话 2023年的回忆"), Some(12));
+        assert_eq!(episode_number_from_title("铃芽之旅(2022)"), None);
+    }
+
+    #[test]
+    fn pick_match_prefers_exact_title_and_episode() {
+        let resp = json!({
+            "animes": [
+                {"animeId": 1, "animeTitle": "葬送的芙莉莲 第二季", "episodes": [
+                    {"episodeId": 101, "episodeTitle": "第1话"},
+                    {"episodeId": 112, "episodeTitle": "第12话"}
+                ]},
+                {"animeId": 2, "animeTitle": "葬送的芙莉莲", "episodes": [
+                    {"episodeId": 201, "episodeTitle": "第1话"},
+                    {"episodeId": 212, "episodeTitle": "第12话"}
+                ]},
+                {"animeId": 3, "animeTitle": "进击的巨人", "episodes": [
+                    {"episodeId": 312, "episodeTitle": "第12话"}
+                ]}
+            ]
+        });
+        let m = pick_danmu_match(&resp, "葬送的芙莉莲", Some(12)).unwrap();
+        assert_eq!(m.episode_id, 212);
+        assert_eq!(m.anime_title, "葬送的芙莉莲");
+        assert_eq!(m.episode_title, "第12话");
+        // 集号对不上任何条目 -> None（不拿错集弹幕凑数）
+        assert!(pick_danmu_match(&resp, "葬送的芙莉莲", Some(99)).is_none());
+        // 标题完全无关且多候选 -> None
+        assert!(pick_danmu_match(&resp, "不存在的番剧xyz", Some(1)).is_none());
+    }
+
+    #[test]
+    fn pick_match_movie_and_filtered_single() {
+        // 电影：episode=None，单集无集号条目胜出
+        let resp = json!({
+            "animes": [
+                {"animeId": 1, "animeTitle": "铃芽之旅", "episodes": [
+                    {"episodeId": 11, "episodeTitle": "剧场版"}
+                ]},
+                {"animeId": 2, "animeTitle": "铃芽之旅 特典", "episodes": [
+                    {"episodeId": 21, "episodeTitle": "第1话"},
+                    {"episodeId": 22, "episodeTitle": "第2话"}
+                ]}
+            ]
+        });
+        let m = pick_danmu_match(&resp, "铃芽之旅", None).unwrap();
+        assert_eq!(m.episode_id, 11);
+        // API 已按 episode 过滤到单集、集标题无号：接受，id 字符串也认
+        let resp = json!({
+            "animes": [
+                {"animeId": 1, "animeTitle": "某番", "episodes": [
+                    {"episodeId": "555", "episodeTitle": "开始的故事"}
+                ]}
+            ]
+        });
+        let m = pick_danmu_match(&resp, "某番", Some(1)).unwrap();
+        assert_eq!(m.episode_id, 555);
+        // 空响应 -> None
+        assert!(pick_danmu_match(&json!({"animes": []}), "某番", Some(1)).is_none());
+        assert!(pick_danmu_match(&json!({}), "某番", None).is_none());
+    }
+}

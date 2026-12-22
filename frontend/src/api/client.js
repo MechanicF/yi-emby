@@ -1,0 +1,84 @@
+// Single entry point for the backend. In Tauri: invoke + listen.
+// In a plain browser: the offline mock, with identical shapes.
+// NOTE on argument names: Tauri v2 expects camelCase keys in JS and maps
+// them to the Rust snake_case parameter names in CONTRACT.md
+// (parent_id -> parentId, item_id -> itemId, ...). Nested structs
+// (settings) keep their serde snake_case field names.
+import { mock } from './mock.js'
+
+export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+let invokeFn = null
+let listenFn = null
+async function tauri() {
+  if (!invokeFn) {
+    const core = await import('@tauri-apps/api/core')
+    const event = await import('@tauri-apps/api/event')
+    invokeFn = core.invoke
+    listenFn = event.listen
+  }
+  return { invoke: invokeFn, listen: listenFn }
+}
+
+async function call(cmd, args, mockArgs) {
+  if (!isTauri) return mock[cmd](mockArgs ?? args ?? {})
+  const { invoke } = await tauri()
+  try {
+    return await invoke(cmd, args)
+  } catch (e) {
+    throw new Error(typeof e === 'string' ? e : e?.message || '操作失败')
+  }
+}
+
+export const api = {
+  isMock: !isTauri,
+  listServers: () => call('list_servers'),
+  addServer: ({ name, address, username, password }) =>
+    call('add_server', { name, address, username, password }),
+  removeServer: (id) => call('remove_server', { id }),
+  setActiveServer: (id) => call('set_active_server', { id }),
+  getHome: () => call('get_home'),
+  getItems: ({ parentId, start = 0, limit = 60, sort = 'name' }) =>
+    call('get_items', { parentId, start, limit, sort }, { parent_id: parentId, start, limit, sort }),
+  searchItems: (query) => call('search_items', { query }),
+  getDetail: (itemId) => call('get_detail', { itemId }, { item_id: itemId }),
+  getSeasons: (seriesId) => call('get_seasons', { seriesId }, { series_id: seriesId }),
+  getEpisodes: (seriesId, seasonId) =>
+    call('get_episodes', { seriesId, seasonId }, { series_id: seriesId, season_id: seasonId }),
+  // 0.2.0 新增：收藏
+  setFavorite: (itemId, favorite) =>
+    call('set_favorite', { itemId, favorite }, { item_id: itemId, favorite }),
+  getFavorites: () => call('get_favorites'),
+  play: ({ itemId, mediaSourceId = null, startTicks = 0, anime4k = 'auto' }) =>
+    call('play', { itemId, mediaSourceId, startTicks, anime4k },
+      { item_id: itemId, media_source_id: mediaSourceId, start_ticks: startTicks, anime4k }),
+  // cmd 含 secondary_subtitle_track（副字幕，-1=关）
+  playerCmd: (cmd, value = null) => call('player_cmd', { cmd, value }),
+  // 0.2.0 新增：播放截图，返回路径字符串或 { path }
+  playerScreenshot: () => call('player_screenshot'),
+  stopPlayer: () => call('stop_player'),
+  // 0.4.0 弹幕：按片名（剧集传剧名）+ 集数匹配 -> { episode_id, ... } | null；
+  // 再按 episode_id 取 [{ time_sec, text, color, mode }]
+  danmuMatch: (title, episode = null) => call('danmu_match', { title, episode }),
+  danmuComments: (episodeId) => call('danmu_comments', { episodeId }),
+  setVideoRect: ({ x, y, width, height }) => call('set_video_rect', { x, y, width, height }),
+  getSettings: () => call('get_settings'),
+  setSettings: (settings) => call('set_settings', { settings }),
+  // 0.5.1 标题栏颜色跟随主题（light|dark|player），失败静默
+  setCaptionColor: (mode) => call('set_caption_color', { mode }).catch(() => {}),
+  testProxy: (proxyUrl) => call('test_proxy', { proxyUrl: proxyUrl || null }),
+  ducklogLogin: () => call('ducklog_login'),
+  ducklogLogout: () => call('ducklog_logout'),
+
+  // Subscribe to a Rust event; returns an unlisten function.
+  async on(eventName, handler) {
+    if (!isTauri) return mock.on(eventName, handler)
+    try {
+      const { listen } = await tauri()
+      return await listen(eventName, handler)
+    } catch (e) {
+      console.warn('event listen failed', eventName, e)
+      return () => {}
+    }
+  },
+}

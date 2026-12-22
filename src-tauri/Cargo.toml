@@ -1,0 +1,24 @@
+[package]
+name = "nep-emby-player"
+version = "0.5.1"
+description = "壹Emby — 纯 Emby Windows PC 播放器（Tauri 2 + Vue 3，mpv 内嵌）"
+edition = "2021"
+
+[lib]
+name = "nep_emby_player_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["tls", "json", "socks-proxy"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

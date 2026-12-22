@@ -1,0 +1,636 @@
+//! 配置与凭据持久化。
+//! - 落盘位置：app config dir / config.json
+//! - 内容：servers（含 Emby token）、settings、DuckLog token、device_id
+//! - 密码绝不落盘：登录只在内存里用一次，换到 token 后即丢弃。
+//! - token 属于凭据，日志里永不打印。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::util;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredServer {
+    pub id: String,
+    pub name: String,
+    /// 已规范化的基地址，形如 https://host[:port][/反代路径]/emby（无尾斜杠）
+    pub address: String,
+    pub username: String,
+    pub user_id: String,
+    pub token: String,
+    /// Emby 自报服务器名（/System/Info ServerName）；旧配置无此字段默认 None，
+    /// 下次成功请求时自动补（见 commands::get_home）。
+    #[serde(default)]
+    pub server_name: Option<String>,
+}
+
+/// 内置 DuckLog 应用「壹emby」的 client_id（公开客户端 PKCE，无 secret，
+/// 回调 http://127.0.0.1:28822/callback）。这是公开标识，不是凭据。
+pub const DEFAULT_DUCKLOG_CLIENT_ID: &str = "1b8d2b871123b5fbdf2bfea3003bb42ff9f7de36e0d3dc13";
+
+/// 首页区块编排默认值：JSON 数组字符串，前端按 id 顺序 + visible 渲染。
+/// 区块 id：resume（继续观看）/ favorites（我的收藏）/ bento（精选）/
+/// latest（最近添加）/ libraries（媒体库）。
+pub const DEFAULT_HOME_LAYOUT: &str = "[{\"id\":\"resume\",\"visible\":true},{\"id\":\"favorites\",\"visible\":true},{\"id\":\"bento\",\"visible\":true},{\"id\":\"latest\",\"visible\":true},{\"id\":\"libraries\",\"visible\":true}]";
+
+/// serde default 函数：旧 config.json 的 settings 没有 home_layout 时补默认，
+/// 不让整份配置因缺字段解析失败。
+pub fn default_home_layout() -> String {
+    DEFAULT_HOME_LAYOUT.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 0.4.0 新增设置：主题 + 弹幕。默认值与校验范围集中在这里，
+// StoredSettings 的 serde default / SettingsDto / apply_settings 共用。
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_THEME: &str = "light";
+pub const DEFAULT_DANMU_API_URL: &str = "https://dm.1e.lol";
+pub const DEFAULT_DANMU_OPACITY: f64 = 0.85;
+pub const DEFAULT_DANMU_FONT_SIZE: i64 = 22;
+pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
+
+pub fn default_theme() -> String {
+    DEFAULT_THEME.to_string()
+}
+pub fn default_danmu_enabled() -> bool {
+    true
+}
+pub fn default_danmu_api_url() -> String {
+    DEFAULT_DANMU_API_URL.to_string()
+}
+pub fn default_danmu_opacity() -> f64 {
+    DEFAULT_DANMU_OPACITY
+}
+pub fn default_danmu_font_size() -> i64 {
+    DEFAULT_DANMU_FONT_SIZE
+}
+pub fn default_danmu_speed() -> f64 {
+    DEFAULT_DANMU_SPEED
+}
+
+/// 主题校验：只认 "light" | "dark"（大小写/空白不敏感），其余一律 "light"。
+pub fn validate_theme(input: &str) -> String {
+    if input.trim().eq_ignore_ascii_case("dark") {
+        "dark".to_string()
+    } else {
+        DEFAULT_THEME.to_string()
+    }
+}
+
+/// f64 钳制 + 非有限值兜底（NaN/inf 回退 fallback，正常 JSON 传不进来，
+/// 防的是手改 config / 前端算出坏值后把坏值存下去）。
+pub fn clamp_finite(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+pub fn validate_danmu_opacity(value: f64) -> f64 {
+    clamp_finite(value, 0.1, 1.0, DEFAULT_DANMU_OPACITY)
+}
+
+pub fn validate_danmu_font_size(value: i64) -> i64 {
+    value.clamp(14, 40)
+}
+
+pub fn validate_danmu_speed(value: f64) -> f64 {
+    clamp_finite(value, 0.5, 2.0, DEFAULT_DANMU_SPEED)
+}
+
+/// 弹幕 API 基地址规范化：去空白、去尾斜杠。空串原样保留（= 用户清空，
+/// danmu 命令会给人话错误，不在这里偷偷恢复默认——恢复默认请显式填回）。
+/// scheme 合法性不在这里拦，danmu 命令使用时校验并报错，错误能浮到前端。
+pub fn normalize_danmu_api_url(input: &str) -> String {
+    input.trim().trim_end_matches('/').trim().to_string()
+}
+
+/// 校验首页编排：长度上限 4096 + JSON 数组形状（1..=32 个对象，
+/// 每项 id 为非空字符串、visible 若出现须为 bool）。
+/// 合法原样返回（保留前端写法），非法回退默认编排。
+/// 不校验 id 是否在已知集合内——前端以后加区块不用改 Rust。
+pub fn validate_home_layout(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return default_home_layout();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return default_home_layout();
+    };
+    let Some(items) = value.as_array() else {
+        return default_home_layout();
+    };
+    if items.is_empty() || items.len() > 32 {
+        return default_home_layout();
+    }
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return default_home_layout();
+        };
+        match obj.get("id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() && id.len() <= 64 => {}
+            _ => return default_home_layout(),
+        }
+        if let Some(visible) = obj.get("visible") {
+            if !visible.is_boolean() {
+                return default_home_layout();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredSettings {
+    /// "off" | "fast" | "hq"
+    pub anime4k_default: String,
+    pub cache_mb: i64,
+    /// DuckLog OAuth client_id（公开客户端标识，非 secret）。
+    /// 默认内置「壹emby」应用的 client_id，用户可在设置里覆盖，清空恢复默认。
+    pub ducklog_client_id: String,
+    /// 首页区块编排（JSON 数组字符串，见 DEFAULT_HOME_LAYOUT）。
+    /// 旧配置无此字段时 serde default 补默认编排。
+    #[serde(default = "default_home_layout")]
+    pub home_layout: String,
+    /// 界面主题 "light" | "dark"（0.4.0，旧配置缺省 light）。
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 弹幕开关（0.4.0，旧配置缺省开）。
+    #[serde(default = "default_danmu_enabled")]
+    pub danmu_enabled: bool,
+    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 dm.1e.lol）。
+    /// 空串 = 用户清空，danmu 命令报错提示，不自动恢复默认。
+    #[serde(default = "default_danmu_api_url")]
+    pub danmu_api_url: String,
+    /// 弹幕不透明度 0.1–1（0.4.0，缺省 0.85）。
+    #[serde(default = "default_danmu_opacity")]
+    pub danmu_opacity: f64,
+    /// 弹幕字号 14–40（0.4.0，缺省 22）。
+    #[serde(default = "default_danmu_font_size")]
+    pub danmu_font_size: i64,
+    /// 弹幕速度倍率 0.5–2（0.4.0，缺省 1）。
+    #[serde(default = "default_danmu_speed")]
+    pub danmu_speed: f64,
+    /// 本地代理开关（0.5.1，旧配置缺省关）。
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    /// 代理地址 http://|socks5://[user:pass@]host:port（0.5.1）。
+    /// 含密码时明文存 config（与 token 同口径，DPAPI 待做），日志绝不回显。
+    #[serde(default)]
+    pub proxy_url: String,
+}
+
+impl Default for StoredSettings {
+    fn default() -> Self {
+        Self {
+            anime4k_default: "fast".to_string(),
+            cache_mb: 1024,
+            ducklog_client_id: DEFAULT_DUCKLOG_CLIENT_ID.to_string(),
+            home_layout: default_home_layout(),
+            theme: default_theme(),
+            danmu_enabled: default_danmu_enabled(),
+            danmu_api_url: default_danmu_api_url(),
+            danmu_opacity: default_danmu_opacity(),
+            danmu_font_size: default_danmu_font_size(),
+            danmu_speed: default_danmu_speed(),
+            proxy_enabled: false,
+            proxy_url: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DucklogTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    /// access_token 过期时间（unix 秒）；0 表示未知（按需靠 401 触发刷新）
+    pub expires_at: i64,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub servers: Vec<StoredServer>,
+    #[serde(default)]
+    pub active_server_id: Option<String>,
+    #[serde(default)]
+    pub settings: StoredSettings,
+    #[serde(default)]
+    pub ducklog: Option<DucklogTokens>,
+    /// 随机生成、持久化的设备 ID（Emby DeviceId 用）
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            active_server_id: None,
+            settings: StoredSettings::default(),
+            ducklog: None,
+            device_id: String::new(),
+        }
+    }
+}
+
+impl Config {
+    /// 读取配置；文件不存在/损坏时返回默认配置（损坏只打日志，不崩）。
+    /// device_id 为空时随机生成并标记需要回写。
+    pub fn load(path: &Path) -> (Config, bool) {
+        let mut cfg = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<Config>(&text).unwrap_or_else(|e| {
+                eprintln!("[config] config.json 解析失败，备份坏文件后使用默认配置: {e}");
+                let backup = path.with_extension(format!("json.bad-{}", util::now_nanos()));
+                let _ = std::fs::rename(path, &backup);
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+        let mut dirty = false;
+        if cfg.device_id.trim().is_empty() {
+            cfg.device_id = format!("nep-emby-{}", util::random_hex(16));
+            dirty = true;
+        }
+        // active 指向已删除的服务器时修正
+        if let Some(active) = &cfg.active_server_id {
+            if !cfg.servers.iter().any(|s| &s.id == active) {
+                cfg.active_server_id = cfg.servers.first().map(|s| s.id.clone());
+                dirty = true;
+            }
+        }
+        (cfg, dirty)
+    }
+
+    /// 原子写：先写临时文件再 rename，避免写一半崩掉丢配置。
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("序列化配置失败: {e}"))?;
+        let tmp: PathBuf = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写配置失败: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("保存配置失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn active_server(&self) -> Option<StoredServer> {
+        let active = self.active_server_id.as_ref()?;
+        self.servers.iter().find(|s| &s.id == active).cloned()
+    }
+}
+
+/// 前端 Settings 形状（契约）。ducklog_logged_in / ducklog_username 由 token 状态派生，
+/// set_settings 时忽略前端回传的这两个字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsDto {
+    pub anime4k_default: String,
+    pub cache_mb: i64,
+    pub ducklog_client_id: String,
+    /// 首页区块编排（JSON 数组字符串）。反序列化缺失时为空串，
+    /// apply_settings 把空串视为「没传、保留现值」，避免旧前端
+    /// 保存其他设置时把编排冲回默认；恢复默认请显式传默认 JSON。
+    #[serde(default)]
+    pub home_layout: String,
+    /// 0.4.0 新增字段一律 Option + serde default：旧前端 set_settings
+    /// 没传时反序列化为 None，apply_settings 视为「没传、保留现值」，
+    /// 不冲掉新设置；get_settings 永远回 Some(具体值)，序列化后
+    /// 前端看到的就是契约形状（theme:"light"|"dark" 等普通值，非 null）。
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub danmu_enabled: Option<bool>,
+    #[serde(default)]
+    pub danmu_api_url: Option<String>,
+    #[serde(default)]
+    pub danmu_opacity: Option<f64>,
+    #[serde(default)]
+    pub danmu_font_size: Option<i64>,
+    #[serde(default)]
+    pub danmu_speed: Option<f64>,
+    #[serde(default)]
+    pub proxy_enabled: Option<bool>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub ducklog_logged_in: bool,
+    #[serde(default)]
+    pub ducklog_username: Option<String>,
+}
+
+impl Config {
+    /// 生效的 DuckLog client_id：用户覆盖优先，空则内置默认。
+    pub fn effective_ducklog_client_id(&self) -> String {
+        let cid = self.settings.ducklog_client_id.trim();
+        if cid.is_empty() { DEFAULT_DUCKLOG_CLIENT_ID.to_string() } else { cid.to_string() }
+    }
+
+    pub fn settings_dto(&self) -> SettingsDto {
+        SettingsDto {
+            anime4k_default: self.settings.anime4k_default.clone(),
+            cache_mb: self.settings.cache_mb,
+            ducklog_client_id: if self.settings.ducklog_client_id.trim().is_empty() {
+                DEFAULT_DUCKLOG_CLIENT_ID.to_string()
+            } else {
+                self.settings.ducklog_client_id.clone()
+            },
+            // 存量值也过一遍校验：手改坏了 config 也只回退默认编排
+            home_layout: validate_home_layout(&self.settings.home_layout),
+            // 0.4.0 字段：存量值同样过校验/钳制再回前端，永远 Some
+            theme: Some(validate_theme(&self.settings.theme)),
+            danmu_enabled: Some(self.settings.danmu_enabled),
+            danmu_api_url: Some(normalize_danmu_api_url(&self.settings.danmu_api_url)),
+            danmu_opacity: Some(validate_danmu_opacity(self.settings.danmu_opacity)),
+            danmu_font_size: Some(validate_danmu_font_size(self.settings.danmu_font_size)),
+            danmu_speed: Some(validate_danmu_speed(self.settings.danmu_speed)),
+            proxy_enabled: Some(self.settings.proxy_enabled),
+            proxy_url: Some(self.settings.proxy_url.clone()),
+            ducklog_logged_in: self.ducklog.is_some(),
+            ducklog_username: self.ducklog.as_ref().and_then(|t| t.username.clone()),
+        }
+    }
+
+    pub fn apply_settings(&mut self, dto: &SettingsDto) {
+        let mode = dto.anime4k_default.trim().to_ascii_lowercase();
+        self.settings.anime4k_default = match mode.as_str() {
+            "off" | "fast" | "hq" => mode,
+            _ => "fast".to_string(),
+        };
+        self.settings.cache_mb = dto.cache_mb.clamp(64, 16384);
+        let cid = dto.ducklog_client_id.trim();
+        // 清空 = 恢复内置默认
+        self.settings.ducklog_client_id = if cid.is_empty() {
+            DEFAULT_DUCKLOG_CLIENT_ID.to_string()
+        } else {
+            cid.to_string()
+        };
+        // 首页编排：空串 = 前端没传（旧前端），保留现值；
+        // 非空过校验，非法（超长/非数组/形状不对）回退默认编排。
+        if !dto.home_layout.trim().is_empty() {
+            self.settings.home_layout = validate_home_layout(&dto.home_layout);
+        }
+        // 0.4.0 字段：None = 旧前端没传，保留现值；Some 才校验落盘。
+        if let Some(theme) = &dto.theme {
+            // 空串同 home_layout 口径视为没传；非空非法值回退 light
+            if !theme.trim().is_empty() {
+                self.settings.theme = validate_theme(theme);
+            }
+        }
+        if let Some(enabled) = dto.danmu_enabled {
+            self.settings.danmu_enabled = enabled;
+        }
+        if let Some(url) = &dto.danmu_api_url {
+            // 超长视为坏值保留现值；空串是用户显式清空，原样存
+            // （danmu 命令会报错提示，恢复默认请前端显式填回默认地址）
+            if url.trim().len() <= 512 {
+                self.settings.danmu_api_url = normalize_danmu_api_url(url);
+            }
+        }
+        if let Some(opacity) = dto.danmu_opacity {
+            self.settings.danmu_opacity = validate_danmu_opacity(opacity);
+        }
+        if let Some(font_size) = dto.danmu_font_size {
+            self.settings.danmu_font_size = validate_danmu_font_size(font_size);
+        }
+        if let Some(speed) = dto.danmu_speed {
+            self.settings.danmu_speed = validate_danmu_speed(speed);
+        }
+        if let Some(enabled) = dto.proxy_enabled {
+            self.settings.proxy_enabled = enabled;
+        }
+        if let Some(url) = &dto.proxy_url {
+            if url.trim().len() <= 512 {
+                self.settings.proxy_url = url.trim().to_string();
+            }
+        }
+    }
+
+    /// 生效的代理：开关开 + 地址校验通过才返回。
+    pub fn effective_proxy(&self) -> Option<String> {
+        if !self.settings.proxy_enabled {
+            return None;
+        }
+        crate::util::validate_proxy_url(&self.settings.proxy_url)
+            .ok()
+            .flatten()
+    }
+
+    /// 生效的主题（存量值过校验，启动/set_settings 同步原生标题栏用）。
+    pub fn effective_theme(&self) -> String {
+        validate_theme(&self.settings.theme)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_layout_default_is_valid() {
+        assert_eq!(validate_home_layout(DEFAULT_HOME_LAYOUT), DEFAULT_HOME_LAYOUT);
+        let parsed: serde_json::Value =
+            serde_json::from_str(DEFAULT_HOME_LAYOUT).unwrap();
+        let ids: Vec<&str> = parsed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["resume", "favorites", "bento", "latest", "libraries"]);
+    }
+
+    #[test]
+    fn home_layout_validation_fallbacks() {
+        // 合法自定义编排原样保留（含 visible=false 与未知 id，给前端留扩展）
+        let custom = r#"[{"id":"latest","visible":false},{"id":"future-block","visible":true}]"#;
+        assert_eq!(validate_home_layout(custom), custom);
+        // 非法形状一律回退默认
+        for bad in [
+            "",
+            "   ",
+            "not json",
+            "{}",
+            "[]",
+            "[1,2]",
+            r#"[{"visible":true}]"#,
+            r#"[{"id":""}]"#,
+            r#"[{"id":123}]"#,
+            r#"[{"id":"resume","visible":"yes"}]"#,
+        ] {
+            assert_eq!(
+                validate_home_layout(bad),
+                DEFAULT_HOME_LAYOUT,
+                "应回退默认: {bad}"
+            );
+        }
+        // 超长回退
+        let long = format!("[{{\"id\":\"{}\"}}]", "x".repeat(5000));
+        assert_eq!(validate_home_layout(&long), DEFAULT_HOME_LAYOUT);
+    }
+
+    #[test]
+    fn old_config_without_home_layout_still_loads() {
+        // 0.1.x 旧 config：settings 里没有 home_layout
+        let text = r#"{
+            "servers": [],
+            "active_server_id": null,
+            "settings": {
+                "anime4k_default": "hq",
+                "cache_mb": 2048,
+                "ducklog_client_id": "abc"
+            },
+            "ducklog": null,
+            "device_id": "nep-emby-test"
+        }"#;
+        let cfg: Config = serde_json::from_str(text).unwrap();
+        assert_eq!(cfg.settings.anime4k_default, "hq");
+        assert_eq!(cfg.settings.home_layout, DEFAULT_HOME_LAYOUT);
+        assert_eq!(cfg.settings_dto().home_layout, DEFAULT_HOME_LAYOUT);
+    }
+
+    #[test]
+    fn apply_settings_home_layout_rules() {
+        let mut cfg = Config::default();
+        let custom = r#"[{"id":"libraries","visible":true},{"id":"resume","visible":false}]"#;
+        let mut dto = cfg.settings_dto();
+        dto.home_layout = custom.to_string();
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.home_layout, custom);
+        // 空串 = 没传，保留现值（旧前端保存其他设置不冲编排）
+        let mut dto2 = cfg.settings_dto();
+        dto2.home_layout = String::new();
+        cfg.apply_settings(&dto2);
+        assert_eq!(cfg.settings.home_layout, custom);
+        // 非法值回退默认
+        let mut dto3 = cfg.settings_dto();
+        dto3.home_layout = "garbage".to_string();
+        cfg.apply_settings(&dto3);
+        assert_eq!(cfg.settings.home_layout, DEFAULT_HOME_LAYOUT);
+    }
+
+    #[test]
+    fn old_config_without_theme_danmu_gets_defaults() {
+        // 0.3.x 旧 config：settings 里没有 theme / danmu_*
+        let text = r#"{
+            "servers": [],
+            "active_server_id": null,
+            "settings": {
+                "anime4k_default": "fast",
+                "cache_mb": 1024,
+                "ducklog_client_id": "abc",
+                "home_layout": "[{\"id\":\"resume\",\"visible\":true}]"
+            },
+            "ducklog": null,
+            "device_id": "nep-emby-test"
+        }"#;
+        let cfg: Config = serde_json::from_str(text).unwrap();
+        assert_eq!(cfg.settings.theme, "light");
+        assert!(cfg.settings.danmu_enabled);
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_opacity, 0.85);
+        assert_eq!(cfg.settings.danmu_font_size, 22);
+        assert_eq!(cfg.settings.danmu_speed, 1.0);
+        // DTO 回前端永远是具体值（序列化非 null）
+        let dto = cfg.settings_dto();
+        assert_eq!(dto.theme.as_deref(), Some("light"));
+        assert_eq!(dto.danmu_enabled, Some(true));
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["theme"], "light");
+        assert_eq!(json["danmu_api_url"], "https://dm.1e.lol");
+        assert_eq!(json["danmu_font_size"], 22);
+    }
+
+    #[test]
+    fn apply_settings_old_frontend_keeps_new_fields() {
+        // 先存一份非默认的新字段
+        let mut cfg = Config::default();
+        let mut dto = cfg.settings_dto();
+        dto.theme = Some("dark".to_string());
+        dto.danmu_enabled = Some(false);
+        dto.danmu_api_url = Some("https://dm.example.com/".to_string());
+        dto.danmu_opacity = Some(0.5);
+        dto.danmu_font_size = Some(30);
+        dto.danmu_speed = Some(1.5);
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.theme, "dark");
+        assert!(!cfg.settings.danmu_enabled);
+        // 尾斜杠被规范化掉
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.example.com");
+        assert_eq!(cfg.settings.danmu_opacity, 0.5);
+        assert_eq!(cfg.settings.danmu_font_size, 30);
+        assert_eq!(cfg.settings.danmu_speed, 1.5);
+
+        // 旧前端回传：JSON 里根本没有新字段 -> None -> 全部保留现值
+        let old_json = r#"{
+            "anime4k_default": "hq",
+            "cache_mb": 2048,
+            "ducklog_client_id": "abc",
+            "home_layout": ""
+        }"#;
+        let old_dto: SettingsDto = serde_json::from_str(old_json).unwrap();
+        assert!(old_dto.theme.is_none());
+        assert!(old_dto.danmu_enabled.is_none());
+        cfg.apply_settings(&old_dto);
+        assert_eq!(cfg.settings.theme, "dark");
+        assert!(!cfg.settings.danmu_enabled);
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.example.com");
+        assert_eq!(cfg.settings.danmu_opacity, 0.5);
+        assert_eq!(cfg.settings.danmu_font_size, 30);
+        assert_eq!(cfg.settings.danmu_speed, 1.5);
+        // 旧字段照常生效
+        assert_eq!(cfg.settings.anime4k_default, "hq");
+        assert_eq!(cfg.settings.cache_mb, 2048);
+    }
+
+    #[test]
+    fn apply_settings_theme_and_danmu_validation() {
+        let mut cfg = Config::default();
+        let mut dto = cfg.settings_dto();
+        // 主题：大小写/空白不敏感；非法非空回退 light；空串保留现值
+        dto.theme = Some(" Dark ".to_string());
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.theme, "dark");
+        assert_eq!(cfg.effective_theme(), "dark");
+        dto.theme = Some("".to_string());
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.theme, "dark");
+        dto.theme = Some("solarized".to_string());
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.theme, "light");
+
+        // 数值钳制
+        dto.theme = None;
+        dto.danmu_opacity = Some(2.0);
+        dto.danmu_font_size = Some(100);
+        dto.danmu_speed = Some(0.1);
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.danmu_opacity, 1.0);
+        assert_eq!(cfg.settings.danmu_font_size, 40);
+        assert_eq!(cfg.settings.danmu_speed, 0.5);
+        dto.danmu_opacity = Some(0.0);
+        dto.danmu_font_size = Some(1);
+        dto.danmu_speed = Some(9.0);
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.danmu_opacity, 0.1);
+        assert_eq!(cfg.settings.danmu_font_size, 14);
+        assert_eq!(cfg.settings.danmu_speed, 2.0);
+        // 非有限值回退默认（手改 config / 前端坏值）
+        assert_eq!(validate_danmu_opacity(f64::NAN), DEFAULT_DANMU_OPACITY);
+        assert_eq!(validate_danmu_speed(f64::INFINITY), DEFAULT_DANMU_SPEED);
+
+        // API 地址：显式清空原样存空（danmu 命令报错）；超长保留现值
+        dto.danmu_api_url = Some("  https://dm.1e.lol///  ".to_string());
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        dto.danmu_api_url = Some("x".repeat(600));
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        dto.danmu_api_url = Some("".to_string());
+        cfg.apply_settings(&dto);
+        assert_eq!(cfg.settings.danmu_api_url, "");
+    }
+}

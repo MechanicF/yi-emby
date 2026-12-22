@@ -1,0 +1,1663 @@
+//! mpv 内嵌播放（Windows：--wid 子窗口 + JSON IPC 命名管道）。
+//!
+//! - 找 mpv.exe：resource 目录 mpv/mpv.exe > exe 同目录 > PATH
+//! - IPC：--input-ipc-server=\\.\pipe\nep-emby-mpv-<pid>-<随机>，JSON 行协议
+//! - 启动降级链：嵌入 gpu-next -> 独立窗口 gpu-next -> 独立窗口 gpu；
+//!   每步参数/失败/退出码/mpv.log 尾部（脱敏）都写 yiemby.log（util::log），
+//!   mpv 自身日志 --log-file=<app 数据目录>/mpv.log，--no-config 隔离用户配置
+//! - observe property 推送 "player-state" 事件；eof 发 "player-ended"
+//! - set_video_rect：Win32 SetWindowPos 定位 mpv 子窗口（CSS px × scale factor）
+//! - 视频磁盘缓存：--cache=yes --demuxer-cache-dir=<app cache>/mpv-cache
+//!   --demuxer-max-bytes 按 settings.cache_mb
+//! - 非 Windows 平台：start 返回明确错误（stub），其余命令安全空转，代码可编译。
+//!
+//! ⚠️ 本模块的 HWND 嵌入 / 子窗口查找 / rect 定位未经真机验证（开发机非 Windows），
+//! 风险点见交付报告。
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter};
+
+use crate::ducklog;
+use crate::util;
+use crate::emby::{EmbyClient, StreamCandidate};
+use crate::state::{AppState, PlayerStateEvent, SessionInfo, VideoRect};
+
+pub struct PlayRequest {
+    /// 播放 URL 候选链（至少一条；404/403 时按序换下一种形态重试）
+    pub candidates: Vec<StreamCandidate>,
+    pub title: String,
+    pub start_sec: f64,
+    pub cache_mb: i64,
+    pub glsl_shaders_arg: String,
+    pub anime4k_mode: String,
+    pub video_width: i64,
+    /// 主窗口 HWND（仅 Windows 用）；非 Windows 传 0
+    pub main_hwnd: isize,
+}
+
+// ---------------------------------------------------------------------------
+// mpv 可执行文件定位
+// ---------------------------------------------------------------------------
+
+pub fn find_mpv(resource_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = resource_dir {
+        candidates.push(dir.join("mpv").join("mpv.exe"));
+        candidates.push(dir.join("mpv.exe"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("mpv").join("mpv.exe"));
+            candidates.push(parent.join("mpv.exe"));
+        }
+    }
+    // 开发期兜底：源码树 resources/mpv/
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("mpv")
+            .join("mpv.exe"),
+    );
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    // PATH 查找
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("mpv.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let candidate = dir.join("mpv");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// IPC 命令发送
+// ---------------------------------------------------------------------------
+
+/// 向 mpv 发送一条 JSON IPC 命令，如 ["set_property","pause",true]。
+pub fn send_command(state: &AppState, command: Value) -> Result<(), String> {
+    let mut player = state.player.lock().unwrap();
+    let writer = player
+        .ipc_writer
+        .as_mut()
+        .ok_or_else(|| "播放器未运行".to_string())?;
+    let line = format!("{}\n", json!({ "command": command }));
+    writer
+        .write_all(line.as_bytes())
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("向 mpv 发送命令失败: {e}"))
+}
+
+pub fn set_property(state: &AppState, name: &str, value: Value) -> Result<(), String> {
+    send_command(state, json!(["set_property", name, value]))
+}
+
+// ---------------------------------------------------------------------------
+// 停止 / 结束处理（Emby 上报 + DuckLog + 杀进程）
+// ---------------------------------------------------------------------------
+
+fn progress_pct(position_sec: f64, duration_sec: f64) -> f64 {
+    if duration_sec > 0.0 {
+        (position_sec / duration_sec * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+/// 结束当前会话：上报 Emby Stopped + DuckLog scrobble stop，退出 mpv。
+/// - generation 为 Some 时只结束该代会话（旧线程防误杀新播放）
+/// - final_position_sec 为 Some 时用它算进度（自然播完传 duration）
+/// - emit_ended 为 true 时发 "player-ended" 事件（自然播完）
+/// 返回是否真的结束了一个会话。
+pub fn finalize_session(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    generation: Option<u64>,
+    final_position_sec: Option<f64>,
+    emit_ended: bool,
+) -> bool {
+    // 自然播完 kill mpv 同样会发 WM_CLOSE，武装拦截防整应用退出
+    *state.suppress_close_until.lock().unwrap() =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    // 1) 锁内摘出会话与进程句柄，标记已上报，避免重复
+    let (session, position_sec, child) = {
+        let mut player = state.player.lock().unwrap();
+        let Some(session) = player.session.clone() else {
+            return false;
+        };
+        if let Some(gen) = generation {
+            if session.generation != gen {
+                return false;
+            }
+        }
+        if session.stopped_reported {
+            return false;
+        }
+        if let Some(s) = player.session.as_mut() {
+            s.stopped_reported = true;
+        }
+        let position = final_position_sec.unwrap_or(player.state.position_sec);
+        let child = player.child.take();
+        player.ipc_writer = None;
+        player.mpv_hwnd = None;
+        (session, position, child)
+    };
+
+    // 2) 先发 ended 事件，前端可立即决定下一集（上报在后台不阻塞）
+    if emit_ended {
+        if let Some(app) = app {
+            let _ = app.emit("player-ended", json!({ "item_id": session.item_id }));
+        }
+    }
+
+    // 3) 网络上报（不持锁）
+    let client = EmbyClient::from_server(&session.server, &state.device_id());
+    client.report_stopped(
+        &session.item_id,
+        session.media_source_id.as_deref(),
+        session.play_session_id.as_deref(),
+        (position_sec * 10_000_000.0) as i64,
+    );
+    ducklog::scrobble(
+        &state.config,
+        &state.config_path,
+        "stop",
+        session.is_episode,
+        session.tmdb_id,
+        session.season_number,
+        session.episode_number,
+        progress_pct(position_sec, session.duration_sec),
+    );
+
+    // 4) 退出 mpv 进程（已摘出 writer，无法再发 quit，直接 kill + wait 回收）
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // 5) 清会话（若期间已开始新播放，generation 不同则不动）
+    {
+        let mut player = state.player.lock().unwrap();
+        if player
+            .session
+            .as_ref()
+            .map(|s| s.generation == session.generation)
+            .unwrap_or(false)
+        {
+            player.session = None;
+            player.standalone = false;
+            player.stream_candidates = Vec::new();
+            player.stream_candidate_index = 0;
+            player.last_http_error = None;
+            player.state = PlayerStateEvent::default();
+        }
+    }
+    true
+}
+
+/// 手动停止（stop_player 命令 / 换集前 / 关窗）：先发 quit 让 mpv 优雅退出，
+/// 再走 finalize 上报。注意 finalize 会 kill 兜底。
+pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
+    // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
+    *state.suppress_close_until.lock().unwrap() =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    let has_session = state.player.lock().unwrap().session.is_some();
+    if !has_session {
+        // 没有会话也可能残留子进程，清掉
+        let child = state.player.lock().unwrap().child.take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return;
+    }
+    let _ = send_command(state, json!(["quit"]));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    finalize_session(state, app, None, None, false);
+}
+
+// ---------------------------------------------------------------------------
+// 视频区域定位
+// ---------------------------------------------------------------------------
+
+/// rect/scale 是否实质变化（纯逻辑，可单测）：首次上报算变化；
+/// 任一分量差 >0.5 CSS px 或 scale 差 >0.001 算变化。
+/// set_video_rect 靠它决定记不记日志——前端可能高频重复上报同一 rect，
+/// 同值不记，防 yiemby.log 刷屏；真变化（resize/全屏/布局切换）必记，
+/// 视频被推上去类问题靠这条日志对 rect 与 scale。
+pub fn rect_changed(
+    prev: Option<VideoRect>,
+    prev_scale: f64,
+    rect: VideoRect,
+    scale_factor: f64,
+) -> bool {
+    match prev {
+        None => true,
+        Some(p) => {
+            (p.x - rect.x).abs() > 0.5
+                || (p.y - rect.y).abs() > 0.5
+                || (p.width - rect.width).abs() > 0.5
+                || (p.height - rect.height).abs() > 0.5
+                || (prev_scale - scale_factor).abs() > 0.001
+        }
+    }
+}
+
+/// CSS px rect -> 父窗口客户区物理 px rect（纯逻辑，可单测）。
+/// WebView2 getBoundingClientRect 是 CSS px，SetWindowPos 子窗口坐标
+/// 是物理 px，两者靠 scale 换算；150% 缩放（DPI 144，真机实测）下
+/// scale 错一点，y/高度就整体偏移，表现为视频被推上去。
+/// scale 非法（<=0/NaN）按 1 处理；宽高至少 1px，防 SetWindowPos 收到 0。
+pub fn physical_rect(rect: VideoRect, scale_factor: f64) -> (i32, i32, i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (
+        (rect.x * scale).round() as i32,
+        (rect.y * scale).round() as i32,
+        (rect.width * scale).round().max(1.0) as i32,
+        (rect.height * scale).round().max(1.0) as i32,
+    )
+}
+
+/// 生效 scale 决策（纯逻辑，可单测）：reported = Tauri window.scale_factor()，
+/// dpi_scale = GetDpiForWindow(main_hwnd)/96（Windows 兜底校验）。
+/// 两者都有效时取 max：reported 低报（150% 屏上报 1.0）是视频被推上去
+/// 的嫌疑根因，DPI 是 Win32 坐标系的地面真相，宁可信大的那个；
+/// reported 更高时（窗口在高 DPI 屏、DPI 查询滞后）也不被拉低。
+/// 日志同时记录两者，真机对不上时能直接看出谁在撒谎。
+pub fn resolve_scale(reported: f64, dpi_scale: Option<f64>) -> f64 {
+    let reported = if reported.is_finite() && reported > 0.0 {
+        Some(reported)
+    } else {
+        None
+    };
+    let dpi_scale = dpi_scale.filter(|s| s.is_finite() && *s > 0.0);
+    match (reported, dpi_scale) {
+        (Some(r), Some(d)) => r.max(d),
+        (Some(r), None) => r,
+        (None, Some(d)) => d,
+        (None, None) => 1.0,
+    }
+}
+
+/// 前端上报视频矩形（CSS px）。保存并立即应用到 mpv 子窗口（Windows）。
+pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
+    // DPI 兜底校验：scale_factor 是否可信拿 GetDpiForWindow 对一遍
+    #[cfg(windows)]
+    let dpi_scale = {
+        let main_hwnd = state.player.lock().unwrap().main_hwnd;
+        main_hwnd.and_then(win::dpi_scale)
+    };
+    #[cfg(not(windows))]
+    let dpi_scale: Option<f64> = None;
+    let effective_scale = resolve_scale(scale_factor, dpi_scale);
+    let (mpv_hwnd, main_hwnd, standalone, changed) = {
+        let mut player = state.player.lock().unwrap();
+        // last_scale 存生效 scale（locate_child_loop 定位时直接用）
+        let changed = rect_changed(player.last_rect, player.last_scale, rect, effective_scale);
+        player.last_rect = Some(rect);
+        player.last_scale = effective_scale;
+        (
+            player.mpv_hwnd,
+            player.main_hwnd,
+            player.standalone,
+            changed,
+        )
+    };
+    if changed {
+        let (px, py, pw, ph) = physical_rect(rect, effective_scale);
+        #[cfg(windows)]
+        let client = main_hwnd
+            .and_then(win::client_size)
+            .map(|(w, h)| format!("{w}x{h}"))
+            .unwrap_or_else(|| "-".to_string());
+        #[cfg(not(windows))]
+        let client = "-".to_string();
+        util::log(&format!(
+            "[mpv] set_video_rect css=({:.1},{:.1},{:.1}x{:.1}) scale_reported={:.3} scale_dpi={} scale_used={:.3} physical=({px},{py},{pw}x{ph}) client={client} standalone={standalone}",
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            scale_factor,
+            dpi_scale
+                .map(|s| format!("{s:.3}"))
+                .unwrap_or_else(|| "-".to_string()),
+            effective_scale
+        ));
+    }
+    if standalone {
+        // 独立窗口模式：mpv 窗口由用户自己拖放，不做子窗口定位
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let hwnd = match mpv_hwnd {
+            Some(h) => Some(h),
+            None => main_hwnd.and_then(|main| {
+                let found = win::find_mpv_child(main);
+                if let Some(h) = found {
+                    state.player.lock().unwrap().mpv_hwnd = Some(h);
+                }
+                found
+            }),
+        };
+        if let Some(hwnd) = hwnd {
+            win::apply_rect(hwnd, rect, effective_scale);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (mpv_hwnd, main_hwnd, standalone);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动播放（降级链）
+// ---------------------------------------------------------------------------
+
+/// 一次启动尝试的模式。降级顺序固定：嵌入 gpu-next -> 独立窗口 gpu-next
+/// -> 独立窗口 gpu（兼容模式）。任一步 IPC 连上即成功。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    EmbeddedGpuNext,
+    StandaloneGpuNext,
+    StandaloneGpu,
+}
+
+impl LaunchMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LaunchMode::EmbeddedGpuNext => "嵌入窗口+gpu-next",
+            LaunchMode::StandaloneGpuNext => "独立窗口+gpu-next",
+            LaunchMode::StandaloneGpu => "独立窗口+gpu(兼容)",
+        }
+    }
+    pub fn embedded(&self) -> bool {
+        matches!(self, LaunchMode::EmbeddedGpuNext)
+    }
+    pub fn vo(&self) -> &'static str {
+        match self {
+            LaunchMode::StandaloneGpu => "gpu",
+            _ => "gpu-next",
+        }
+    }
+}
+
+/// 降级计划（纯逻辑）：主窗口 HWND 无效（0）时直接跳过嵌入尝试，
+/// 免得 mpv 拿着假 wid 启动即退、白等一轮。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn launch_plan(main_hwnd: isize) -> Vec<LaunchMode> {
+    let mut plan = Vec::new();
+    if main_hwnd != 0 {
+        plan.push(LaunchMode::EmbeddedGpuNext);
+    }
+    plan.push(LaunchMode::StandaloneGpuNext);
+    plan.push(LaunchMode::StandaloneGpu);
+    plan
+}
+
+/// start 成功结果：是否嵌入；降级到独立窗口时给前端一句人话提示
+/// （PlayResultDto.notice，前端可 toast，忽略也不影响播放）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct StartOutcome {
+    pub embedded: bool,
+    pub notice: Option<String>,
+}
+
+/// IPC 管道名：pid + 随机后缀。旧版只有 pid，上一轮 mpv 若残留未退
+/// 还占着同名管道，新 mpv 建管失败/连到旧进程都会表现为 IPC 超时。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pipe_name(pid: u32, rand_hex: &str) -> String {
+    format!(r"\\.\pipe\nep-emby-mpv-{pid}-{rand_hex}")
+}
+
+/// 过滤 glsl-shaders 列表里不存在的文件（纯逻辑，exists 注入便于单测）。
+/// anime4k::build_glsl_shaders_arg 已按存在性过滤，这里在启动前再验一遍：
+/// 打包缺文件/路径失效时宁可不挂着色器，也别让 mpv 因坏路径出问题。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn filter_shader_paths(arg: &str, sep: char, exists: impl Fn(&str) -> bool) -> String {
+    arg.split(sep)
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty() && exists(p))
+        .collect::<Vec<_>>()
+        .join(&sep.to_string())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct MpvArgsInput<'a> {
+    pub mode: LaunchMode,
+    pub main_hwnd: isize,
+    pub pipe_path: &'a str,
+    pub cache_dir: Option<&'a std::path::Path>,
+    pub log_file: Option<&'a std::path::Path>,
+    pub cache_mb: i64,
+    pub title: &'a str,
+    pub start_sec: f64,
+    pub glsl_shaders_arg: &'a str,
+    pub url: &'a str,
+    /// 本地代理（0.5.1）：Some 时加 --http-proxy，http/socks5 均透传
+    /// 给 ffmpeg lavf（socks5 由 lavf tcp 协议支持）。
+    pub proxy: Option<&'a str>,
+}
+
+/// 拼 mpv 命令行参数（纯逻辑，可单测）。所有参数走 Command::args 逐个传，
+/// Rust std 在 Windows 上做 CreateProcess 引用，中文标题/空格路径安全；
+/// 唯一要小心的是 mpv 自己的列表型选项（glsl-shaders 以 ';' 分隔，
+/// 安装路径含 ';' 会拆坏——极罕见，filter 后仍原样传，日志里能看到）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    // 隔离用户 %APPDATA%\mpv\mpv.conf 与 portable_config：用户自己的
+    // vo/wid/input-ipc-server 配置若被读进来，会直接顶掉我们的参数。
+    args.push("--no-config".to_string());
+    args.push(format!("--input-ipc-server={}", input.pipe_path));
+    if let Some(log) = input.log_file {
+        args.push(format!("--log-file={}", log.display()));
+    }
+    if input.mode.embedded() {
+        args.push(format!("--wid={}", input.main_hwnd));
+        // 嵌入模式必加：keepaspect-window 默认 yes 时 mpv 会按视频宽高比
+        // 自己 resize 窗口，与我们 SetWindowPos 定位的子窗口 rect 打架，
+        // 表现为视频被推上去/上下留黑边位置不对。关掉后窗口尺寸完全
+        // 由前端上报的 rect 决定，mpv 只在窗口内做 keepaspect 适配。
+        // 独立窗口不加：窗口跟随视频比例是正常桌面播放器行为。
+        args.push("--keepaspect-window=no".to_string());
+    }
+    args.push("--force-window=yes".to_string());
+    // idle 先起进程建 IPC，再用 loadfile 灌流：流 403/404 时能从
+    // IPC end-file error 拿到原因，进程不会直接消失。
+    // 注意不要加 --terminal=no：mpv 参数解析错误会被它吞掉，
+    // stderr 捕获不到、log-file 还没初始化，真机就是这样瞎了两版。
+    args.push("--idle=yes".to_string());
+    // 独立窗口给 OSC，窗口本身可操作；嵌入模式控件在我们的 UI 上
+    args.push(if input.mode.embedded() { "--osc=no" } else { "--osc=yes" }.to_string());
+    args.push("--osd-level=0".to_string());
+    args.push("--input-default-bindings=no".to_string());
+    args.push("--input-vo-keyboard=no".to_string());
+    args.push("--keep-open=yes".to_string());
+    args.push("--ytdl=no".to_string());
+    if let Some(proxy) = input.proxy {
+        if !proxy.trim().is_empty() {
+            args.push(format!("--http-proxy={}", proxy.trim()));
+        }
+    }
+    args.push(format!("--vo={}", input.mode.vo()));
+    args.push("--hwdec=auto-safe".to_string());
+    args.push("--cache=yes".to_string());
+    if let Some(dir) = input.cache_dir {
+        args.push(format!("--demuxer-cache-dir={}", dir.display()));
+    }
+    args.push(format!("--demuxer-max-bytes={}MiB", input.cache_mb.max(64)));
+    args.push(format!(
+        "--demuxer-max-back-bytes={}MiB",
+        (input.cache_mb / 4).max(32)
+    ));
+    if !input.mode.embedded() {
+        args.push("--autofit=90%".to_string());
+    }
+    args.push(format!("--title={}", input.title));
+    if !input.glsl_shaders_arg.is_empty() {
+        args.push(format!("--glsl-shaders={}", input.glsl_shaders_arg));
+    }
+    // URL 与 start 不走命令行：IPC 连上后 loadfile 传入
+    // （见 loadfile_command），避免流秒退带走整个进程。
+    let _ = input.url;
+    let _ = input.start_sec;
+    args
+}
+
+/// IPC loadfile 命令（纯逻辑，可单测）：start>1s 时带 start 选项。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn loadfile_command(url: &str, start_sec: f64) -> Value {
+    if start_sec > 1.0 {
+        json!(["loadfile", url, "replace", -1, format!("start={start_sec:.3}")])
+    } else {
+        json!(["loadfile", url, "replace"])
+    }
+}
+
+/// 从 mpv stderr / file_error 文本里识别 HTTP 403/404（纯逻辑，可单测）。
+/// 实测形态："[curl] HTTP error 404"、"HTTP error 403 Forbidden"、
+/// "Server returned 404 Not Found"。只认 http/returned 语境里的状态码，
+/// URL 路径里恰好带 404 字样不误报。
+pub fn http_error_code(text: &str) -> Option<u16> {
+    let lower = text.to_ascii_lowercase();
+    // 只认明确语境："http error/status/版本号/空格+码"、"returned 码"。
+    // "https://host/404/..." 里的 http 后跟 s，不命中任何标记。
+    for marker in ["http error", "http status", "http/", "http ", "returned "] {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(marker) {
+            let start = from + pos + marker.len();
+            let window = &lower[start..lower.len().min(start + 16)];
+            for tok in window.split(|c: char| !c.is_ascii_digit()) {
+                if tok == "404" {
+                    return Some(404);
+                }
+                if tok == "403" {
+                    return Some(403);
+                }
+            }
+            from = start;
+        }
+    }
+    None
+}
+
+/// mpv stderr 状态行判定（纯逻辑，可单测）：播放中每秒刷的
+/// "AV: 00:46:23 / 01:29:50 (52%) A-V: 0.000 Cache: 829s/910MB" 类行
+/// （真机 yiemby.log 590 行全是它，错误行被淹没）。这类行进日志时
+/// 30 秒节流一条（保留心跳+Cache 增长证据），错误行不受影响；
+/// HTTP 403/404 识别在过滤之前跑，不受节流影响。
+pub fn is_mpv_status_line(line: &str) -> bool {
+    let line = line.trim();
+    line.starts_with("AV:")
+        || line.starts_with("A-V:")
+        || line.starts_with("Cache:")
+        || line.starts_with("A:")
+        || line.starts_with("V:")
+}
+
+/// 换形态重试决策（纯逻辑，可单测）：仅 HTTP 403/404 且还有未试候选时
+/// 返回下一候选下标。下标只增、候选有限，天然不无限重试、不重复同一 URL
+/// （候选链构建时已按 URL 去重）。
+pub fn next_candidate_index(
+    http_code: Option<u16>,
+    current_index: usize,
+    candidate_count: usize,
+) -> Option<usize> {
+    match http_code {
+        Some(403) | Some(404) if current_index + 1 < candidate_count => {
+            Some(current_index + 1)
+        }
+        _ => None,
+    }
+}
+
+/// 参数日志版：空格拼接 + URL/api_key 脱敏 + 截断（纯逻辑，可单测）。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn format_args_for_log(args: &[String]) -> String {
+    util::truncate(&util::redact_text(&args.join(" ")), 1200)
+}
+
+#[cfg(not(windows))]
+pub fn start(
+    _app: &AppHandle,
+    _state: &AppState,
+    _session: SessionInfo,
+    _req: PlayRequest,
+) -> Result<StartOutcome, String> {
+    Err("mpv 内嵌播放仅支持 Windows 平台，当前平台无法播放".to_string())
+}
+
+#[cfg(windows)]
+pub fn start(
+    app: &AppHandle,
+    state: &AppState,
+    session: SessionInfo,
+    req: PlayRequest,
+) -> Result<StartOutcome, String> {
+    use std::os::windows::process::CommandExt;
+
+    let first_candidate = req.candidates.first().cloned().ok_or_else(|| {
+        util::log("[mpv] 播放候选链为空，无法播放");
+        "服务器未给出可播放地址".to_string()
+    })?;
+    let mpv_path = find_mpv(state.resource_dir.as_deref()).ok_or_else(|| {
+        util::log("[mpv] 未找到 mpv.exe（resource 目录/程序同目录/PATH 都没有）");
+        "未找到播放器内核 mpv.exe，请确认安装包完整".to_string()
+    })?;
+    // 启动前环境诊断进 yiemby.log：exe 大小、同目录 d3dcompiler、
+    // System32 vulkan-1.dll（shinchiro 构建对它有硬导入，缺失时进程
+    // 加载即退、管道永远建不出来，退出码 0xC0000135）。
+    let mpv_size = std::fs::metadata(&mpv_path).map(|m| m.len()).unwrap_or(0);
+    let d3d = mpv_path
+        .parent()
+        .map(|d| d.join("d3dcompiler_43.dll").is_file())
+        .unwrap_or(false);
+    let vulkan = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("vulkan-1.dll")
+                .is_file()
+        })
+        .unwrap_or(false);
+    util::log(&format!(
+        "[mpv] mpv={} 大小={} d3dcompiler_43.dll={} vulkan-1.dll={} Anime4K={} 流={}",
+        mpv_path.display(),
+        mpv_size,
+        if d3d { "有" } else { "无" },
+        if vulkan { "有" } else { "无" },
+        req.anime4k_mode,
+        util::redact_url(&first_candidate.url)
+    ));
+    util::log(&format!(
+        "[mpv] 候选链 {} 种: [{}]，先试 {}",
+        req.candidates.len(),
+        req.candidates
+            .iter()
+            .map(|c| c.kind.as_str())
+            .collect::<Vec<_>>()
+            .join(" > "),
+        first_candidate.kind
+    ));
+
+    // cache-dir 预创建；失败就省略该参数（mpv 用默认缓存目录），不拦播放
+    let cache_dir = state.cache_dir.join("mpv-cache");
+    let cache_dir = match std::fs::create_dir_all(&cache_dir) {
+        Ok(()) if cache_dir.is_dir() => Some(cache_dir),
+        other => {
+            util::log(&format!(
+                "[mpv] 创建缓存目录失败 {:?}: {:?}，省略 --cache-dir",
+                cache_dir, other.err()
+            ));
+            None
+        }
+    };
+    // mpv.log 放 app 数据目录（与 yiemby.log 同处）；目录建不出来就省略
+    let log_file = match std::fs::create_dir_all(&state.config_dir) {
+        Ok(()) => Some(state.config_dir.join("mpv.log")),
+        Err(e) => {
+            util::log(&format!("[mpv] 创建数据目录失败: {e}，省略 --log-file"));
+            None
+        }
+    };
+    // 着色器路径启动前再验存在性（打包缺失时不传坏路径）
+    let glsl_arg = filter_shader_paths(&req.glsl_shaders_arg, ';', |p| {
+        std::path::Path::new(p).is_file()
+    });
+    if glsl_arg != req.glsl_shaders_arg {
+        util::log(&format!(
+            "[mpv] Anime4K 着色器有路径不存在，已过滤: 原={:?} 现={:?}",
+            req.glsl_shaders_arg, glsl_arg
+        ));
+    }
+
+    if req.main_hwnd == 0 {
+        util::log("[mpv] 主窗口 HWND 为 0，跳过嵌入尝试，直接独立窗口");
+    }
+    let plan = launch_plan(req.main_hwnd);
+    let mut last_exit_code: Option<i32> = None;
+    let mut last_reason = String::new();
+
+    for (idx, mode) in plan.iter().enumerate() {
+        let pipe_path = pipe_name(std::process::id(), &util::random_hex(6));
+        let args = build_mpv_args(&MpvArgsInput {
+            mode: *mode,
+            main_hwnd: req.main_hwnd,
+            pipe_path: &pipe_path,
+            cache_dir: cache_dir.as_deref(),
+            log_file: log_file.as_deref(),
+            cache_mb: req.cache_mb,
+            title: &req.title,
+            start_sec: req.start_sec,
+            glsl_shaders_arg: &glsl_arg,
+            url: &first_candidate.url,
+            proxy: crate::util::current_proxy().as_deref(),
+        });
+        util::log(&format!(
+            "[mpv] 启动尝试 {}/{} [{}] 参数: {}",
+            idx + 1,
+            plan.len(),
+            mode.label(),
+            format_args_for_log(&args)
+        ));
+
+        let mut cmd = std::process::Command::new(&mpv_path);
+        cmd.args(&args);
+        // 捕获 stdout/stderr：参数解析错误只打 stderr 且发生在
+        // log-file 初始化之前，不捕获就什么都看不到。
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        // CREATE_NO_WINDOW：不弹控制台黑框
+        cmd.creation_flags(0x0800_0000);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                util::log(&format!("[mpv] 尝试 {} spawn 失败: {e}", idx + 1));
+                last_reason = format!("spawn 失败: {e}");
+                continue;
+            }
+        };
+
+        // stderr/stdout 转发线程：逐行脱敏进 yiemby.log。stderr 另记录
+        // HTTP 403/404（带 generation），end-file error 时靠它决定是否
+        // 换下一种候选形态重试（0.2.3）。
+        fn spawn_log_pipe<R: std::io::Read + Send + 'static>(
+            pipe: Option<R>,
+            recorder: Option<(AppState, u64)>,
+        ) {
+            if let Some(pipe) = pipe {
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    // 状态行（AV:/Cache: 每秒刷屏）30 秒节流一条进日志；
+                    // HTTP 403/404 识别在节流之前，换形态重试不受影响。
+                    let mut last_status_log: Option<std::time::Instant> = None;
+                    for line in BufReader::new(pipe).lines() {
+                        if let Ok(line) = line {
+                            let line = line.trim();
+                            if !line.is_empty() {
+                                if let Some((state, generation)) = &recorder {
+                                    if let Some(code) = http_error_code(line) {
+                                        state.player.lock().unwrap().last_http_error =
+                                            Some((
+                                                *generation,
+                                                code,
+                                                std::time::Instant::now(),
+                                            ));
+                                    }
+                                }
+                                if is_mpv_status_line(line) {
+                                    let now = std::time::Instant::now();
+                                    let throttled = last_status_log
+                                        .map(|t| {
+                                            now.duration_since(t)
+                                                < std::time::Duration::from_secs(30)
+                                        })
+                                        .unwrap_or(false);
+                                    if throttled {
+                                        continue;
+                                    }
+                                    last_status_log = Some(now);
+                                }
+                                util::log(&format!(
+                                    "[mpv][stderr] {}",
+                                    util::truncate(&util::redact_text(line), 500)
+                                ));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        spawn_log_pipe(child.stdout.take(), None);
+        spawn_log_pipe(
+            child.stderr.take(),
+            Some((state.clone(), session.generation)),
+        );
+
+        // 连接 IPC：最长等 10 秒，期间轮询子进程，退出立即失败带退出码
+        let pipe = match connect_pipe(&mut child, &pipe_path, std::time::Duration::from_secs(10)) {
+            Ok(p) => p,
+            Err(fail) => {
+                let code = fail.exit_code.or_else(|| {
+                    let _ = child.kill();
+                    child.wait().ok().and_then(|s| s.code())
+                });
+                last_exit_code = code;
+                last_reason = fail.reason.clone();
+                util::log(&format!(
+                    "[mpv] 尝试 {}/{} [{}] 失败: {} 退出码={}",
+                    idx + 1,
+                    plan.len(),
+                    mode.label(),
+                    fail.reason,
+                    code.map(|c| format!("{c} (0x{:08X})", c as u32))
+                        .unwrap_or_else(|| "未知".to_string())
+                ));
+                if let Some(log) = &log_file {
+                    let tail = util::log_tail_redacted(log, 40, 6000);
+                    if !tail.is_empty() {
+                        util::log(&format!("[mpv] mpv.log 尾部: {tail}"));
+                    }
+                }
+                continue;
+            }
+        };
+        let reader_pipe = match pipe.try_clone() {
+            Ok(p) => p,
+            Err(e) => {
+                util::log(&format!("[mpv] 尝试 {} 克隆 IPC 管道失败: {e}", idx + 1));
+                last_reason = format!("克隆 IPC 管道失败: {e}");
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+        };
+
+        // ---- 本步成功 ----
+        let embedded = mode.embedded();
+        util::log(&format!(
+            "[mpv] 启动成功 [{}]{}",
+            mode.label(),
+            if embedded { "" } else { "（已降级独立窗口）" }
+        ));
+        let generation = session.generation;
+        {
+            let mut player = state.player.lock().unwrap();
+            player.state = PlayerStateEvent {
+                position_sec: req.start_sec,
+                duration_sec: session.duration_sec,
+                ..PlayerStateEvent::default()
+            };
+            player.session = Some(session);
+            player.ipc_writer = Some(pipe);
+            player.child = Some(child);
+            player.mpv_hwnd = None;
+            player.main_hwnd = if embedded { Some(req.main_hwnd) } else { None };
+            player.standalone = !embedded;
+            player.anime4k_mode = req.anime4k_mode.clone();
+            player.video_width = req.video_width;
+            player.stream_candidates = req.candidates.clone();
+            player.stream_candidate_index = 0;
+            player.stream_start_sec = req.start_sec;
+            player.last_http_error = None;
+        }
+        // observe 属性
+        for (id, name) in [
+            (1, "time-pos"),
+            (2, "duration"),
+            (3, "pause"),
+            (4, "volume"),
+            (5, "speed"),
+            (6, "aid"),
+            (7, "sid"),
+            (8, "paused-for-cache"),
+            // 0.4.0 实时速率/缓冲：重要度低，property-change 不标 important，
+            // 靠 250ms 节流随 player-state 一起发，不单独刷事件
+            (9, "cache-speed"),
+            (10, "demuxer-cache-duration"),
+        ] {
+            let _ = send_command(state, json!(["observe_property", id, name]));
+        }
+        // idle 进程已建 IPC，现在灌流；流失败走 end-file error 事件
+        util::log(&format!(
+            "[mpv] IPC 已连，loadfile 形态={} (1/{}) start={:.1}s 流={}",
+            first_candidate.kind,
+            req.candidates.len(),
+            req.start_sec,
+            util::redact_url(&first_candidate.url)
+        ));
+        if let Err(e) =
+            send_command(state, loadfile_command(&first_candidate.url, req.start_sec))
+        {
+            util::log(&format!("[mpv] loadfile 发送失败: {e}"));
+        }
+        {
+            let app = app.clone();
+            let state = state.clone();
+            std::thread::spawn(move || ipc_reader_loop(app, state, generation, reader_pipe));
+        }
+        if embedded {
+            let state = state.clone();
+            std::thread::spawn(move || locate_child_loop(state, generation));
+        }
+        {
+            let state = state.clone();
+            std::thread::spawn(move || progress_loop(state, generation));
+        }
+        let notice = if embedded {
+            None
+        } else if *mode == LaunchMode::StandaloneGpu {
+            Some("嵌入播放失败，已以独立窗口兼容模式播放".to_string())
+        } else {
+            Some("嵌入播放失败，已以独立窗口播放".to_string())
+        };
+        return Ok(StartOutcome { embedded, notice });
+    }
+
+    util::log(&format!(
+        "[mpv] 全部 {} 种启动方式均失败，最后原因: {last_reason}",
+        plan.len()
+    ));
+    Err(match last_exit_code {
+        Some(code) => format!(
+            "播放器内核启动失败（mpv 退出码 {code}），详情见数据目录 yiemby.log / mpv.log"
+        ),
+        None => "播放器内核启动失败，详情见数据目录 yiemby.log / mpv.log".to_string(),
+    })
+}
+
+#[cfg(windows)]
+struct ConnectFail {
+    reason: String,
+    exit_code: Option<i32>,
+}
+
+/// 连接 IPC 命名管道：mpv 建管需要时间，轮询重试至超时；
+/// 期间子进程若已退出立即返回（带退出码），不傻等满超时。
+#[cfg(windows)]
+fn connect_pipe(
+    child: &mut std::process::Child,
+    pipe_path: &str,
+    timeout: std::time::Duration,
+) -> Result<std::fs::File, ConnectFail> {
+    let started = std::time::Instant::now();
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe_path)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(ConnectFail {
+                        reason: format!(
+                            "mpv 进程已退出（{}ms 后，管道未建成: {e}）",
+                            started.elapsed().as_millis()
+                        ),
+                        exit_code: status.code(),
+                    });
+                }
+                if started.elapsed() >= timeout {
+                    return Err(ConnectFail {
+                        reason: format!(
+                            "连接 IPC 管道超时（{} 秒，mpv 进程仍在运行但未建管: {e}）",
+                            timeout.as_secs()
+                        ),
+                        exit_code: None,
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn locate_child_loop(state: AppState, generation: u64) {
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (main_hwnd, rect, scale, alive) = {
+            let player = state.player.lock().unwrap();
+            (
+                player.main_hwnd,
+                player.last_rect,
+                player.last_scale,
+                player
+                    .session
+                    .as_ref()
+                    .map(|s| s.generation == generation)
+                    .unwrap_or(false),
+            )
+        };
+        if !alive {
+            return;
+        }
+        if let Some(main) = main_hwnd {
+            if let Some(child) = win::find_mpv_child(main) {
+                state.player.lock().unwrap().mpv_hwnd = Some(child);
+                if let Some(rect) = rect {
+                    win::apply_rect(child, rect, scale);
+                }
+                return;
+            }
+        }
+    }
+    util::log("[mpv] 10 秒内未找到 mpv 子窗口，视频区域定位可能不准");
+}
+
+#[cfg(windows)]
+fn progress_loop(state: AppState, generation: u64) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let snapshot = {
+            let player = state.player.lock().unwrap();
+            match &player.session {
+                Some(s) if s.generation == generation && !s.stopped_reported => {
+                    Some((s.clone(), player.state.position_sec, player.state.paused))
+                }
+                _ => None,
+            }
+        };
+        let Some((session, position_sec, paused)) = snapshot else {
+            return;
+        };
+        let client = EmbyClient::from_server(&session.server, &state.device_id());
+        client.report_progress(
+            &session.item_id,
+            session.media_source_id.as_deref(),
+            session.play_session_id.as_deref(),
+            &session.play_method,
+            (position_sec * 10_000_000.0) as i64,
+            paused,
+        );
+    }
+}
+
+/// 取出 stderr 记录的 HTTP 403/404（消费即清，避免旧记录误触发下一次）。
+/// 只认本代会话、60 秒内的记录。
+#[cfg(windows)]
+fn take_http_error(state: &AppState, generation: u64) -> Option<u16> {
+    let mut player = state.player.lock().unwrap();
+    match player.last_http_error.take() {
+        Some((gen, code, at))
+            if gen == generation && at.elapsed() < std::time::Duration::from_secs(60) =>
+        {
+            Some(code)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn ipc_reader_loop(
+    app: AppHandle,
+    state: AppState,
+    generation: u64,
+    pipe: std::fs::File,
+) {
+    use std::io::{BufRead, BufReader};
+    let reader = BufReader::new(pipe);
+    let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+    let mut ended_naturally = false;
+
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match v.get("event").and_then(|e| e.as_str()) {
+            Some("property-change") => {
+                let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let data = v.get("data").cloned().unwrap_or(Value::Null);
+                let (event, important) = {
+                    let mut player = state.player.lock().unwrap();
+                    // 会话已被新播放取代时，旧读线程直接退出
+                    let current = player
+                        .session
+                        .as_ref()
+                        .map(|s| s.generation == generation)
+                        .unwrap_or(false);
+                    if !current {
+                        return;
+                    }
+                    let mut important = false;
+                    match name {
+                        "time-pos" => {
+                            if let Some(pos) = data.as_f64() {
+                                player.state.position_sec = pos;
+                            }
+                        }
+                        "duration" => {
+                            if let Some(dur) = data.as_f64() {
+                                player.state.duration_sec = dur;
+                                important = true;
+                            }
+                        }
+                        "pause" => {
+                            if let Some(p) = data.as_bool() {
+                                player.state.paused = p;
+                                important = true;
+                            }
+                        }
+                        "volume" => {
+                            if let Some(vol) = data.as_f64() {
+                                player.state.volume = vol;
+                            }
+                        }
+                        "speed" => {
+                            if let Some(sp) = data.as_f64() {
+                                player.state.speed = sp;
+                                important = true;
+                            }
+                        }
+                        "aid" => {
+                            player.state.audio_track = parse_track_id(&data);
+                            important = true;
+                        }
+                        "sid" => {
+                            player.state.subtitle_track = parse_track_id(&data);
+                            important = true;
+                        }
+                        "paused-for-cache" => {
+                            if let Some(b) = data.as_bool() {
+                                player.state.buffering = b;
+                                important = true;
+                            }
+                        }
+                        // 速率/缓冲不标 important：250ms 节流足够前端显示，
+                        // 避免 cache-speed 高频变化把事件打爆
+                        "cache-speed" => {
+                            player.state.cache_speed_bps = nonneg_f64(&data);
+                        }
+                        "demuxer-cache-duration" => {
+                            player.state.buffer_sec = nonneg_f64(&data);
+                        }
+                        _ => {}
+                    }
+                    (player.state.clone(), important)
+                };
+                // 节流：重要变化立即发，time-pos 至多 4 次/秒
+                if important || last_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                    last_emit = std::time::Instant::now();
+                    let _ = app.emit("player-state", &event);
+                }
+            }
+            Some("file-loaded") => {
+                let (kind, idx, total, event) = {
+                    let mut player = state.player.lock().unwrap();
+                    player.last_http_error = None;
+                    player.state.loaded = true;
+                    player.state.buffering = false;
+                    let event = player.state.clone();
+                    (
+                        player
+                            .stream_candidates
+                            .get(player.stream_candidate_index)
+                            .map(|c| c.kind.clone())
+                            .unwrap_or_default(),
+                        player.stream_candidate_index + 1,
+                        player.stream_candidates.len(),
+                        event,
+                    )
+                };
+                util::log(&format!(
+                    "[mpv] 流打开成功 形态={kind} ({idx}/{total})"
+                ));
+                let _ = app.emit("player-state", &event);
+            }
+            Some("end-file") => {
+                let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
+                if reason == "eof" {
+                    ended_naturally = true;
+                    let duration = {
+                        let player = state.player.lock().unwrap();
+                        player
+                            .session
+                            .as_ref()
+                            .map(|s| s.duration_sec)
+                            .unwrap_or(player.state.duration_sec)
+                    };
+                    let app2 = app.clone();
+                    let state2 = state.clone();
+                    std::thread::spawn(move || {
+                        finalize_session(
+                            &state2,
+                            Some(&app2),
+                            Some(generation),
+                            Some(duration),
+                            true,
+                        );
+                    });
+                } else if reason == "error" {
+                    let file_error = v
+                        .get("file_error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    // HTTP 403/404 判定：优先 stderr 记录（实测
+                    // "[curl] HTTP error 404"，file_error 只有
+                    // "loading failed"），file_error 本身含状态码也认。
+                    // stderr 线程与 IPC 线程异步，end-file 可能先到：
+                    // 没记录时短等最多 800ms 再判定（仅错误路径）。
+                    let mut http_code = http_error_code(&file_error).or_else(|| {
+                        take_http_error(&state, generation)
+                    });
+                    if http_code.is_none() {
+                        for _ in 0..8 {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            http_code = take_http_error(&state, generation);
+                            if http_code.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    // 换形态重试：还有未试候选就 loadfile 下一种
+                    // （保持 start 位置；已播过则不回退），不报错、
+                    // 不结束会话。下标只增，全部试完才走下面报错。
+                    let retry = {
+                        let mut player = state.player.lock().unwrap();
+                        let current = player
+                            .session
+                            .as_ref()
+                            .map(|s| {
+                                s.generation == generation && !s.stopped_reported
+                            })
+                            .unwrap_or(false);
+                        if current {
+                            next_candidate_index(
+                                http_code,
+                                player.stream_candidate_index,
+                                player.stream_candidates.len(),
+                            )
+                            .map(|next| {
+                                let failed_kind = player
+                                    .stream_candidates
+                                    .get(player.stream_candidate_index)
+                                    .map(|c| c.kind.clone())
+                                    .unwrap_or_default();
+                                player.stream_candidate_index = next;
+                                let candidate =
+                                    player.stream_candidates[next].clone();
+                                if let Some(session) = player.session.as_mut() {
+                                    session.play_method =
+                                        candidate.play_method.clone();
+                                }
+                                let resume_sec = player
+                                    .state
+                                    .position_sec
+                                    .max(player.stream_start_sec);
+                                (
+                                    failed_kind,
+                                    candidate,
+                                    next,
+                                    player.stream_candidates.len(),
+                                    resume_sec,
+                                )
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((failed_kind, candidate, next, total, resume_sec)) =
+                        retry
+                    {
+                        util::log(&format!(
+                            "[mpv] 形态 {failed_kind} 打开失败 HTTP {}（end-file error: {}），换下一种形态 {} ({}/{}) loadfile start={:.1}s 流={}",
+                            http_code.unwrap_or(0),
+                            util::redact_text(&file_error),
+                            candidate.kind,
+                            next + 1,
+                            total,
+                            resume_sec,
+                            util::redact_url(&candidate.url)
+                        ));
+                        match send_command(
+                            &state,
+                            loadfile_command(&candidate.url, resume_sec),
+                        ) {
+                            Ok(()) => continue,
+                            Err(e) => {
+                                util::log(&format!(
+                                    "[mpv] 换形态 {} loadfile 发送失败: {e}",
+                                    candidate.kind
+                                ));
+                            }
+                        }
+                    } else {
+                        let (tried, total) = {
+                            let player = state.player.lock().unwrap();
+                            (
+                                player.stream_candidate_index + 1,
+                                player.stream_candidates.len(),
+                            )
+                        };
+                        util::log(&format!(
+                            "[mpv] end-file error: {}（HTTP {:?}，候选已试 {}/{}，不再重试）",
+                            util::redact_text(&file_error),
+                            http_code,
+                            tried.min(total.max(1)),
+                            total
+                        ));
+                    }
+                    let _ = app.emit(
+                        "player-error",
+                        json!({ "message": "播放失败：服务器流打开出错，请重试或换一集" }),
+                    );
+                    let state2 = state.clone();
+                    std::thread::spawn(move || {
+                        finalize_session(&state2, None, Some(generation), None, false);
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 管道关闭：mpv 已退出。若会话还在且不是自然播完/手动停止，视为异常退出。
+    if !ended_naturally {
+        let still_current = {
+            let player = state.player.lock().unwrap();
+            player
+                .session
+                .as_ref()
+                .map(|s| s.generation == generation && !s.stopped_reported)
+                .unwrap_or(false)
+        };
+        if still_current {
+            let _ = app.emit(
+                "player-error",
+                json!({ "message": "mpv 进程已退出" }),
+            );
+            finalize_session(&state, Some(&app), Some(generation), None, false);
+        }
+    }
+}
+
+/// cache-speed / demuxer-cache-duration 属性值 -> 非负 f64（纯逻辑，可单测）。
+/// mpv 无缓存/未加载时给 null（property unavailable），归 0 而不是保留旧值，
+/// 前端速率显示不挂着一个早已过期的数字。
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn nonneg_f64(data: &Value) -> f64 {
+    data.as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// aid/sid 属性值：数字 / "no" / false / 数字字符串 -> i64（-1 表示无/关）
+#[cfg(windows)]
+fn parse_track_id(data: &Value) -> i64 {
+    if let Some(n) = data.as_i64() {
+        return n;
+    }
+    if let Some(f) = data.as_f64() {
+        return f as i64;
+    }
+    if let Some(s) = data.as_str() {
+        return s.parse::<i64>().unwrap_or(-1);
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Win32 子窗口查找与定位
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win {
+    use super::{physical_rect, VideoRect};
+    use std::ffi::c_void;
+
+    // Raw Win32 FFI instead of the `windows` crate: Tauri already pulls a
+    // different windows-core version, and mixing two HWND types breaks the
+    // build. These few functions are stable C ABI.
+    type Hwnd = *mut c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+    type EnumProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumChildWindows(parent: Hwnd, proc: Option<EnumProc>, lparam: isize) -> i32;
+        fn GetClassNameW(hwnd: Hwnd, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    const HWND_TOP: Hwnd = std::ptr::null_mut();
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    struct ChildInfo { hwnd: isize, class_name: String, area: i64, visible: bool }
+
+    unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+        let children = &mut *(lparam as *mut Vec<ChildInfo>);
+        let mut buf = [0u16; 256];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let class_name = if len > 0 { String::from_utf16_lossy(&buf[..len as usize]) } else { String::new() };
+        let mut rect = Rect::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let area = (rect.right - rect.left) as i64 * (rect.bottom - rect.top) as i64;
+        children.push(ChildInfo { hwnd: hwnd as isize, class_name, area, visible: IsWindowVisible(hwnd) != 0 });
+        1
+    }
+
+    pub fn find_mpv_child(main_hwnd: isize) -> Option<isize> {
+        let mut children: Vec<ChildInfo> = Vec::new();
+        unsafe { let _ = EnumChildWindows(main_hwnd as Hwnd, Some(enum_proc), &mut children as *mut Vec<ChildInfo> as isize); }
+        // 诊断：子窗口清单只记一次进 yiemby.log（set_video_rect 会反复
+        // 调用本函数，每次都记会把日志刷爆）。
+        static LOGGED_CHILDREN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_CHILDREN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            for c in &children {
+                crate::util::log(&format!(
+                    "[mpv] child hwnd={:#x} class={:?} area={} visible={}",
+                    c.hwnd, c.class_name, c.area, c.visible
+                ));
+            }
+        }
+        if let Some(mpv) = children.iter().find(|c| c.class_name.to_ascii_lowercase().contains("mpv")) {
+            return Some(mpv.hwnd);
+        }
+        children.iter().filter(|c| c.visible && c.area > 0)
+            .filter(|c| { let class = c.class_name.to_ascii_lowercase();
+                !class.contains("chrome") && !class.contains("webview") && !class.contains("intermediate") })
+            .max_by_key(|c| c.area).map(|c| c.hwnd)
+    }
+
+    /// 主窗口 DPI -> scale（144/96=1.5）；查不到（返回 0）给 None。
+    pub fn dpi_scale(main_hwnd: isize) -> Option<f64> {
+        let dpi = unsafe { GetDpiForWindow(main_hwnd as Hwnd) };
+        if dpi == 0 { None } else { Some(dpi as f64 / 96.0) }
+    }
+
+    /// 主窗口客户区物理尺寸（日志对账用：physical rect 应落在客户区内）。
+    pub fn client_size(main_hwnd: isize) -> Option<(i32, i32)> {
+        let mut rect = Rect::default();
+        let ok = unsafe { GetClientRect(main_hwnd as Hwnd, &mut rect) };
+        if ok == 0 { None } else { Some((rect.right - rect.left, rect.bottom - rect.top)) }
+    }
+
+    pub fn apply_rect(mpv_hwnd: isize, rect: VideoRect, scale_factor: f64) {
+        let (x, y, width, height) = physical_rect(rect, scale_factor);
+        unsafe { let _ = SetWindowPos(mpv_hwnd as Hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn sample_args(mode: LaunchMode) -> Vec<String> {
+        build_mpv_args(&MpvArgsInput {
+            mode,
+            main_hwnd: 12345,
+            pipe_path: r"\\.\pipe\nep-emby-mpv-1-abcdef",
+            cache_dir: Some(Path::new(r"C:\Users\Simon\AppData\Local\cache\mpv-cache")),
+            log_file: Some(Path::new(r"C:\Users\Simon\AppData\Roaming\lol.1e.nepemby\mpv.log")),
+            cache_mb: 1024,
+            title: "测试 影片",
+            start_sec: 0.0,
+            glsl_shaders_arg: "",
+            url: "https://video.1e.lol/Videos/1/stream.mkv?api_key=SECRET",
+            proxy: None,
+        })
+    }
+
+    #[test]
+    fn launch_plan_order_and_zero_hwnd() {
+        assert_eq!(
+            launch_plan(999),
+            vec![
+                LaunchMode::EmbeddedGpuNext,
+                LaunchMode::StandaloneGpuNext,
+                LaunchMode::StandaloneGpu
+            ]
+        );
+        // HWND 无效跳过嵌入
+        assert_eq!(
+            launch_plan(0),
+            vec![LaunchMode::StandaloneGpuNext, LaunchMode::StandaloneGpu]
+        );
+    }
+
+    #[test]
+    fn pipe_name_random_suffix() {
+        let a = pipe_name(4242, "aaaaaa");
+        let b = pipe_name(4242, "bbbbbb");
+        assert_ne!(a, b);
+        assert!(a.starts_with(r"\\.\pipe\nep-emby-mpv-4242-"));
+    }
+
+    #[test]
+    fn embedded_args_have_wid_gpu_next_log_and_no_config() {
+        let args = sample_args(LaunchMode::EmbeddedGpuNext);
+        assert!(args.contains(&"--wid=12345".to_string()));
+        assert!(args.contains(&"--vo=gpu-next".to_string()));
+        assert!(args.contains(&"--no-config".to_string()));
+        assert!(args.iter().any(|a| a.starts_with("--log-file=") && a.ends_with("mpv.log")));
+        assert!(args.iter().any(|a| a.starts_with("--demuxer-cache-dir=")));
+        // --cache-dir 是 mpv 已移除的旧选项名，传了参数解析秒退（0.2.2 根因）
+        assert!(!args.iter().any(|a| a.starts_with("--cache-dir=")));
+        assert!(args.contains(&"--idle=yes".to_string()));
+        assert!(args.contains(&"--keep-open=yes".to_string()));
+        // --terminal=no 会吞参数解析错误，禁止加
+        assert!(!args.iter().any(|a| a.starts_with("--terminal")));
+        assert!(args.contains(&"--osc=no".to_string()));
+        // 嵌入必加 keepaspect-window=no：不加 mpv 按视频比例自己 resize
+        // 子窗口，与 SetWindowPos 的 rect 打架，视频被推上去（0.4.0 修）
+        assert!(args.contains(&"--keepaspect-window=no".to_string()));
+        // 空着色器不传该参数
+        assert!(!args.iter().any(|a| a.starts_with("--glsl-shaders")));
+        // idle 架构：URL/start 不走命令行，IPC loadfile 传入
+        assert!(!args.iter().any(|a| a.contains("api_key")));
+        assert!(!args.iter().any(|a| a.starts_with("--start")));
+    }
+
+    #[test]
+    fn standalone_args_drop_wid_and_gpu_fallback_vo() {
+        let args = sample_args(LaunchMode::StandaloneGpuNext);
+        assert!(!args.iter().any(|a| a.starts_with("--wid")));
+        assert!(args.contains(&"--vo=gpu-next".to_string()));
+        assert!(args.contains(&"--osc=yes".to_string()));
+        // 独立窗口不加 keepaspect-window=no，窗口跟随视频比例
+        assert!(!args.iter().any(|a| a.starts_with("--keepaspect-window")));
+        let args = sample_args(LaunchMode::StandaloneGpu);
+        assert!(!args.iter().any(|a| a.starts_with("--wid")));
+        assert!(args.contains(&"--vo=gpu".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--keepaspect-window")));
+    }
+
+    #[test]
+    fn rect_changed_only_on_real_change() {
+        let rect = VideoRect { x: 0.0, y: 64.0, width: 1280.0, height: 656.0 };
+        // 首次上报算变化（要记日志）
+        assert!(rect_changed(None, 1.0, rect, 1.0));
+        // 同值重复上报不算（防刷屏）
+        assert!(!rect_changed(Some(rect), 1.25, rect, 1.25));
+        // 亚像素抖动不算
+        let jitter = VideoRect { y: 64.3, ..rect };
+        assert!(!rect_changed(Some(rect), 1.0, jitter, 1.0));
+        // y 实质移动（视频被推上去类问题）算
+        let moved = VideoRect { y: 0.0, ..rect };
+        assert!(rect_changed(Some(rect), 1.0, moved, 1.0));
+        // scale 变化（拖到不同 DPI 显示器）算
+        assert!(rect_changed(Some(rect), 1.0, rect, 1.5));
+    }
+
+    #[test]
+    fn physical_rect_three_dpi_scales() {
+        // 播放页典型 rect：顶部 64 CSS px 控件区下方的视频区
+        let rect = VideoRect { x: 0.0, y: 64.0, width: 1280.0, height: 656.0 };
+        // 100%（DPI 96）
+        assert_eq!(physical_rect(rect, 1.0), (0, 64, 1280, 656));
+        // 125%（DPI 120）
+        assert_eq!(physical_rect(rect, 1.25), (0, 80, 1600, 820));
+        // 150%（DPI 144，真机 Intel UHD 实测档位）
+        assert_eq!(physical_rect(rect, 1.5), (0, 96, 1920, 984));
+        // 分数坐标四舍五入；宽高至少 1px；非法 scale 按 1
+        let frac = VideoRect { x: 10.4, y: 10.6, width: 0.2, height: 100.0 };
+        assert_eq!(physical_rect(frac, 1.0), (10, 11, 1, 100));
+        assert_eq!(physical_rect(rect, 0.0), (0, 64, 1280, 656));
+        assert_eq!(physical_rect(rect, f64::NAN), (0, 64, 1280, 656));
+    }
+
+    #[test]
+    fn resolve_scale_dpi_fallback() {
+        // reported 低报（150% 屏报 1.0）-> 信 DPI，修视频被推上去
+        assert_eq!(resolve_scale(1.0, Some(1.5)), 1.5);
+        // 两者一致
+        assert_eq!(resolve_scale(1.5, Some(1.5)), 1.5);
+        // reported 更高不被 DPI 查询滞后拉低
+        assert_eq!(resolve_scale(2.0, Some(1.5)), 2.0);
+        // 无 DPI 校验（非 Windows/查不到）信 reported
+        assert_eq!(resolve_scale(1.25, None), 1.25);
+        // reported 非法靠 DPI 兜底；都非法回 1
+        assert_eq!(resolve_scale(0.0, Some(1.25)), 1.25);
+        assert_eq!(resolve_scale(f64::NAN, Some(1.5)), 1.5);
+        assert_eq!(resolve_scale(0.0, None), 1.0);
+    }
+
+    #[test]
+    fn mpv_status_line_filter() {
+        // 真机 yiemby.log 实测状态行
+        assert!(is_mpv_status_line(
+            "AV: 00:46:23 / 01:29:50 (52%) A-V:  0.000 Cache: 829s/910MB"
+        ));
+        assert!(is_mpv_status_line("AV: 00:01:00 / 00:24:00 (4%) (Paused)"));
+        assert!(is_mpv_status_line("Cache: 0.7s/1MB"));
+        assert!(is_mpv_status_line("A-V: -0.000"));
+        assert!(is_mpv_status_line("  AV: 00:00:01 / 00:24:00"));
+        // 错误/信息行保留
+        assert!(!is_mpv_status_line("[curl] HTTP error 404"));
+        assert!(!is_mpv_status_line("Failed to open https://x/stream.mkv."));
+        assert!(!is_mpv_status_line("[ffmpeg] HTTP/1.1 403 Forbidden"));
+        assert!(!is_mpv_status_line("AV sync error: something"));
+        assert!(!is_mpv_status_line(""));
+    }
+
+    #[test]
+    fn nonneg_f64_cache_props() {
+        assert_eq!(nonneg_f64(&json!(1234567.0)), 1234567.0);
+        assert_eq!(nonneg_f64(&json!(42)), 42.0);
+        // mpv property unavailable 给 null -> 0，不保留旧速率
+        assert_eq!(nonneg_f64(&Value::Null), 0.0);
+        assert_eq!(nonneg_f64(&json!(-5.0)), 0.0);
+        assert_eq!(nonneg_f64(&json!("fast")), 0.0);
+    }
+
+    #[test]
+    fn loadfile_command_start_option() {
+        let c = loadfile_command("https://x/stream.mkv", 2783.0);
+        assert_eq!(c[0], "loadfile");
+        assert_eq!(c[4], "start=2783.000");
+        let c = loadfile_command("https://x/stream.mkv", 0.0);
+        assert_eq!(c.as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn args_log_redacts_api_key() {
+        let line = format_args_for_log(&sample_args(LaunchMode::EmbeddedGpuNext));
+        assert!(!line.contains("SECRET"), "{line}");
+        assert!(!line.contains("api_key"));
+        assert!(line.contains("--wid=12345"));
+    }
+
+    #[test]
+    fn filter_shader_paths_drops_missing() {
+        let arg = r"C:\shaders\a.glsl;C:\shaders\missing.glsl;C:\shaders\b.glsl";
+        let kept = filter_shader_paths(arg, ';', |p| !p.contains("missing"));
+        assert_eq!(kept, r"C:\shaders\a.glsl;C:\shaders\b.glsl");
+        assert_eq!(filter_shader_paths("", ';', |_| true), "");
+        assert_eq!(filter_shader_paths(r"C:\x.glsl", ';', |_| false), "");
+    }
+    #[test]
+    fn http_error_code_from_mpv_stderr() {
+        // 真机实测形态
+        assert_eq!(http_error_code("[curl] HTTP error 404"), Some(404));
+        assert_eq!(http_error_code("HTTP error 403 Forbidden"), Some(403));
+        assert_eq!(http_error_code("Server returned 404 Not Found"), Some(404));
+        assert_eq!(http_error_code("[ffmpeg] HTTP/1.1 403 Forbidden"), Some(403));
+        // 非 HTTP 语境不误报：URL 路径带 404、普通错误
+        assert_eq!(
+            http_error_code("Failed to open https://x.example.com/404/movie.mkv."),
+            None
+        );
+        assert_eq!(http_error_code("loading failed"), None);
+        assert_eq!(http_error_code("HTTP error 500"), None);
+        assert_eq!(http_error_code(""), None);
+    }
+
+    #[test]
+    fn next_candidate_only_on_403_404_and_bounded() {
+        assert_eq!(next_candidate_index(Some(404), 0, 3), Some(1));
+        assert_eq!(next_candidate_index(Some(403), 1, 3), Some(2));
+        // 全部试完不再重试
+        assert_eq!(next_candidate_index(Some(404), 2, 3), None);
+        assert_eq!(next_candidate_index(Some(404), 0, 1), None);
+        // 非 403/404 不换形态
+        assert_eq!(next_candidate_index(Some(500), 0, 3), None);
+        assert_eq!(next_candidate_index(None, 0, 3), None);
+    }
+}

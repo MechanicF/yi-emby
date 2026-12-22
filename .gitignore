@@ -1,0 +1,30 @@
+# build outputs
+dist/
+target/
+frontend/dist/
+frontend/node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# release packages
+*.exe
+*.zip
+*.msi
+
+# bundled binaries (see THIRD-PARTY.md / resources README)
+src-tauri/resources/mpv/*.exe
+src-tauri/resources/mpv/*.dll
+src-tauri/resources/mpv/*.com
+frontend/src/assets/fonts/*.woff2
+src-tauri/icons/*.png
+src-tauri/icons/*.ico
+src-tauri/icons/*.icns
+
+# local config / logs / secrets
+config.json
+*.log
+.env
+.env.*
+*.key
+*.pem
+credentials*

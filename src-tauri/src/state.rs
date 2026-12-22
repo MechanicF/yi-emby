@@ -1,0 +1,185 @@
+//! 全局状态。所有字段都是 Arc / 可克隆句柄，方便 mpv IPC 读线程、
+//! 进度上报线程、下一集预取线程共享同一份状态。
+
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use crate::config::{Config, StoredServer};
+use crate::emby::StreamCandidate;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Mutex<Config>>,
+    pub config_path: PathBuf,
+    /// app 数据目录（config.json / yiemby.log / mpv.log 所在）
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    /// Tauri resource 目录（打包后含 mpv/ 与 shaders/）；开发期可能为空
+    pub resource_dir: Option<PathBuf>,
+    pub player: Arc<Mutex<PlayerShared>>,
+    /// 下一集 PlaybackInfo 预取缓存（简单实现：只缓存最近一集）
+    pub next_cache: Arc<Mutex<Option<CachedPlayback>>>,
+    /// mpv --wid 嵌入退出时会向父窗口发 WM_CLOSE（0.5.1 真机 bug：
+    /// 关播放页整应用退出）。手动停播/自然结束时把此时间设为 now+2s，
+    /// 窗口 CloseRequested 落在此窗口内且非用户真关窗时拦截。
+    pub suppress_close_until: Arc<Mutex<Option<std::time::Instant>>>,
+    /// 用户真点了窗口关闭（CloseRequested 已放行）：此后 mpv 的
+    /// WM_CLOSE 不再拦截，避免把真关窗吞掉。
+    pub closing: Arc<Mutex<bool>>,
+}
+
+impl AppState {
+    pub fn save_config(&self) {
+        let cfg = self.config.lock().unwrap();
+        if let Err(e) = cfg.save(&self.config_path) {
+            eprintln!("[config] 保存失败: {e}");
+        }
+    }
+
+    pub fn active_server(&self) -> Result<StoredServer, String> {
+        self.config
+            .lock()
+            .unwrap()
+            .active_server()
+            .ok_or_else(|| "尚未添加或选择服务器，请先添加 Emby 服务器".to_string())
+    }
+
+    pub fn device_id(&self) -> String {
+        self.config.lock().unwrap().device_id.clone()
+    }
+}
+
+/// 前端上报的视频区域（CSS px，相对 WebView 客户区左上角）
+#[derive(Debug, Clone, Copy)]
+pub struct VideoRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// 一次播放会话的上下文（进度上报 / DuckLog / 结束处理共用）
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub generation: u64,
+    pub item_id: String,
+    pub title: String,
+    /// 播放当时所用服务器的快照（中途切换服务器也不影响上报）
+    pub server: StoredServer,
+    pub media_source_id: Option<String>,
+    pub play_session_id: Option<String>,
+    /// "DirectPlay" | "DirectStream" | "Transcode"
+    pub play_method: String,
+    pub duration_sec: f64,
+    pub is_episode: bool,
+    /// movie 为影片 tmdb id；episode 为剧集（show）的 tmdb id
+    pub tmdb_id: Option<i64>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    /// 已上报 Stopped，避免自然结束与手动停止重复上报
+    pub stopped_reported: bool,
+}
+
+/// player-state 事件载荷（契约形状）
+#[derive(Debug, Clone, Serialize)]
+pub struct PlayerStateEvent {
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub paused: bool,
+    pub volume: f64,
+    pub speed: f64,
+    pub audio_track: i64,
+    pub subtitle_track: i64,
+    pub buffering: bool,
+    /// mpv file-loaded 已到达（0.5.1：前端据此排队加载期操作）
+    pub loaded: bool,
+    /// 实时下载速率（字节/秒，mpv cache-speed；0.4.0，前端自行格式化 MB/s）
+    pub cache_speed_bps: f64,
+    /// 已缓冲时长（秒，mpv demuxer-cache-duration；0.4.0）
+    pub buffer_sec: f64,
+}
+
+impl Default for PlayerStateEvent {
+    fn default() -> Self {
+        Self {
+            position_sec: 0.0,
+            duration_sec: 0.0,
+            paused: false,
+            volume: 100.0,
+            speed: 1.0,
+            audio_track: -1,
+            subtitle_track: -1,
+            buffering: false,
+            loaded: false,
+            cache_speed_bps: 0.0,
+            buffer_sec: 0.0,
+        }
+    }
+}
+
+pub struct PlayerShared {
+    pub session: Option<SessionInfo>,
+    pub state: PlayerStateEvent,
+    /// mpv JSON IPC 写端（命名管道的克隆句柄）；非 Windows / 未播放时为 None
+    pub ipc_writer: Option<std::fs::File>,
+    pub child: Option<std::process::Child>,
+    /// mpv 子窗口 HWND（以 isize 存，避免跨平台类型问题）；仅 Windows 有值
+    pub mpv_hwnd: Option<isize>,
+    /// 主窗口 HWND（mpv --wid 的父窗口）；仅 Windows 有值
+    pub main_hwnd: Option<isize>,
+    pub last_rect: Option<VideoRect>,
+    /// 最近一次 set_video_rect 时的窗口 scale factor（CSS px -> 物理 px）
+    pub last_scale: f64,
+    /// 每次 play 自增，旧线程靠它判断自己是否已过期
+    pub generation: u64,
+    /// 当前 Anime4K 档位（"off"|"fast"|"hq"），热切换与日志用
+    pub anime4k_mode: String,
+    /// 当前源视频宽度（Anime4K 分辨率适配与热切换重算链用）
+    pub video_width: i64,
+    /// mpv 是否降级为独立窗口播放（嵌入失败时）：true 时不做子窗口定位，
+    /// set_video_rect 直接跳过，避免把独立窗口拽到主窗口坐标上。
+    pub standalone: bool,
+    /// 播放 URL 候选链（0.2.3）：DirectStreamUrl > TranscodingUrl >
+    /// Path > 自拼。当前形态打开失败（stderr HTTP 404/403）时按序换下一种。
+    pub stream_candidates: Vec<StreamCandidate>,
+    /// 当前正在试的候选下标（只增不减，保证不重复、不无限重试）
+    pub stream_candidate_index: usize,
+    /// 本次播放的起始位置秒（换形态重试时保持 start）
+    pub stream_start_sec: f64,
+    /// 最近一次 mpv stderr 里的 HTTP 404/403：(generation, 状态码, 时刻)。
+    /// end-file error 时靠它决定是否换候选形态；消费后即清。
+    pub last_http_error: Option<(u64, u16, std::time::Instant)>,
+}
+
+impl Default for PlayerShared {
+    fn default() -> Self {
+        Self {
+            session: None,
+            state: PlayerStateEvent::default(),
+            ipc_writer: None,
+            child: None,
+            mpv_hwnd: None,
+            main_hwnd: None,
+            last_rect: None,
+            last_scale: 1.0,
+            generation: 0,
+            anime4k_mode: "off".to_string(),
+            video_width: 0,
+            standalone: false,
+            stream_candidates: Vec::new(),
+            stream_candidate_index: 0,
+            stream_start_sec: 0.0,
+            last_http_error: None,
+        }
+    }
+}
+
+/// 下一集预取缓存：PlaybackInfo 原始响应 + 抓取时间。
+/// 注意 PlaySessionId 可能有时效，缓存超过 10 分钟不用（见 commands::play）。
+pub struct CachedPlayback {
+    pub item_id: String,
+    pub playback_info: serde_json::Value,
+    pub fetched_at: i64,
+}
