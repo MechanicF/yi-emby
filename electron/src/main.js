@@ -19,7 +19,7 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
-const { app, BrowserWindow, ipcMain, screen, session, shell } = require('electron')
+const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker } = require('electron')
 const { SidecarClient } = require('./sidecar')
 const { loadWindowState, trackWindowState } = require('./window-state')
 
@@ -64,8 +64,8 @@ function frontendIndexHtml() {
 
 function windowIcon() {
   const candidates = [
-    path.join(__dirname, '..', '..', 'src-tauri', 'icons', 'icon.ico'),
     path.join(__dirname, '..', 'build', 'icon.ico'),
+    path.join(__dirname, '..', '..', 'src-tauri', 'icons', 'icon.ico'),
   ]
   return candidates.find((p) => fs.existsSync(p))
 }
@@ -155,6 +155,8 @@ function createSidecar(win) {
 
 // ---------------------------------------------------------------- window
 
+crashReporter.start({ uploadToServer: false, compress: true })
+let powerBlockerId = null
 function createWindow() {
   const state = loadWindowState(app.getPath('userData'), screen)
   const win = new BrowserWindow({
@@ -194,6 +196,13 @@ function createWindow() {
   })
 
   // External links open in the system browser, never in-app.
+  for (const [key, action] of [['MediaPlayPause','toggle'],['MediaNextTrack','next'],['MediaPreviousTrack','prev']]) {
+    try { globalShortcut.register(key, () => sendEvent('media-key', { action })) } catch {}
+  }
+  win.webContents.on('before-input-event', (event, input) => {
+    // mpv 子窗口抢焦点时 DOM 收不到 Esc，主进程转发返回意图
+    if (input.type === 'keyDown' && input.key === 'Escape') sendEvent('player-escape', {})
+  })
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url)
     return { action: 'deny' }
