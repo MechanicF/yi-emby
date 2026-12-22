@@ -67,6 +67,8 @@ async function openResult(group, item) {
     try {
       await api.setActiveServer(sid)
       store.servers = store.servers.map((s) => ({ ...s, active: s.id === sid }))
+      store.views = []; store.resumeCount = null; store.favoritesCount = null
+      store.homeEpoch++; store.homeCache = null
       toast(`已切换到 ${group.server.server_name || group.server.name}`)
     } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
   }

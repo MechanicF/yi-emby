@@ -505,8 +505,8 @@ pub async fn tmdb_trending(state: State<'_, AppState>) -> Result<Vec<TmdbItemDto
                     name,
                     year: date.get(0..4).and_then(|y| y.parse().ok()),
                     overview: r.get("overview").and_then(|x| x.as_str()).map(|x| x.to_string()),
-                    poster_url: r.get("poster_path").and_then(|x| x.as_str()).map(|x| format!("https://image.tmdb.org/t/p/w500{x}")),
-                    backdrop_url: r.get("backdrop_path").and_then(|x| x.as_str()).map(|x| format!("https://image.tmdb.org/t/p/w1280{x}")),
+                    poster_url: r.get("poster_path").and_then(|x| x.as_str()).map(|x| crate::imgproxy::rewrite(&format!("https://image.tmdb.org/t/p/w500{x}"))),
+                    backdrop_url: r.get("backdrop_path").and_then(|x| x.as_str()).map(|x| crate::imgproxy::rewrite(&format!("https://image.tmdb.org/t/p/w1280{x}"))),
                     rating: r.get("vote_average").and_then(|x| x.as_f64()),
                     media_type: r.get("media_type").and_then(|x| x.as_str()).unwrap_or("movie").to_string(),
                 });
@@ -613,6 +613,17 @@ pub async fn cache_stats(state: State<'_, AppState>) -> Result<CacheStatsDto, St
     }).await
 }
 
+/// 缓存目录安全校验（全量 DS P1/P2）：拒绝根/过浅/系统/用户文档等目录。
+pub fn ensure_safe_cache_dir(dir: &std::path::Path) -> Result<(), String> {
+    let comps = dir.components().count();
+    let lower = dir.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let bad = ["\\windows", "\\program files", "\\users\\public", "\\documents", "\\desktop", "\\downloads", "\\pictures", "\\music", "\\videos"];
+    if comps < 3 || lower.ends_with(":\\") || bad.iter().any(|b| lower.contains(b) && !lower.contains("cache")) {
+        return Err("缓存目录不安全，已拒绝清理".to_string());
+    }
+    Ok(())
+}
+
 /// 手动清理某类缓存（metadata 只清日志，不动 config.json）。
 #[tauri::command]
 pub async fn clear_cache(state: State<'_, AppState>, kind: String) -> Result<u64, String> {
@@ -620,14 +631,7 @@ pub async fn clear_cache(state: State<'_, AppState>, kind: String) -> Result<u64
     blocking(move || {
         let dir = cache_dirs(&st).into_iter().find(|(n, _)| *n == kind)
             .map(|(_, p)| p).ok_or_else(|| "未知缓存类型".to_string())?;
-        // DS P1：自定义目录防误删——拒绝根目录/过浅路径/系统目录
-        {
-            let comps = dir.components().count();
-            let lower = dir.to_string_lossy().to_ascii_lowercase();
-            if comps < 3 || lower.contains("\\windows") || lower.ends_with(":\\") {
-                return Err("缓存目录不安全，已拒绝清理".to_string());
-            }
-        }
+        ensure_safe_cache_dir(&dir)?;
         let before = dir_bytes(&dir);
         if kind == "metadata" {
             for name in ["yiemby.log", "mpv.log"] {
@@ -832,6 +836,9 @@ pub async fn play(
         let resolved =
             client.resolve_stream(&item_id, &info, media_source_id.as_deref())?;
         let candidates = resolved.candidates;
+        if candidates.is_empty() {
+            return Err("无法解析任何可播放的媒体流".to_string());
+        }
         let play_method = candidates[0].play_method.clone();
         let chosen_ms_id = resolved.media_source_id;
         let mut duration_sec = resolved.duration_sec;
@@ -1243,9 +1250,13 @@ pub async fn stop_player(
         let keep = st.config.lock().unwrap().settings.play_cache_keep;
         if !keep {
             if let Some((_, dir)) = cache_dirs(&st).into_iter().find(|(n, _)| *n == "play") {
+                if ensure_safe_cache_dir(&dir).is_err() {
+                    crate::util::log("[cache] 播放缓存目录不安全，跳过停播清理");
+                } else {
                 let _ = std::fs::remove_dir_all(&dir);
                 let _ = std::fs::create_dir_all(&dir);
                 crate::util::log("[cache] 停播后已清理播放缓存（保留开关关）");
+                }
             }
         }
         Ok(())
@@ -1362,6 +1373,7 @@ pub fn set_settings(
         let cfg = state.config.lock().unwrap();
         util::set_current_proxy(cfg.effective_proxy());
         util::set_ignore_ssl(cfg.settings.ignore_ssl);
+        crate::imgproxy::set_limits(cfg.settings.image_cache_mb, cfg.settings.image_cache_refresh_days);
     }
     // 同步原生标题栏主题（与前端 UI 主题一致）；失败不拦保存，
     // 下次启动 lib.rs 会按 config 再 set 一次。
@@ -1451,7 +1463,7 @@ pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 dm.1e.lol，
+// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认内置地址，
 // 已探活无 token）。匹配与解析都是纯逻辑可单测；网络走 spawn_blocking，
 // 超时 15s，错误给人话、细节脱敏进日志。
 // danmu_enabled 开关由前端决定调不调命令，后端不拦截。
@@ -1619,7 +1631,7 @@ fn title_match_score(query: &str, candidate: &str) -> f64 {
     60.0 * (2.0 * hits as f64 / (qb.len() + cb.len()) as f64)
 }
 
-/// 从集标题里抠集号（纯逻辑，可单测）。dm.1e.lol 实测标题形态：
+/// 从集标题里抠集号（纯逻辑，可单测）。弹幕服务实测标题形态：
 /// 「【bilibili1】 第1话 冒险的结束」「【qq】 第1季[普通话版] 第12话」
 /// 「【migu】 《葬送的芙莉莲》01冒险的结束」「【qq】 铃芽之旅（原声版）」。
 /// 优先级：第N话/集/回（取最后一个）> EPn > 最后一个 <=999 的数字串
@@ -2002,7 +2014,7 @@ mod danmu_tests {
         assert_eq!(episode_number_from_title("EP03 开始"), Some(3));
         assert_eq!(episode_number_from_title("剧场版"), None);
         assert_eq!(episode_number_from_title(""), None);
-        // dm.1e.lol 实测标题形态（2026-12-22 探活）
+        // 弹幕服务实测标题形态（2026-12-22 探活）
         assert_eq!(
             episode_number_from_title("【bilibili1】 第1话 冒险的结束"),
             Some(1)

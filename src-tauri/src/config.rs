@@ -178,7 +178,7 @@ pub struct StoredSettings {
     /// 弹幕开关（0.4.0，旧配置缺省开）。
     #[serde(default = "default_danmu_enabled")]
     pub danmu_enabled: bool,
-    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 dm.1e.lol）。
+    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省内置地址）。
     /// 空串 = 用户清空，danmu 命令报错提示，不自动恢复默认。
     #[serde(default = "default_danmu_api_url")]
     pub danmu_api_url: String,

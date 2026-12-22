@@ -51,6 +51,7 @@ export function navigate(name, params = {}, { replace = false } = {}) {
   }
   store.direction = 'forward'
   store.route = { name, params }
+  document.querySelector('.main')?.scrollTo(0, 0)
   window.scrollTo(0, 0)
 }
 

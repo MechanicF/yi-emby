@@ -1,0 +1,332 @@
+'use strict'
+
+// 壹Emby Electron main process.
+//
+//   renderer (frontend/dist, Vue) -- window.yiemby (preload.js)
+//     -> IPC 'yiemby:invoke' -> SidecarClient (sidecar.js)
+//     -> Rust sidecar child process, JSON Lines on stdin/stdout
+//
+// Env knobs (development):
+//   YIEMBY_DEV_SERVER_URL   e.g. http://127.0.0.1:5173  (Vite dev server;
+//                           also honoured: VITE_DEV_SERVER_URL,
+//                           ELECTRON_RENDERER_URL)
+//   YIEMBY_FRONTEND_DIST    dir containing index.html (overrides lookup)
+//   YIEMBY_SIDECAR_PATH     path to yiemby-sidecar.exe
+//                           (default: <resources>/yiemby-sidecar.exe,
+//                            dev: electron/resources/yiemby-sidecar.exe)
+//   YIEMBY_SIDECAR_ARGS     JSON array of extra sidecar CLI args
+//   YIEMBY_SIDECAR_TIMEOUT_MS  per-invoke timeout, 0/unset = none
+
+const path = require('node:path')
+const fs = require('node:fs')
+const { app, BrowserWindow, ipcMain, screen, session, shell } = require('electron')
+const { SidecarClient } = require('./sidecar')
+const { loadWindowState, trackWindowState } = require('./window-state')
+
+const APP_NAME = '壹Emby'
+const isDev = !app.isPackaged
+
+// ---------------------------------------------------------------- paths
+
+/** Dir that holds sidecar/mpv/shaders/mpv-scripts at runtime. */
+function resourcesDir() {
+  // Packaged: electron-builder extraResources land in process.resourcesPath.
+  // Dev: electron/resources/ (sidecar exe dropped there by hand / build).
+  return app.isPackaged ? process.resourcesPath : path.join(__dirname, '..', 'resources')
+}
+
+function sidecarPath() {
+  if (process.env.YIEMBY_SIDECAR_PATH) return path.resolve(process.env.YIEMBY_SIDECAR_PATH)
+  const exe = process.platform === 'win32' ? 'yiemby-sidecar.exe' : 'yiemby-sidecar'
+  return path.join(resourcesDir(), exe)
+}
+
+function devServerUrl() {
+  return (
+    process.env.YIEMBY_DEV_SERVER_URL ||
+    process.env.VITE_DEV_SERVER_URL ||
+    process.env.ELECTRON_RENDERER_URL ||
+    null
+  )
+}
+
+function frontendIndexHtml() {
+  const candidates = []
+  if (process.env.YIEMBY_FRONTEND_DIST) {
+    candidates.push(path.join(path.resolve(process.env.YIEMBY_FRONTEND_DIST), 'index.html'))
+  }
+  // Packaged: package.json "files" maps ../frontend/dist -> frontend/dist
+  // inside the asar, i.e. next to src/. Dev: ../../frontend/dist.
+  candidates.push(path.join(__dirname, '..', 'frontend', 'dist', 'index.html'))
+  candidates.push(path.join(__dirname, '..', '..', 'frontend', 'dist', 'index.html'))
+  return candidates.find((p) => fs.existsSync(p)) || candidates[candidates.length - 1]
+}
+
+function windowIcon() {
+  const candidates = [
+    path.join(__dirname, '..', '..', 'src-tauri', 'icons', 'icon.ico'),
+    path.join(__dirname, '..', 'build', 'icon.ico'),
+  ]
+  return candidates.find((p) => fs.existsSync(p))
+}
+
+// ---------------------------------------------------------------- state
+
+let mainWindow = null
+let sidecar = null
+let quitting = false
+
+function sendEvent(event, payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('yiemby:event', { event, payload })
+  }
+}
+
+function nativeHandleString(win) {
+  try {
+    const buf = win.getNativeWindowHandle() // HWND on Windows
+    // 64-bit handle on x64 Windows; return as decimal string (JSON-safe).
+    return buf.length >= 8 ? buf.readBigUInt64LE(0).toString() : String(buf.readUInt32LE(0))
+  } catch {
+    return null
+  }
+}
+
+function windowStatePayload(win) {
+  return {
+    maximized: win.isMaximized(),
+    fullscreen: win.isFullScreen(),
+    focused: win.isFocused(),
+    bounds: win.getBounds(),
+    scaleFactor: screen.getDisplayMatching(win.getBounds()).scaleFactor,
+  }
+}
+
+// ---------------------------------------------------------------- sidecar
+
+function createSidecar(win) {
+  let extraArgs = []
+  if (process.env.YIEMBY_SIDECAR_ARGS) {
+    try {
+      const parsed = JSON.parse(process.env.YIEMBY_SIDECAR_ARGS)
+      if (Array.isArray(parsed)) extraArgs = parsed.map(String)
+    } catch {
+      console.error('[main] YIEMBY_SIDECAR_ARGS is not a JSON array, ignoring')
+    }
+  }
+  const timeoutMs = Number(process.env.YIEMBY_SIDECAR_TIMEOUT_MS || 0) || 0
+
+  const client = new SidecarClient({
+    command: sidecarPath(),
+    args: extraArgs,
+    cwd: resourcesDir(),
+    timeoutMs,
+    env: {
+      // The sidecar needs these to find mpv/shaders/thumbfast, persist
+      // config next to the Electron profile, and embed mpv (--wid=HWND).
+      YIEMBY_RESOURCES_DIR: resourcesDir(),
+      YIEMBY_USER_DATA_DIR: app.getPath('userData'),
+      YIEMBY_APP_VERSION: app.getVersion(),
+      YIEMBY_RESOURCE_DIR: resourcesDir(),
+      YIEMBY_CONFIG_DIR: path.join(app.getPath('appData'), 'lol.1e.nepemby'),
+      YIEMBY_CACHE_DIR: path.join(process.env.LOCALAPPDATA || app.getPath('appData'), 'lol.1e.nepemby'),
+      YIEMBY_WINDOW_HANDLE: nativeHandleString(win) || '',
+      YIEMBY_HWND: nativeHandleString(win) || '',
+    },
+  })
+  client.on('event', (event, payload) => {
+    if (event === '__window_fullscreen') { if (mainWindow) mainWindow.setFullScreen(!!payload?.fullscreen); return }
+    if (event === '__ready') {
+      const st = windowStatePayload(win)
+      client.invoke('__set_window', { hwnd: Number(nativeHandleString(win) || 0), scaleFactor: st.scaleFactor }).catch(() => {})
+      return
+    }
+    sendEvent(event, payload)
+  })
+  client.on('started', (info) => sendEvent('sidecar-started', info))
+  client.on('exit', (info) => {
+    sendEvent('sidecar-exit', info)
+    if (!info.expected && !quitting) {
+      console.error(`[main] sidecar exited unexpectedly code=${info.code} signal=${info.signal}; will restart on next invoke`)
+    }
+  })
+  return client
+}
+
+// ---------------------------------------------------------------- window
+
+function createWindow() {
+  const state = loadWindowState(app.getPath('userData'), screen)
+  const win = new BrowserWindow({
+    x: state.x,
+    y: state.y,
+    width: state.width,
+    height: state.height,
+    minWidth: 960,
+    minHeight: 600,
+    title: APP_NAME,
+    icon: windowIcon(),
+    frame: false, // self-drawn titlebar/window controls in the frontend
+    backgroundColor: '#f6f3ec', // matches Tauri build, avoids white flash
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  })
+  mainWindow = win
+  trackWindowState(win, app.getPath('userData'))
+
+  if (state.maximized) win.maximize()
+  if (state.fullscreen) win.setFullScreen(true)
+  win.once('ready-to-show', () => win.show())
+
+  const pushState = () => sendEvent('window-state', windowStatePayload(win))
+  for (const evt of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur', 'resize']) {
+    win.on(evt, pushState)
+  }
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null
+  })
+
+  // External links open in the system browser, never in-app.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-navigate', (event, url) => {
+    const dev = devServerUrl()
+    const allowed =
+      url.startsWith('file://') || (dev && url.startsWith(new URL(dev).origin))
+    if (!allowed) {
+      event.preventDefault()
+      if (/^https?:\/\//i.test(url)) shell.openExternal(url)
+    }
+  })
+
+  const dev = devServerUrl()
+  if (dev) {
+    console.log(`[main] loading dev server ${dev}`)
+    win.loadURL(dev)
+    if (isDev) win.webContents.openDevTools({ mode: 'detach' })
+  } else {
+    const indexHtml = frontendIndexHtml()
+    console.log(`[main] loading ${indexHtml}`)
+    win.loadFile(indexHtml)
+  }
+  return win
+}
+
+// ---------------------------------------------------------------- IPC
+
+function registerIpc() {
+  ipcMain.handle('yiemby:invoke', async (_evt, cmd, args) => {
+    if (typeof cmd !== 'string' || !cmd) throw new Error('invoke: cmd must be a non-empty string')
+    if (args !== undefined && (args === null || typeof args !== 'object' || Array.isArray(args))) {
+      throw new Error('invoke: args must be a plain object')
+    }
+    if (!sidecar) throw new Error('sidecar not initialised')
+    // 热更新走 electron-updater（GitHub Releases），不进 sidecar
+    if (cmd === 'check_update' || cmd === 'install_update') {
+      const { autoUpdater } = require('electron-updater')
+      autoUpdater.autoDownload = cmd === 'install_update'
+      const r = await autoUpdater.checkForUpdates()
+      const v = r?.updateInfo?.version
+      if (cmd === 'check_update') {
+        return v && v !== app.getVersion() ? { version: v, notes: null } : null
+      }
+      if (!v || v === app.getVersion()) throw new Error('已是最新版本')
+      await autoUpdater.downloadUpdate()
+      autoUpdater.quitAndInstall()
+      return null
+    }
+    return sidecar.invoke(cmd, args ?? {})
+  })
+
+  const win = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null)
+  ipcMain.handle('yiemby:window:minimize', () => win()?.minimize())
+  ipcMain.handle('yiemby:window:toggle-maximize', () => {
+    const w = win()
+    if (!w) return false
+    if (w.isMaximized()) w.unmaximize()
+    else w.maximize()
+    return w.isMaximized()
+  })
+  ipcMain.handle('yiemby:window:close', () => win()?.close())
+  ipcMain.handle('yiemby:window:is-maximized', () => !!win()?.isMaximized())
+  ipcMain.handle('yiemby:window:get-state', () => (win() ? windowStatePayload(win()) : null))
+  ipcMain.handle('yiemby:window:get-native-handle', () => (win() ? nativeHandleString(win()) : null))
+}
+
+// ---------------------------------------------------------------- app
+
+// Single instance: a second launch focuses the existing window.
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+
+  app.whenReady().then(async () => {
+    app.setName(APP_NAME)
+
+    // Follow the OS proxy settings for all renderer traffic (posters,
+    // danmu API, update checks). Explicit even though it is Chromium's
+    // default, so a future partition/session change can't silently lose it.
+    try {
+      await session.defaultSession.setProxy({ mode: 'system' })
+    } catch (err) {
+      console.error('[main] setProxy(system) failed:', err.message)
+    }
+    // Deny device permissions by default; notifications are the only one
+    // the frontend has any use for.
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(permission === 'notifications')
+    })
+
+    registerIpc()
+    const win = createWindow()
+    sidecar = createSidecar(win)
+    try {
+      sidecar.start() // eager: surface a missing binary immediately in logs
+    } catch (err) {
+      // Keep the UI up so the failure is visible instead of a dead app;
+      // invoke() will retry (and re-report) on each call.
+      console.error('[main]', err.message)
+      win.webContents.once('did-finish-load', () =>
+        sendEvent('sidecar-exit', { code: null, signal: null, expected: false, error: err.message })
+      )
+    }
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        const w = createWindow()
+        // New window = new HWND; restart sidecar so YIEMBY_WINDOW_HANDLE
+        // (mpv --wid) points at the live window.
+        sidecar?.stop().finally(() => {
+          sidecar = createSidecar(w)
+          try { sidecar.start() } catch (err) { console.error('[main]', err.message) }
+        })
+      }
+    })
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+
+  app.on('before-quit', (event) => {
+    if (quitting || !sidecar?.running) return
+    quitting = true
+    event.preventDefault()
+    sidecar.stop().finally(() => app.quit())
+  })
+}

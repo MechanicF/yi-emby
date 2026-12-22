@@ -1402,12 +1402,12 @@ fn ipc_reader_loop(
                     // "[curl] HTTP error 404"，file_error 只有
                     // "loading failed"），file_error 本身含状态码也认。
                     // stderr 线程与 IPC 线程异步，end-file 可能先到：
-                    // 没记录时短等最多 800ms 再判定（仅错误路径）。
+                    // 没记录时短等最多 2s 再判定（仅错误路径，全量 DS P2）。
                     let mut http_code = http_error_code(&file_error).or_else(|| {
                         take_http_error(&state, generation)
                     });
                     if http_code.is_none() {
-                        for _ in 0..8 {
+                        for _ in 0..20 {
                             std::thread::sleep(std::time::Duration::from_millis(100));
                             http_code = take_http_error(&state, generation);
                             if http_code.is_some() {

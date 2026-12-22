@@ -504,7 +504,7 @@ onMounted(() => { resetAccent(); load() })
           <UiButton variant="ghost" size="sm" @click="clearCacheKind(c.kind, c.label)">清理</UiButton>
         </div>
         <div class="setting-row">
-          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>上限按约 0.5MB/张换算内存条目数；更新间隔未生效（WebView 自行管理磁盘缓存）</small></div>
+          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>本地图片代理自管磁盘缓存：超上限淘汰最旧，超更新间隔重新拉取</small></div>
           <UiInput v-model.number="form.image_cache_mb" class="w-28" type="number" aria-label="图片缓存上限 MB" min="64" max="8192" />
           <UiInput v-model.number="form.image_cache_refresh_days" class="w-28" type="number" aria-label="图片缓存更新间隔天" min="1" max="90" />
         </div>

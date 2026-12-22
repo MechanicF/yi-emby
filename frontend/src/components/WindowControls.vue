@@ -3,7 +3,7 @@
 // 原生手感：46px 宽、贴窗口右上角、关闭 hover 红底白图标。
 // mock（浏览器截图 QA）下只渲染不动作。
 import { ref, onMounted, onBeforeUnmount } from 'vue'
-import { isTauri } from '../api/client.js'
+import { isTauri, isElectron } from '../api/client.js'
 import { store, goBack } from '../store.js'
 import { api } from '../api/client.js'
 
@@ -15,6 +15,17 @@ async function refresh() {
   if (win) { try { maximized.value = await win.isMaximized() } catch { /* noop */ } }
 }
 onMounted(async () => {
+  if (isElectron) {
+    win = {
+      minimize: () => window.yiemby.window.minimize(),
+      toggleMaximize: () => window.yiemby.window.toggleMaximize(),
+      close: () => window.yiemby.window.close(),
+      isMaximized: () => window.yiemby.window.isMaximized(),
+    }
+    await refresh()
+    unlistenResize = window.yiemby.window.onStateChanged(() => refresh())
+    return
+  }
   if (!isTauri) return
   try {
     const { getCurrentWindow } = await import('@tauri-apps/api/window')

@@ -2,6 +2,7 @@ mod anime4k;
 mod commands;
 mod config;
 mod ducklog;
+mod imgproxy;
 mod emby;
 mod mpv;
 mod state;
@@ -127,6 +128,7 @@ pub fn run() {
             // 本地代理启动即生效（Emby/DuckLog/弹幕/mpv 共用全局）
             crate::util::set_current_proxy(cfg.effective_proxy());
             crate::util::set_ignore_ssl(cfg.settings.ignore_ssl);
+            crate::imgproxy::start(cache_dir.join("images"), cfg.settings.image_cache_mb, cfg.settings.image_cache_refresh_days);
 
             app.manage(AppState {
                 config: Arc::new(Mutex::new(cfg)),

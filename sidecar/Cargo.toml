@@ -1,0 +1,20 @@
+[package]
+name = "yiemby-sidecar"
+version = "0.6.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+ureq = { version = "2", features = ["tls", "json", "socks-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+yi-macros = { path = "macros" }
+tauri = { path = "tauri-shim" }
+tauri-plugin-updater = { path = "updater-stub" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

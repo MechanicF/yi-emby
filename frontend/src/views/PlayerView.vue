@@ -590,7 +590,7 @@ watch(currentSheet, (sheet) => {
   img.src = tp.tile_url_template.replaceAll('{index}', String(sheet))
 })
 const previewHasImg = computed(() =>
-  api.isMock && ((trickplay.value?.kind === 'tiles' && currentSheet.value != null &&
+  ((trickplay.value?.kind === 'tiles' && currentSheet.value != null &&
     sheetState.value[currentSheet.value] === true && !!tilePreviewStyle.value) ||
   (trickplay.value?.kind === 'bif' && !!bifPreviewUrl.value)))
 

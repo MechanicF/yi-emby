@@ -155,7 +155,10 @@ async function loadResource() {
 }
 watch(mainTarget, loadResource)
 
+let loadGeneration = 0
 async function load() {
+  const gen = ++loadGeneration
+  const itemId = props.itemId
   loading.value = true
   error.value = ''
   detail.value = null
@@ -166,7 +169,9 @@ async function load() {
   overviewOpen.value = false
   preAnime4k.value = 'auto'
   try {
-    detail.value = await api.getDetail(props.itemId)
+    const d = await api.getDetail(itemId)
+    if (gen !== loadGeneration || itemId !== props.itemId) return
+    detail.value = d
     applyAccentFromImage(detail.value.backdrop_url || detail.value.poster_url)
     episodeSeriesId.value = detail.value.type === 'Series'
       ? props.itemId

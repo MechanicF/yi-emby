@@ -370,7 +370,7 @@ impl EmbyClient {
         if let Some(tag) = tag {
             url.push_str(&format!("&tag={tag}"));
         }
-        url
+        crate::imgproxy::rewrite(&url)
     }
 
     fn images_for(&self, v: &Value, item_id: &str) -> ImageUrls {
@@ -481,14 +481,14 @@ impl EmbyClient {
                 let image_url = if let (Some(tag), false) =
                     (s(ch, "ImageTag"), item_id.is_empty())
                 {
-                    Some(format!(
+                    Some(crate::imgproxy::rewrite(&format!(
                         "{}/Items/{}/Images/Chapter/{}?maxWidth=480&quality=85&tag={}&api_key={}",
                         self.base,
                         url_encode(&item_id),
                         idx,
                         url_encode(&tag),
                         self.token
-                    ))
+                    )))
                 } else {
                     None
                 };
@@ -1104,6 +1104,11 @@ impl EmbyClient {
             match result {
                 Ok(resp) => {
                     let status = resp.status();
+                    if !(200..300).contains(&status) {
+                        let mapped = map_ureq_error(ureq::Error::Status(status, resp), action);
+                        util::log(&format!("GET {} -> HTTP {status} {ms}ms: {}", util::redact_url(&url), mapped.detail));
+                        return Err(mapped);
+                    }
                     match resp.into_json::<Value>() {
                         Ok(v) => {
                             util::log(&format!("GET {} -> HTTP {status} {ms}ms", util::redact_url(&url)));
@@ -1219,6 +1224,11 @@ impl EmbyClient {
         {
             Ok(resp) => {
                 let status = resp.status();
+                if !(200..300).contains(&status) {
+                    let mapped = map_ureq_error(ureq::Error::Status(status, resp), action);
+                    util::log(&format!("{method} {} -> HTTP {status} {}ms: {}", util::redact_url(&url), started.elapsed().as_millis(), mapped.detail));
+                    return Err(mapped.user);
+                }
                 let _ = resp.into_string();
                 util::log(&format!(
                     "{method} {} -> HTTP {status} {}ms",
@@ -1253,6 +1263,7 @@ impl EmbyClient {
         let url = format!("{address}/Users/AuthenticateByName");
         let resp = agent
             .post(&url)
+            .timeout(Duration::from_secs(12))
             .set("X-Emby-Authorization", &auth_header(device_id, None))
             .set("Accept", "application/json")
             .send_json(json!({ "Username": username, "Pw": password }))
@@ -1285,6 +1296,7 @@ impl EmbyClient {
         let agent = make_agent();
         match agent
             .get(&format!("{address}/System/Info/Public"))
+            .timeout(Duration::from_secs(8))
             .set("Accept", "application/json")
             .call()
         {

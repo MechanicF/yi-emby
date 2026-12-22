@@ -1,0 +1,109 @@
+{
+  "name": "yi-emby-electron",
+  "version": "0.6.0",
+  "private": true,
+  "description": "壹Emby Electron shell (Vue frontend + Rust sidecar over JSON Lines)",
+  "main": "src/main.js",
+  "author": "MechanicF",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "check": "node --check src/main.js && node --check src/preload.js && node --check src/sidecar.js && node --check src/window-state.js",
+    "dev": "electron .",
+    "dist": "electron-builder --win nsis portable",
+    "dist:nsis": "electron-builder --win nsis",
+    "dist:portable": "electron-builder --win portable",
+    "pack": "electron-builder --win --dir",
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "lol.1e.nepemby",
+    "artifactName": "${productName}-${version}-${arch}.${ext}",
+    "asar": true,
+    "directories": {
+      "buildResources": "build",
+      "output": "dist-electron"
+    },
+    "extraResources": [
+      {
+        "from": "resources/yiemby-sidecar.exe",
+        "to": "yiemby-sidecar.exe"
+      },
+      {
+        "filter": [
+          "**/*"
+        ],
+        "from": "../src-tauri/resources/mpv",
+        "to": "mpv"
+      },
+      {
+        "filter": [
+          "**/*"
+        ],
+        "from": "../src-tauri/resources/shaders",
+        "to": "shaders"
+      },
+      {
+        "filter": [
+          "**/*"
+        ],
+        "from": "../src-tauri/resources/mpv-scripts",
+        "to": "mpv-scripts"
+      }
+    ],
+    "files": [
+      "src/**/*",
+      "package.json",
+      {
+        "filter": [
+          "**/*"
+        ],
+        "from": "../frontend/dist",
+        "to": "frontend/dist"
+      }
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "oneClick": false,
+      "perMachine": false,
+      "shortcutName": "壹Emby"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-portable-${arch}.${ext}"
+    },
+    "productName": "壹Emby",
+    "win": {
+      "icon": "../src-tauri/icons/icon.ico",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        },
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "portable"
+        }
+      ],
+      "signAndEditExecutable": false
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "MechanicF",
+        "repo": "yi-emby"
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  }
+}

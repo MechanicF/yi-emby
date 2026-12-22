@@ -1960,3 +1960,8 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
 .shell.home-immersive .topbar { padding-left: 96px; }
 .home-rail { padding-top: 80px; }
 @media (max-width: 860px) { .shell.home-immersive .topbar { padding-left: 22px; } }
+
+/* Electron 无边框拖拽（Tauri 用 data-tauri-drag-region，Electron 用 app-region） */
+[data-tauri-drag-region] { -webkit-app-region: drag; }
+[data-tauri-drag-region] button, [data-tauri-drag-region] input, [data-tauri-drag-region] a,
+[data-tauri-drag-region] select, [data-tauri-drag-region] [role="button"] { -webkit-app-region: no-drag; }

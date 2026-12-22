@@ -7,6 +7,7 @@
 import { mock } from './mock.js'
 
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+export const isElectron = typeof window !== 'undefined' && !!window.yiemby?.invoke
 
 let invokeFn = null
 let listenFn = null
@@ -21,6 +22,10 @@ async function tauri() {
 }
 
 async function call(cmd, args, mockArgs) {
+  if (isElectron) {
+    try { return await window.yiemby.invoke(cmd, args ?? {}) }
+    catch (e) { throw new Error(typeof e === 'string' ? e : e?.message || '操作失败') }
+  }
   if (!isTauri) return mock[cmd](mockArgs ?? args ?? {})
   const { invoke } = await tauri()
   try {
@@ -31,7 +36,7 @@ async function call(cmd, args, mockArgs) {
 }
 
 export const api = {
-  isMock: !isTauri,
+  isMock: !isTauri && !isElectron,
   listServers: () => call('list_servers'),
   addServer: ({ name, address, username, password }) =>
     call('add_server', { name, address, username, password }),
@@ -85,6 +90,7 @@ export const api = {
 
   // Subscribe to a Rust event; returns an unlisten function.
   async on(eventName, handler) {
+    if (isElectron) return window.yiemby.on(eventName, (payload) => handler({ payload }))
     if (!isTauri) return mock.on(eventName, handler)
     try {
       const { listen } = await tauri()

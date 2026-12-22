@@ -57,7 +57,7 @@ function onScroll() {
   if (!scrollEl || !gridEl.value) return
   const gr = gridEl.value.getBoundingClientRect()
   const sr = scrollEl.getBoundingClientRect()
-  scrollTop.value = Math.max(0, sr.top - gr.top + topSpacer.value)
+  scrollTop.value = Math.max(0, sr.top - gr.top) // grid 含 spacer，勿再加 topSpacer（正反馈，全量DS P2）
   viewportH.value = scrollEl.clientHeight
 }
 

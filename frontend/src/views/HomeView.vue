@@ -347,6 +347,7 @@ async function loadAggregates(epoch) {
 
 async function load() {
   if (loadInFlight) return
+  tmdbItems.value = []
   const epoch = store.homeEpoch
   error.value = ''
   const cached = readHomeCache()
