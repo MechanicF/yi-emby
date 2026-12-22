@@ -45,7 +45,7 @@ pub fn default_home_layout() -> String {
 // ---------------------------------------------------------------------------
 
 pub const DEFAULT_THEME: &str = "light";
-pub const DEFAULT_DANMU_API_URL: &str = "https://dm.1e.lol";
+pub const DEFAULT_DANMU_API_URL: &str = "https://内置默认弹幕服务";
 pub const DEFAULT_DANMU_OPACITY: f64 = 0.85;
 pub const DEFAULT_DANMU_FONT_SIZE: i64 = 22;
 pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
@@ -144,6 +144,22 @@ pub fn validate_home_layout(input: &str) -> String {
     trimmed.to_string()
 }
 
+
+pub fn validate_enum(input: &str, allowed: &[&str], fallback: &str) -> String {
+    let v = input.trim().to_ascii_lowercase();
+    if allowed.contains(&v.as_str()) { v } else { fallback.to_string() }
+}
+pub fn validate_color(input: &str, fallback: &str) -> String {
+    let v = input.trim();
+    let hex = v.strip_prefix('#').unwrap_or("");
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("#{}", hex.to_ascii_uppercase())
+    } else { fallback.to_string() }
+}
+pub fn validate_short_text(input: &str, max: usize) -> String {
+    input.trim().chars().take(max).collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSettings {
     /// "off" | "fast" | "hq"
@@ -162,7 +178,7 @@ pub struct StoredSettings {
     /// 弹幕开关（0.4.0，旧配置缺省开）。
     #[serde(default = "default_danmu_enabled")]
     pub danmu_enabled: bool,
-    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 dm.1e.lol）。
+    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 内置默认弹幕服务）。
     /// 空串 = 用户清空，danmu 命令报错提示，不自动恢复默认。
     #[serde(default = "default_danmu_api_url")]
     pub danmu_api_url: String,
@@ -191,6 +207,57 @@ pub struct StoredSettings {
     /// Anime4K 增强开关 Darken+Thin（0.5.5，缺省关）。
     #[serde(default)]
     pub anime4k_enhance: bool,
+
+    /// 代理模式 direct|system|custom（0.5.7；旧 proxy_enabled 迁移）。
+    #[serde(default)]
+    pub proxy_mode: String,
+    /// 忽略 SSL 证书校验（0.5.7，默认关）。
+    #[serde(default)]
+    pub ignore_ssl: bool,
+    /// 硬件解码 auto|d3d11-copy|d3d11|no（0.5.7）。
+    #[serde(default)]
+    pub hwdec: String,
+    /// 显卡适配器名/序号（mpv --d3d11-adapter，空=默认）。
+    #[serde(default)]
+    pub gpu_adapter: String,
+    /// SDR 转 HDR（逆色调映射，0.5.7）。
+    #[serde(default)]
+    pub sdr_to_hdr: bool,
+    /// 主/副字幕样式 default|outline|box + 字体 + 颜色 #RRGGBB。
+    #[serde(default)]
+    pub sub_style: String,
+    #[serde(default)]
+    pub sub_font: String,
+    #[serde(default)]
+    pub sub_color: String,
+    #[serde(default)]
+    pub sub2_style: String,
+    #[serde(default)]
+    pub sub2_font: String,
+    #[serde(default)]
+    pub sub2_color: String,
+    /// 弹幕样式 scroll|top|bottom、字体、颜色、强制覆盖、行高。
+    #[serde(default)]
+    pub danmu_style: String,
+    #[serde(default)]
+    pub danmu_font: String,
+    #[serde(default)]
+    pub danmu_color: String,
+    #[serde(default)]
+    pub danmu_force_override: bool,
+    #[serde(default)]
+    pub danmu_line_height: f64,
+    /// 图片缓存上限 MB / 更新间隔天；播放缓存保留/目录。
+    #[serde(default)]
+    pub image_cache_mb: i64,
+    #[serde(default)]
+    pub image_cache_refresh_days: i64,
+    #[serde(default)]
+    pub play_cache_keep: bool,
+    #[serde(default)]
+    pub play_cache_dir: String,
+    #[serde(default)]
+    pub tmdb_api_key: String,
 }
 
 impl Default for StoredSettings {
@@ -211,6 +278,27 @@ impl Default for StoredSettings {
             screenshot_dir: String::new(),
             anime4k_restore: true,
             anime4k_enhance: false,
+            proxy_mode: String::new(),
+            ignore_ssl: false,
+            hwdec: String::new(),
+            gpu_adapter: String::new(),
+            sdr_to_hdr: false,
+            sub_style: String::new(),
+            sub_font: String::new(),
+            sub_color: String::new(),
+            sub2_style: String::new(),
+            sub2_font: String::new(),
+            sub2_color: String::new(),
+            danmu_style: String::new(),
+            danmu_font: String::new(),
+            danmu_color: String::new(),
+            danmu_force_override: false,
+            danmu_line_height: 0.0,
+            image_cache_mb: 0,
+            image_cache_refresh_days: 0,
+            play_cache_keep: false,
+            play_cache_dir: String::new(),
+            tmdb_api_key: String::new(),
         }
     }
 }
@@ -337,6 +425,48 @@ pub struct SettingsDto {
     #[serde(default)]
     pub anime4k_enhance: Option<bool>,
     #[serde(default)]
+    pub proxy_mode: Option<String>,
+    #[serde(default)]
+    pub ignore_ssl: Option<bool>,
+    #[serde(default)]
+    pub hwdec: Option<String>,
+    #[serde(default)]
+    pub gpu_adapter: Option<String>,
+    #[serde(default)]
+    pub sdr_to_hdr: Option<bool>,
+    #[serde(default)]
+    pub sub_style: Option<String>,
+    #[serde(default)]
+    pub sub_font: Option<String>,
+    #[serde(default)]
+    pub sub_color: Option<String>,
+    #[serde(default)]
+    pub sub2_style: Option<String>,
+    #[serde(default)]
+    pub sub2_font: Option<String>,
+    #[serde(default)]
+    pub sub2_color: Option<String>,
+    #[serde(default)]
+    pub danmu_style: Option<String>,
+    #[serde(default)]
+    pub danmu_font: Option<String>,
+    #[serde(default)]
+    pub danmu_color: Option<String>,
+    #[serde(default)]
+    pub danmu_force_override: Option<bool>,
+    #[serde(default)]
+    pub danmu_line_height: Option<f64>,
+    #[serde(default)]
+    pub image_cache_mb: Option<i64>,
+    #[serde(default)]
+    pub image_cache_refresh_days: Option<i64>,
+    #[serde(default)]
+    pub play_cache_keep: Option<bool>,
+    #[serde(default)]
+    pub play_cache_dir: Option<String>,
+    #[serde(default)]
+    pub tmdb_api_key: Option<String>,
+    #[serde(default)]
     pub ducklog_logged_in: bool,
     #[serde(default)]
     pub ducklog_username: Option<String>,
@@ -375,6 +505,27 @@ impl Config {
             screenshot_dir: Some(self.settings.screenshot_dir.clone()),
             anime4k_restore: Some(self.settings.anime4k_restore),
             anime4k_enhance: Some(self.settings.anime4k_enhance),
+            proxy_mode: Some(self.effective_proxy_mode()),
+            ignore_ssl: Some(self.settings.ignore_ssl),
+            hwdec: Some(validate_enum(&self.settings.hwdec, &["auto","d3d11-copy","d3d11","no"], "auto")),
+            gpu_adapter: Some(self.settings.gpu_adapter.clone()),
+            sdr_to_hdr: Some(self.settings.sdr_to_hdr),
+            sub_style: Some(validate_enum(&self.settings.sub_style, &["default","outline","box"], "outline")),
+            sub_font: Some(if self.settings.sub_font.trim().is_empty() { "Microsoft YaHei UI".into() } else { self.settings.sub_font.clone() }),
+            sub_color: Some(validate_color(&self.settings.sub_color, "#FFFFFF")),
+            sub2_style: Some(validate_enum(&self.settings.sub2_style, &["default","outline","box"], "outline")),
+            sub2_font: Some(if self.settings.sub2_font.trim().is_empty() { "Microsoft YaHei UI".into() } else { self.settings.sub2_font.clone() }),
+            sub2_color: Some(validate_color(&self.settings.sub2_color, "#FFE9A8")),
+            danmu_style: Some(validate_enum(&self.settings.danmu_style, &["scroll","top","bottom"], "scroll")),
+            danmu_font: Some(if self.settings.danmu_font.trim().is_empty() { "Microsoft YaHei UI".into() } else { self.settings.danmu_font.clone() }),
+            danmu_color: Some(validate_color(&self.settings.danmu_color, "#FFFFFF")),
+            danmu_force_override: Some(self.settings.danmu_force_override),
+            danmu_line_height: Some(clamp_finite(if self.settings.danmu_line_height == 0.0 { 1.3 } else { self.settings.danmu_line_height }, 1.0, 2.5, 1.3)),
+            image_cache_mb: Some(if self.settings.image_cache_mb <= 0 { 512 } else { self.settings.image_cache_mb.clamp(64, 8192) }),
+            image_cache_refresh_days: Some(if self.settings.image_cache_refresh_days <= 0 { 7 } else { self.settings.image_cache_refresh_days.clamp(1, 90) }),
+            play_cache_keep: Some(self.settings.play_cache_keep),
+            play_cache_dir: Some(self.settings.play_cache_dir.clone()),
+            tmdb_api_key: Some(self.settings.tmdb_api_key.clone()),
             ducklog_logged_in: self.ducklog.is_some(),
             ducklog_username: self.ducklog.as_ref().and_then(|t| t.username.clone()),
         }
@@ -438,6 +589,33 @@ impl Config {
         if let Some(v) = dto.anime4k_enhance {
             self.settings.anime4k_enhance = v;
         }
+
+        if let Some(v) = &dto.proxy_mode {
+            if !v.trim().is_empty() {
+                self.settings.proxy_mode = validate_enum(v, &["direct","system","custom"], "direct");
+                self.settings.proxy_enabled = self.settings.proxy_mode == "custom";
+            }
+        }
+        if let Some(v) = dto.ignore_ssl { self.settings.ignore_ssl = v; }
+        if let Some(v) = &dto.hwdec { if !v.trim().is_empty() { self.settings.hwdec = validate_enum(v, &["auto","d3d11-copy","d3d11","no"], "auto"); } }
+        if let Some(v) = &dto.gpu_adapter { self.settings.gpu_adapter = validate_short_text(v, 128); }
+        if let Some(v) = dto.sdr_to_hdr { self.settings.sdr_to_hdr = v; }
+        if let Some(v) = &dto.sub_style { if !v.trim().is_empty() { self.settings.sub_style = validate_enum(v, &["default","outline","box"], "outline"); } }
+        if let Some(v) = &dto.sub_font { self.settings.sub_font = validate_short_text(v, 64); }
+        if let Some(v) = &dto.sub_color { if !v.trim().is_empty() { self.settings.sub_color = validate_color(v, "#FFFFFF"); } }
+        if let Some(v) = &dto.sub2_style { if !v.trim().is_empty() { self.settings.sub2_style = validate_enum(v, &["default","outline","box"], "outline"); } }
+        if let Some(v) = &dto.sub2_font { self.settings.sub2_font = validate_short_text(v, 64); }
+        if let Some(v) = &dto.sub2_color { if !v.trim().is_empty() { self.settings.sub2_color = validate_color(v, "#FFE9A8"); } }
+        if let Some(v) = &dto.danmu_style { if !v.trim().is_empty() { self.settings.danmu_style = validate_enum(v, &["scroll","top","bottom"], "scroll"); } }
+        if let Some(v) = &dto.danmu_font { self.settings.danmu_font = validate_short_text(v, 64); }
+        if let Some(v) = &dto.danmu_color { if !v.trim().is_empty() { self.settings.danmu_color = validate_color(v, "#FFFFFF"); } }
+        if let Some(v) = dto.danmu_force_override { self.settings.danmu_force_override = v; }
+        if let Some(v) = dto.danmu_line_height { self.settings.danmu_line_height = clamp_finite(v, 1.0, 2.5, 1.3); }
+        if let Some(v) = dto.image_cache_mb { self.settings.image_cache_mb = v.clamp(64, 8192); }
+        if let Some(v) = dto.image_cache_refresh_days { self.settings.image_cache_refresh_days = v.clamp(1, 90); }
+        if let Some(v) = dto.play_cache_keep { self.settings.play_cache_keep = v; }
+        if let Some(v) = &dto.tmdb_api_key { self.settings.tmdb_api_key = validate_short_text(v, 200); }
+        if let Some(v) = &dto.play_cache_dir { if v.trim().len() <= 1024 { self.settings.play_cache_dir = v.trim().to_string(); } }
         if let Some(dir) = &dto.screenshot_dir {
             if dir.trim().len() <= 1024 {
                 self.settings.screenshot_dir = dir.trim().to_string();
@@ -445,14 +623,19 @@ impl Config {
         }
     }
 
-    /// 生效的代理：开关开 + 地址校验通过才返回。
+    pub fn effective_proxy_mode(&self) -> String {
+        let m = validate_enum(&self.settings.proxy_mode, &["direct","system","custom"], "");
+        if !m.is_empty() { return m; }
+        if self.settings.proxy_enabled { "custom".into() } else { "direct".into() }
+    }
+
+    /// 生效的代理：按模式取自定义/系统代理，直连返回 None。
     pub fn effective_proxy(&self) -> Option<String> {
-        if !self.settings.proxy_enabled {
-            return None;
+        match self.effective_proxy_mode().as_str() {
+            "custom" => crate::util::validate_proxy_url(&self.settings.proxy_url).ok().flatten(),
+            "system" => crate::util::system_proxy(),
+            _ => None,
         }
-        crate::util::validate_proxy_url(&self.settings.proxy_url)
-            .ok()
-            .flatten()
     }
 
     /// 生效的主题（存量值过校验，启动/set_settings 同步原生标题栏用）。
@@ -566,7 +749,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(text).unwrap();
         assert_eq!(cfg.settings.theme, "light");
         assert!(cfg.settings.danmu_enabled);
-        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_api_url, "https://内置默认弹幕服务");
         assert_eq!(cfg.settings.danmu_opacity, 0.85);
         assert_eq!(cfg.settings.danmu_font_size, 22);
         assert_eq!(cfg.settings.danmu_speed, 1.0);
@@ -659,12 +842,12 @@ mod tests {
         assert_eq!(validate_danmu_speed(f64::INFINITY), DEFAULT_DANMU_SPEED);
 
         // API 地址：清空=内置默认；超长保留现值
-        dto.danmu_api_url = Some("  https://dm.1e.lol///  ".to_string());
+        dto.danmu_api_url = Some("  https://内置默认弹幕服务///  ".to_string());
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_api_url, "https://内置默认弹幕服务");
         dto.danmu_api_url = Some("x".repeat(600));
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
+        assert_eq!(cfg.settings.danmu_api_url, "https://内置默认弹幕服务");
         dto.danmu_api_url = Some("".to_string());
         cfg.apply_settings(&dto);
         assert_eq!(cfg.settings.danmu_api_url, DEFAULT_DANMU_API_URL);

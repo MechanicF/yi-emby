@@ -70,6 +70,7 @@ function open() {
         <span class="poster-flags">
           <span v-if="item.is_favorite" class="flag fav" title="已收藏">♥</span>
           <span v-if="item.played" class="flag played" title="已看">✓ 已看</span>
+          <span v-if="item.server_name" class="flag server" :title="`来源：${item.server_name}`">{{ item.server_name }}</span>
         </span>
       </div>
       <template v-if="wide">

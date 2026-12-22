@@ -3,7 +3,7 @@ import { ref, computed, onMounted } from 'vue'
 import { api } from '../api/client.js'
 import { store, navigate, toast } from '../store.js'
 import { resetAccent } from '../utils/color.js'
-import { ANIME4K_OPTIONS } from '../utils/format.js'
+import Anime4kPicker from '../components/Anime4kPicker.vue'
 
 // 内置 DuckLog client_id（公开标识符，与 Rust DEFAULT_DUCKLOG_CLIENT_ID
 // 一致）。后端 DTO 永远回填生效值，前端靠它判断用户是否自定义过；
@@ -67,6 +67,14 @@ const form = ref({
   screenshot_dir: '',
   anime4k_restore: true,
   anime4k_enhance: false,
+  proxy_mode: 'direct', ignore_ssl: false,
+  hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false, tmdb_api_key: '',
+  sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
+  sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
+  danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',
+  danmu_force_override: false, danmu_line_height: 1.3,
+  image_cache_mb: 512, image_cache_refresh_days: 7,
+  play_cache_keep: false, play_cache_dir: '',
 })
 
 const clamp = (v, lo, hi, dflt) => {
@@ -88,6 +96,17 @@ function normalize() {
   if (form.value.anime4k_default === 'hq') form.value.anime4k_default = 'a-hq'
   form.value.anime4k_restore = form.value.anime4k_restore !== false
   form.value.anime4k_enhance = !!form.value.anime4k_enhance
+  const f = form.value
+  f.proxy_mode = ['direct','system','custom'].includes(f.proxy_mode) ? f.proxy_mode : (f.proxy_enabled ? 'custom' : 'direct')
+  f.ignore_ssl = !!f.ignore_ssl
+  f.hwdec = ['auto','d3d11-copy','d3d11','no'].includes(f.hwdec) ? f.hwdec : 'auto'
+  f.gpu_adapter = f.gpu_adapter || ''; f.sdr_to_hdr = !!f.sdr_to_hdr; f.tmdb_api_key = f.tmdb_api_key || ''
+  f.sub_style = f.sub_style || 'outline'; f.sub_font = f.sub_font || 'Microsoft YaHei UI'; f.sub_color = f.sub_color || '#FFFFFF'
+  f.sub2_style = f.sub2_style || 'outline'; f.sub2_font = f.sub2_font || 'Microsoft YaHei UI'; f.sub2_color = f.sub2_color || '#FFE9A8'
+  f.danmu_style = f.danmu_style || 'scroll'; f.danmu_font = f.danmu_font || 'Microsoft YaHei UI'; f.danmu_color = f.danmu_color || '#FFFFFF'
+  f.danmu_force_override = !!f.danmu_force_override; f.danmu_line_height = clamp(f.danmu_line_height, 1, 2.5, 1.3)
+  f.image_cache_mb = clamp(f.image_cache_mb, 64, 8192, 512); f.image_cache_refresh_days = clamp(f.image_cache_refresh_days, 1, 90, 7)
+  f.play_cache_keep = !!f.play_cache_keep; f.play_cache_dir = f.play_cache_dir || ''
 }
 // 外观切换即时预览（改 dataset + store，App 的 watch 同步）；
 // 点「保存设置」才持久化，不保存刷新后恢复原主题。
@@ -113,6 +132,7 @@ async function load() {
     form.value = { ...form.value, ...s }
     normalize()
     syncDuckDraft()
+    loadCacheStats()
   } catch (e) {
     toast(e.message, 'error')
   } finally {
@@ -147,6 +167,15 @@ async function save(silent = false) {
       screenshot_dir: (form.value.screenshot_dir || '').trim(),
       anime4k_restore: !!form.value.anime4k_restore,
       anime4k_enhance: !!form.value.anime4k_enhance,
+      proxy_mode: form.value.proxy_mode, ignore_ssl: !!form.value.ignore_ssl,
+      hwdec: form.value.hwdec, gpu_adapter: form.value.gpu_adapter, sdr_to_hdr: !!form.value.sdr_to_hdr,
+      tmdb_api_key: (form.value.tmdb_api_key || '').trim(),
+      sub_style: form.value.sub_style, sub_font: form.value.sub_font, sub_color: form.value.sub_color,
+      sub2_style: form.value.sub2_style, sub2_font: form.value.sub2_font, sub2_color: form.value.sub2_color,
+      danmu_style: form.value.danmu_style, danmu_font: form.value.danmu_font, danmu_color: form.value.danmu_color,
+      danmu_force_override: !!form.value.danmu_force_override, danmu_line_height: Number(form.value.danmu_line_height),
+      image_cache_mb: Number(form.value.image_cache_mb), image_cache_refresh_days: Number(form.value.image_cache_refresh_days),
+      play_cache_keep: !!form.value.play_cache_keep, play_cache_dir: (form.value.play_cache_dir || '').trim(),
     })
     store.settings = saved
     form.value = { ...form.value, ...saved }
@@ -201,6 +230,46 @@ async function duckLogout() {
   }
 }
 
+const A4K_MODES = [
+  { id: 'a-fast', label: 'A Fast' }, { id: 'a-hq', label: 'A HQ' },
+  { id: 'b-fast', label: 'B Fast' }, { id: 'b-hq', label: 'B HQ' },
+  { id: 'c-fast', label: 'C Fast' }, { id: 'c-hq', label: 'C HQ' },
+  { id: 'aa-fast', label: 'A+A Fast' }, { id: 'aa-hq', label: 'A+A HQ' },
+  { id: 'bb-fast', label: 'B+B Fast' }, { id: 'bb-hq', label: 'B+B HQ' },
+  { id: 'ca-fast', label: 'C+A Fast' }, { id: 'ca-hq', label: 'C+A HQ' },
+]
+const CACHE_ROWS = [
+  { kind: 'metadata', field: 'metadata_bytes', label: '元数据缓存', desc: '日志等本地数据（清理只删日志）' },
+  { kind: 'image', field: 'image_bytes', label: '图片缓存', desc: '海报/背景图缓存' },
+  { kind: 'danmu', field: 'danmu_bytes', label: '弹幕缓存', desc: '弹幕数据缓存' },
+  { kind: 'play', field: 'play_bytes', label: '播放缓存', desc: 'mpv 磁盘缓存' },
+  { kind: 'screenshot', field: 'screenshot_bytes', label: '截图文件', desc: '播放截图（清理会删截图）' },
+]
+function toggleIgnoreSsl() {
+  if (!form.value.ignore_ssl && !window.confirm('忽略 SSL 证书校验会降低连接安全性，仅建议自签证书服务器使用。确定开启？')) return
+  form.value.ignore_ssl = !form.value.ignore_ssl
+}
+const cacheStats = ref(null)
+const fmtBytes = (n) => {
+  n = Number(n) || 0
+  if (n < 1024) return `${n} B`
+  if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1073741824) return `${(n / 1048576).toFixed(1)} MB`
+  return `${(n / 1073741824).toFixed(2)} GB`
+}
+async function loadCacheStats() { try { cacheStats.value = await api.cacheStats() } catch { cacheStats.value = null } }
+async function clearCacheKind(kind, label) {
+  if (!window.confirm(`确定清理${label}？此操作不可恢复。`)) return
+  try { const freed = await api.clearCache(kind); toast(`已清理${label}，释放 ${fmtBytes(freed)}`); await loadCacheStats() }
+  catch (e) { toast(`清理失败：${e?.message || e}`, 'error') }
+}
+const subPreviewStyle = (which) => {
+  const st = which === 2 ? form.value.sub2_style : form.value.sub_style
+  const base = { fontFamily: (which === 2 ? form.value.sub2_font : form.value.sub_font) || 'sans-serif', color: which === 2 ? form.value.sub2_color : form.value.sub_color }
+  if (st === 'box') return { ...base, background: 'rgba(0,0,0,.6)', padding: '2px 10px', borderRadius: '4px' }
+  if (st === 'outline') return { ...base, textShadow: '1px 0 2px #000,-1px 0 2px #000,0 1px 2px #000,0 -1px 2px #000' }
+  return base
+}
 onMounted(() => { resetAccent(); load() })
 </script>
 
@@ -286,63 +355,126 @@ onMounted(() => { resetAccent(); load() })
           />
           <span class="sr-val">{{ Number(form.danmu_speed).toFixed(1) }}×</span>
         </div>
+        <div class="setting-row" :class="{ off: !form.danmu_enabled }">
+          <div class="sr-info"><b>弹幕样式</b><small>滚动 / 顶部固定 / 底部固定（强制覆盖原模式）</small></div>
+          <select v-model="form.danmu_style" class="set-select" :disabled="!form.danmu_enabled" aria-label="弹幕样式">
+            <option value="scroll">滚动</option><option value="top">顶部</option><option value="bottom">底部</option>
+          </select>
+        </div>
+        <div class="setting-row" :class="{ off: !form.danmu_enabled }">
+          <div class="sr-info"><b>字体 / 颜色</b><small>强制覆盖开启后所有弹幕统一此颜色</small></div>
+          <input v-model="form.danmu_font" class="set-input" :disabled="!form.danmu_enabled" aria-label="弹幕字体" />
+          <input v-model="form.danmu_color" type="color" class="set-color" :disabled="!form.danmu_enabled" aria-label="弹幕颜色" />
+          <span class="sr-val">{{ form.danmu_color }}</span>
+        </div>
+        <div class="setting-row" :class="{ off: !form.danmu_enabled }">
+          <div class="sr-info"><b>强制覆盖颜色</b><small>忽略弹幕自带颜色</small></div>
+          <button class="switch" :class="{ on: form.danmu_force_override }" role="switch" :aria-checked="form.danmu_force_override" aria-label="强制覆盖弹幕颜色" @click="form.danmu_force_override = !form.danmu_force_override"><i /></button>
+        </div>
+        <div class="setting-row" :class="{ off: !form.danmu_enabled }">
+          <div class="sr-info"><b>行高</b><small>弹幕轨道间距倍率</small></div>
+          <input v-model.number="form.danmu_line_height" type="range" min="1" max="2.5" step="0.1" :disabled="!form.danmu_enabled" aria-label="弹幕行高" />
+          <span class="sr-val">{{ Number(form.danmu_line_height).toFixed(1) }}</span>
+        </div>
+        <div class="style-preview" aria-hidden="true">
+          <span :style="{ fontFamily: form.danmu_font, color: form.danmu_color, fontSize: form.danmu_font_size + 'px', lineHeight: form.danmu_line_height, opacity: form.danmu_opacity }">前方高能预警！！！</span>
+          <span :style="{ fontFamily: form.danmu_font, color: form.danmu_force_override ? form.danmu_color : '#ffd166', fontSize: form.danmu_font_size + 'px', lineHeight: form.danmu_line_height, opacity: form.danmu_opacity }">这画质绝了</span>
+        </div>
+        <p class="compat-note">兼容弹幕 API：内置默认（留空）或任意 danmu-api 兼容服务根地址，填入上方「接口地址」即可。</p>
       </section>
 
 <section class="setting-block glass">
-        <h3>本地代理</h3>
-        <p>Emby 接口、DuckLog、弹幕与播放流经代理；保存后即时生效不用重启。海报/背景图由 WebView 直接加载，不走代理。</p>
+        <h3>网络设置</h3>
+        <p>Emby 接口、DuckLog、弹幕与播放流的代理方式；保存后即时生效。海报/背景图由 WebView 直接加载，不走代理。</p>
         <div class="setting-row">
-          <div class="sr-info">
-            <b>启用代理</b>
-            <small>关闭则全部直连</small>
-          </div>
-          <button
-            class="switch" :class="{ on: form.proxy_enabled }" role="switch"
-            :aria-checked="form.proxy_enabled" aria-label="启用代理"
-            @click="form.proxy_enabled = !form.proxy_enabled"
-          ><i /></button>
+          <div class="sr-info"><b>代理模式</b><small>直连 / 跟随系统代理 / 自定义地址</small></div>
+          <select v-model="form.proxy_mode" class="set-select" aria-label="代理模式">
+            <option value="direct">直连</option><option value="system">系统代理</option><option value="custom">自定义</option>
+          </select>
         </div>
-        <div class="setting-row" :class="{ off: !form.proxy_enabled }">
-          <div class="sr-info">
-            <b>代理地址</b>
-            <small>http:// 或 socks5://，可带账号密码</small>
-          </div>
+        <div class="setting-row" :class="{ off: form.proxy_mode !== 'custom' }">
+          <div class="sr-info"><b>代理地址</b><small>http:// 或 socks5://，可带账号密码</small></div>
           <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
-            <input
-              v-model="form.proxy_url" :disabled="!form.proxy_enabled" type="password"
+            <input v-model="form.proxy_url" :disabled="form.proxy_mode !== 'custom'" type="password"
               placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-              autocomplete="off" spellcheck="false" aria-label="代理地址"
-            />
+              autocomplete="off" spellcheck="false" aria-label="代理地址" />
           </div>
-          <button class="btn ghost" :disabled="!form.proxy_enabled || proxyTesting" @click="testProxy">
-            {{ proxyTesting ? '测试中…' : '测试连接' }}
-          </button>
+          <button class="btn ghost" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试连接' }}</button>
         </div>
         <p v-if="proxyTestResult" class="proxy-result">{{ proxyTestResult }}</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>忽略 SSL 证书校验</b><small>仅自签证书服务器需要；开启后存在中间人风险，默认关</small></div>
+          <button class="switch" :class="{ on: form.ignore_ssl }" role="switch" :aria-checked="form.ignore_ssl" aria-label="忽略 SSL 证书校验" @click="toggleIgnoreSsl"><i /></button>
+        </div>
+        <p v-if="form.ignore_ssl" class="ssl-warn">⚠ 已忽略证书校验：连接不再验证服务器身份，请勿在不可信网络下使用。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>TMDB API Key</b><small>首页 hero 显示 TMDB 热门；留空使用内置默认，填自己的 Key 则覆盖默认</small></div>
+          <input v-model="form.tmdb_api_key" type="password" class="set-input" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="TMDB API Key" />
+        </div>
       </section>
 
       <section class="setting-block glass">
         <h3>Anime4K 默认档位</h3>
         <p>开始播放时默认应用的超分档位（详情页预选「自动」时生效）；播放中按 A 键可随时切换。动漫内容建议开启。</p>
-        <div class="seg">
-          <button
-            v-for="o in ANIME4K_OPTIONS" :key="o.v"
-            :class="{ on: form.anime4k_default === o.v }"
-            :aria-pressed="form.anime4k_default === o.v"
-            @click="form.anime4k_default = o.v"
-          >{{ o.label }}<small>{{ o.desc }}</small></button>
-        </div>
-        <div style="display:flex;gap:12px;margin-top:14px;flex-wrap:wrap">
-          <button class="btn capsule" :class="{ on: form.anime4k_restore }" :aria-pressed="form.anime4k_restore"
-            @click="form.anime4k_restore = !form.anime4k_restore">
-            Restore 线条修复：{{ form.anime4k_restore ? '开' : '关' }}
-          </button>
-          <button class="btn capsule" :class="{ on: form.anime4k_enhance }" :aria-pressed="form.anime4k_enhance"
-            @click="form.anime4k_enhance = !form.anime4k_enhance">
-            增强 Darken+Thin：{{ form.anime4k_enhance ? '开' : '关' }}
-          </button>
-        </div>
+        <Anime4kPicker
+          v-model="form.anime4k_default"
+          :restore="form.anime4k_restore" :enhance="form.anime4k_enhance"
+          @update:restore="form.anime4k_restore = $event"
+          @update:enhance="form.anime4k_enhance = $event"
+        />
         <p>播放器内手动切换的档位与开关会被记住，下次自动沿用。</p>
+      </section>
+
+      <section class="setting-block glass">
+        <h3>视频设置</h3>
+        <p>硬件解码与输出选项，下次播放生效。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>硬件解码</b><small>D3D11 Copy 兼容性最好；软解最吃 CPU</small></div>
+          <select v-model="form.hwdec" class="set-select" aria-label="硬件解码">
+            <option value="auto">自动</option><option value="d3d11-copy">D3D11 Copy</option>
+            <option value="d3d11">D3D11</option><option value="no">软解</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>显卡适配器</b><small>留空自动；可填适配器名称或序号（多显卡时指定）</small></div>
+          <input v-model="form.gpu_adapter" class="set-input" placeholder="自动" aria-label="显卡适配器" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>SDR 转 HDR</b><small>逆色调映射提升亮度，HDR 显示器上效果更明显</small></div>
+          <button class="switch" :class="{ on: form.sdr_to_hdr }" role="switch" :aria-checked="form.sdr_to_hdr" aria-label="SDR 转 HDR" @click="form.sdr_to_hdr = !form.sdr_to_hdr"><i /></button>
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>Anime4K 默认档</b><small>与下方 Anime4K 分组选择同步</small></div>
+          <select v-model="form.anime4k_default" class="set-select" aria-label="Anime4K 默认档">
+            <option value="off">关闭</option>
+            <option v-for="m in A4K_MODES" :key="m.id" :value="m.id">{{ m.label }}</option>
+          </select>
+        </div>
+      </section>
+
+      <section class="setting-block glass">
+        <h3>字幕样式</h3>
+        <p>主字幕样式下次播放生效；副字幕跟随主字幕渲染（mpv 无独立副字幕样式），其设置保留预览。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>主字幕</b><small>样式 / 字体 / 颜色</small></div>
+          <select v-model="form.sub_style" class="set-select" aria-label="主字幕样式">
+            <option value="default">默认</option><option value="outline">描边阴影</option><option value="box">背景框</option>
+          </select>
+          <input v-model="form.sub_font" class="set-input" aria-label="主字幕字体" />
+          <input v-model="form.sub_color" type="color" class="set-color" aria-label="主字幕颜色" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>副字幕</b><small>样式 / 字体 / 颜色（预览）</small></div>
+          <select v-model="form.sub2_style" class="set-select" aria-label="副字幕样式">
+            <option value="default">默认</option><option value="outline">描边阴影</option><option value="box">背景框</option>
+          </select>
+          <input v-model="form.sub2_font" class="set-input" aria-label="副字幕字体" />
+          <input v-model="form.sub2_color" type="color" class="set-color" aria-label="副字幕颜色" />
+        </div>
+        <div class="style-preview sub-preview" aria-hidden="true">
+          <span :style="subPreviewStyle(1)">主字幕预览：这是一句台词</span>
+          <span :style="subPreviewStyle(2)">Secondary subtitle preview</span>
+        </div>
       </section>
 
       <section class="setting-block glass">
@@ -352,16 +484,36 @@ onMounted(() => { resetAccent(); load() })
       </section>
 
       <section class="setting-block glass">
-        <h3>播放缓存</h3>
-        <p>mpv 前向缓存大小，网络抖动时可适当调大。当前：<b style="color:var(--text)">{{ form.cache_mb }} MB</b></p>
-        <div style="display:flex;align-items:center;gap:18px;max-width:560px">
-          <span style="color:var(--faint);font-size:13px">0</span>
-          <input v-model.number="form.cache_mb" type="range" min="0" max="2048" step="64" aria-label="播放缓存大小（MB）" />
-          <span style="color:var(--faint);font-size:13px">2048 MB</span>
-          <input
-            v-model.number="form.cache_mb" type="number" min="0" max="8192" aria-label="播放缓存数值（MB）"
-            style="width:110px;background:var(--bg-2);border:1px solid var(--border-strong);border-radius:10px;padding:9px 12px;outline:none"
-          />
+        <h3>储存与缓存</h3>
+        <p>已用空间为真实目录统计；清理只删缓存文件，不动账号与配置。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>截图保存位置</b><small>留空用默认目录</small></div>
+          <input v-model="form.screenshot_dir" class="set-input" placeholder="默认目录" aria-label="截图保存位置" />
+          <button class="btn capsule" @click="pickScreenshotDir">选择目录…</button>
+          <button v-if="form.screenshot_dir" class="btn capsule" @click="form.screenshot_dir = ''">恢复默认</button>
+        </div>
+        <div v-for="c in CACHE_ROWS" :key="c.kind" class="setting-row">
+          <div class="sr-info"><b>{{ c.label }}</b><small>{{ c.desc }}</small></div>
+          <span class="sr-val">{{ cacheStats ? fmtBytes(cacheStats[c.field]) : '统计中…' }}</span>
+          <button class="btn ghost" @click="clearCacheKind(c.kind, c.label)">清理</button>
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>MB / 天</small></div>
+          <input v-model.number="form.image_cache_mb" type="number" min="64" max="8192" class="set-num" aria-label="图片缓存上限 MB" />
+          <input v-model.number="form.image_cache_refresh_days" type="number" min="1" max="90" class="set-num" aria-label="图片缓存更新间隔天" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>保留播放缓存</b><small>关：退出播放后清理；开：保留到上限</small></div>
+          <button class="switch" :class="{ on: form.play_cache_keep }" role="switch" :aria-checked="form.play_cache_keep" aria-label="保留播放缓存" @click="form.play_cache_keep = !form.play_cache_keep"><i /></button>
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>播放缓存上限</b><small>mpv 前向缓存，当前 {{ form.cache_mb }} MB</small></div>
+          <input v-model.number="form.cache_mb" type="range" min="0" max="2048" step="64" aria-label="播放缓存上限 MB" />
+          <span class="sr-val">{{ form.cache_mb }} MB</span>
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>播放缓存位置</b><small>留空用默认目录</small></div>
+          <input v-model="form.play_cache_dir" class="set-input" placeholder="默认目录" aria-label="播放缓存位置" />
         </div>
       </section>
 
@@ -377,19 +529,6 @@ onMounted(() => { resetAccent(); load() })
             {{ duckBusy ? '等待浏览器授权…' : '登录 DuckLog' }}
           </button>
           <button v-else class="btn capsule danger" :disabled="duckBusy" @click="duckLogout">登出</button>
-        </div>
-      </section>
-
-      <section class="setting-block glass">
-        <h3>截图保存目录</h3>
-        <p>播放截图保存位置，留空用默认目录。</p>
-        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
-          <input
-            v-model="form.screenshot_dir" type="text" placeholder="默认目录" aria-label="截图保存目录"
-            style="flex:1;min-width:260px;background:var(--bg-2);border:1px solid var(--border-strong);border-radius:10px;padding:9px 12px;outline:none"
-          />
-          <button class="btn capsule" @click="pickScreenshotDir">选择目录…</button>
-          <button v-if="form.screenshot_dir" class="btn capsule" @click="form.screenshot_dir = ''">恢复默认</button>
         </div>
       </section>
 

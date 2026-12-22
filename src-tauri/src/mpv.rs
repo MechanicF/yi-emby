@@ -539,6 +539,13 @@ pub struct MpvArgsInput<'a> {
     pub proxy: Option<&'a str>,
     /// thumbfast.lua 路径（0.5.5）：Some 且嵌入模式才加载脚本
     pub thumbfast_script: Option<&'a std::path::Path>,
+    /// 视频/字幕设置（0.5.7）
+    pub hwdec: &'a str,
+    pub gpu_adapter: &'a str,
+    pub sdr_to_hdr: bool,
+    pub sub_style: &'a str,
+    pub sub_font: &'a str,
+    pub sub_color: &'a str,
 }
 
 /// 拼 mpv 命令行参数（纯逻辑，可单测）。所有参数走 Command::args 逐个传，
@@ -592,7 +599,40 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
         }
     }
     args.push(format!("--vo={}", input.mode.vo()));
-    args.push("--hwdec=auto-safe".to_string());
+    args.push(format!("--hwdec={}", match input.hwdec {
+        "d3d11-copy" => "d3d11va-copy",
+        "d3d11" => "d3d11va",
+        "no" => "no",
+        _ => "auto-safe",
+    }));
+    if !input.gpu_adapter.trim().is_empty() {
+        args.push(format!("--d3d11-adapter={}", input.gpu_adapter.trim()));
+    }
+    if input.sdr_to_hdr {
+        args.push("--inverse-tone-mapping=yes".to_string());
+        args.push("--target-peak=1000".to_string());
+    }
+    // 主字幕样式（副字幕 mpv 无独立样式选项，跟随主样式）
+    if !input.sub_font.trim().is_empty() {
+        args.push(format!("--sub-font={}", input.sub_font.trim()));
+    }
+    if !input.sub_color.trim().is_empty() {
+        args.push(format!("--sub-color={}", input.sub_color.trim()));
+    }
+    match input.sub_style {
+        "box" => {
+            args.push("--sub-border-style=background-box".to_string());
+            args.push("--sub-back-color=#99000000".to_string());
+            args.push("--sub-ass-override=force".to_string());
+        }
+        "outline" => {
+            args.push("--sub-border-style=outline-and-shadow".to_string());
+            args.push("--sub-border-size=2".to_string());
+            args.push("--sub-shadow-offset=1".to_string());
+            args.push("--sub-ass-override=force".to_string());
+        }
+        _ => {}
+    }
     args.push("--cache=yes".to_string());
     // 缓冲调优（0.5.5）：预读 60s、缓存上限 180s、起播不等满缓冲，
     // 慢服直串首帧更快、抖动时不断流。
@@ -757,8 +797,20 @@ pub fn start(
         first_candidate.kind
     ));
 
+    let (hwdec, gpu_adapter, sdr_to_hdr, sub_style, sub_font, sub_color, play_cache_dir, play_cache_keep) = {
+        let cfg = state.config.lock().unwrap();
+        let st = &cfg.settings;
+        (st.hwdec.clone(), st.gpu_adapter.clone(), st.sdr_to_hdr,
+         st.sub_style.clone(), st.sub_font.clone(), st.sub_color.clone(),
+         st.play_cache_dir.clone(), st.play_cache_keep)
+    };
     // cache-dir 预创建；失败就省略该参数（mpv 用默认缓存目录），不拦播放
-    let cache_dir = state.cache_dir.join("mpv-cache");
+    let cache_dir = if play_cache_dir.trim().is_empty() {
+        state.cache_dir.join("mpv-cache")
+    } else {
+        std::path::PathBuf::from(play_cache_dir.trim())
+    };
+    let _ = play_cache_keep; // 保留开关：关时由清理逻辑处理，播放不删
     let cache_dir = match std::fs::create_dir_all(&cache_dir) {
         Ok(()) if cache_dir.is_dir() => Some(cache_dir),
         other => {
@@ -812,6 +864,12 @@ pub fn start(
             url: &first_candidate.url,
             proxy: crate::util::current_proxy().as_deref(),
             thumbfast_script: thumbfast.as_deref(),
+            hwdec: &hwdec,
+            gpu_adapter: &gpu_adapter,
+            sdr_to_hdr,
+            sub_style: &sub_style,
+            sub_font: &sub_font,
+            sub_color: &sub_color,
         });
         util::log(&format!(
             "[mpv] 启动尝试 {}/{} [{}] 参数: {}",
@@ -1685,6 +1743,8 @@ mod tests {
             url: "https://video.1e.lol/Videos/1/stream.mkv?api_key=SECRET",
             proxy: None,
             thumbfast_script: None,
+            hwdec: "auto", gpu_adapter: "", sdr_to_hdr: false,
+            sub_style: "outline", sub_font: "", sub_color: "",
         })
     }
 
@@ -1732,6 +1792,8 @@ mod tests {
             cache_dir: None, log_file: None, cache_mb: 512, title: "t",
             start_sec: 0.0, glsl_shaders_arg: "", url: "", proxy: None,
             thumbfast_script: Some(Path::new(r"C:\app\mpv-scripts\thumbfast.lua")),
+            hwdec: "auto", gpu_adapter: "", sdr_to_hdr: false,
+            sub_style: "outline", sub_font: "", sub_color: "",
         };
         let args = build_mpv_args(&input);
         assert!(args.iter().any(|a| a.starts_with("--script=") && a.ends_with("thumbfast.lua")));

@@ -84,6 +84,7 @@ pub fn run() {
             }
             // 本地代理启动即生效（Emby/DuckLog/弹幕/mpv 共用全局）
             crate::util::set_current_proxy(cfg.effective_proxy());
+            crate::util::set_ignore_ssl(cfg.settings.ignore_ssl);
 
             app.manage(AppState {
                 config: Arc::new(Mutex::new(cfg)),
@@ -157,6 +158,11 @@ pub fn run() {
             commands::get_home,
             commands::get_items,
             commands::search_items,
+            commands::search_server,
+            commands::get_resume_all,
+            commands::tmdb_trending,
+            commands::cache_stats,
+            commands::clear_cache,
             commands::get_detail,
             commands::get_seasons,
             commands::get_episodes,

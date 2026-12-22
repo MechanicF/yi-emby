@@ -161,6 +161,14 @@ let settings = {
   screenshot_dir: '',
   anime4k_restore: true,
   anime4k_enhance: false,
+  proxy_mode: 'direct', ignore_ssl: false,
+  hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false,
+  sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
+  sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
+  danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',
+  danmu_force_override: false, danmu_line_height: 1.3,
+  image_cache_mb: 512, image_cache_refresh_days: 7,
+  play_cache_keep: false, play_cache_dir: '', tmdb_api_key: '',
 }
 
 function pub(item) { const { _hue, ...rest } = item; return clone(rest) }
@@ -450,6 +458,24 @@ export const mock = {
     if (!q) return []
     return items.filter((i) => i.name.toLowerCase().includes(q) || i.genres.join('').includes(q)).map(pub)
   },
+  async search_server({ server_id, query }) {
+    await delay(server_id === 'srv-emos' ? 160 : 420)
+    const q = (query || '').trim().toLowerCase()
+    if (!q) return []
+    const srv = servers.find((x) => x.id === server_id)
+    return items.filter((i) => i.name.toLowerCase().includes(q)).map((i) => ({ ...pub(i), server_id, server_name: srv?.server_name || srv?.name }))
+  },
+  async get_resume_all() {
+    await delay(200)
+    return items.filter((i) => i.progress_pct != null).slice(0, 12).map((i, idx) => ({
+      ...pub(i), server_id: servers[idx % servers.length]?.id,
+      server_name: servers[idx % servers.length]?.server_name || servers[idx % servers.length]?.name,
+      last_played_date: new Date(Date.now() - idx * 3600e3).toISOString(),
+    }))
+  },
+  async tmdb_trending() { return [] },
+  async cache_stats() { return { metadata_bytes: 184320, image_bytes: 52428800, danmu_bytes: 2097152, play_bytes: 314572800, screenshot_bytes: 7340032 } },
+  async clear_cache() { await delay(120); return 1048576 },
   async get_detail({ item_id }) {
     await delay(180)
     const item = findItem(item_id)

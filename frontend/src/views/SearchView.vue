@@ -1,102 +1,111 @@
 <script setup>
-import { ref, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { api } from '../api/client.js'
-import { navigate, toast } from '../store.js'
+import { navigate, toast, store, activeServer } from '../store.js'
 import { resetAccent } from '../utils/color.js'
 import PosterCard from '../components/PosterCard.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
 import EmptyState from '../components/EmptyState.vue'
 
 const props = defineProps({ initialQuery: { type: String, default: '' } })
-
 const query = ref(props.initialQuery || '')
-const results = ref([])
-const searching = ref(false)
+const groups = ref([])
 const searched = ref(false)
 const inputEl = ref(null)
 let timer = null
 let generation = 0
+const anyLoading = computed(() => groups.value.some((g) => g.status === 'loading'))
+const totalCount = computed(() => groups.value.reduce((n, g) => n + g.items.length, 0))
+
+function dedupeKey(it) {
+  if (it.tmdb_id) return `tmdb:${it.tmdb_id}`
+  const name = (it.series_name || it.name || '').trim().toLowerCase().replace(/\s+/g, '')
+  return `name:${name}:${it.year || ''}:${it.type || ''}`
+}
 
 async function runSearch(q) {
   const gen = ++generation
-  searching.value = true
-  try {
-    const res = await api.searchItems(q)
-    if (gen !== generation) return
-    results.value = res
-    searched.value = true
-  } catch (e) {
-    if (gen === generation) toast(e.message, 'error')
-  } finally {
-    if (gen === generation) searching.value = false
+  searched.value = true
+  let servers = store.servers || []
+  if (!servers.length) {
+    try { servers = await api.listServers(); store.servers = servers } catch { servers = [] }
   }
+  if (gen !== generation) return
+  const activeId = activeServer()?.id
+  const ordered = [...servers].sort((a, b) => (b.id === activeId) - (a.id === activeId))
+  groups.value = ordered.map((server) => ({ server, status: 'loading', items: [], error: '' }))
+  const seen = new Set()
+  await Promise.all(ordered.map(async (server, idx) => {
+    try {
+      const res = await api.searchServer(server.id, q)
+      if (gen !== generation) return
+      const items = []
+      for (const it of res || []) {
+        const key = dedupeKey(it)
+        if (seen.has(key)) continue
+        seen.add(key)
+        items.push(it)
+      }
+      groups.value[idx] = { server, status: 'done', items, error: '' }
+    } catch (e) {
+      if (gen !== generation) return
+      groups.value[idx] = { server, status: 'error', items: [], error: e?.message || '搜索失败' }
+    }
+  }))
 }
-
 function onInput() {
   clearTimeout(timer)
   const q = query.value.trim()
-  if (!q) { generation++; results.value = []; searched.value = false; searching.value = false; return }
-  searching.value = true
+  if (!q) { generation++; groups.value = []; searched.value = false; return }
   timer = setTimeout(() => runSearch(q), 320)
 }
-function submitNow() {
-  clearTimeout(timer)
-  const q = query.value.trim()
-  if (q) runSearch(q)
-}
-function clearQuery() {
-  query.value = ''
-  onInput()
-  inputEl.value?.focus()
-}
-
-// 首页搜索框带 query 进来（或已在搜索页时再次带入）
-watch(() => props.initialQuery, (q) => {
-  if (q && q !== query.value) {
-    query.value = q
-    submitNow()
+function submitNow() { clearTimeout(timer); const q = query.value.trim(); if (q) runSearch(q) }
+function clearQuery() { query.value = ''; onInput(); inputEl.value?.focus() }
+async function openResult(group, item) {
+  const sid = item.server_id || group.server.id
+  if (sid && activeServer()?.id !== sid) {
+    try {
+      await api.setActiveServer(sid)
+      store.servers = store.servers.map((s) => ({ ...s, active: s.id === sid }))
+      toast(`已切换到 ${group.server.server_name || group.server.name}`)
+    } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
   }
-})
-
-onMounted(() => {
-  resetAccent()
-  if (query.value.trim()) submitNow()
-  else inputEl.value?.focus()
-})
+  navigate('detail', { itemId: item.id })
+}
+watch(() => props.initialQuery, (q) => { if (q && q !== query.value) { query.value = q; submitNow() } })
+onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else inputEl.value?.focus() })
 </script>
 
 <template>
   <div class="page">
-    <div class="kicker">— 搜索</div>
+    <div class="kicker">— 聚合搜索</div>
     <h1 style="margin-bottom:20px">想看什么？</h1>
     <form class="search-box glass" @submit.prevent="submitNow">
       <span class="ico">⌕</span>
-      <input
-        ref="inputEl" v-model="query" type="text" placeholder="搜索电影、剧集、动漫…"
-        aria-label="搜索电影、剧集、动漫"
-        @input="onInput" @keydown.esc="clearQuery"
-      />
+      <input ref="inputEl" v-model="query" type="text" placeholder="在所有已添加服务器中搜索…"
+        aria-label="在所有已添加服务器中搜索" @input="onInput" @keydown.esc="clearQuery" />
       <button v-if="query" type="button" class="btn small capsule" @click="clearQuery">清除</button>
     </form>
-
-    <SkeletonRow v-if="searching" grid :count="10" />
-    <EmptyState
-      v-else-if="searched && !results.length"
-      :title="`没找到「${query}」`" desc="换个关键词试试，或确认内容已入库。"
-    />
-    <EmptyState
-      v-else-if="!searched" title="在全部媒体库中搜索"
-      desc="输入片名即可在当前服务器的全部媒体库中搜索。"
-    />
+    <EmptyState v-if="!searched" title="在全部服务器中搜索"
+      desc="输入片名，并行搜索所有已添加的服务器，结果按服务器分组、去重显示。" />
     <template v-else>
-      <p class="sub" style="margin-bottom:18px">找到 {{ results.length }} 个结果</p>
-      <div class="grid">
-        <PosterCard
-          v-for="(it, i) in results" :key="it.id" :item="it"
-          :index="Math.min(i, 18)"
-          @open="navigate('detail', { itemId: it.id })"
-        />
-      </div>
+      <p class="sub" style="margin-bottom:18px">找到 {{ totalCount }} 个结果{{ anyLoading ? '，其余服务器搜索中…' : '' }}</p>
+      <section v-for="g in groups" :key="g.server.id" class="search-group">
+        <div class="search-group-head">
+          <h3>{{ g.server.server_name || g.server.name }}</h3>
+          <span v-if="g.server.active" class="sg-active">当前服务器</span>
+          <span v-if="g.status === 'loading'" class="sg-loading">搜索中…</span>
+          <span v-else-if="g.status === 'error'" class="sg-err">{{ g.error }}</span>
+          <span v-else class="sg-count">{{ g.items.length }} 个结果</span>
+        </div>
+        <SkeletonRow v-if="g.status === 'loading'" grid :count="5" />
+        <div v-else-if="g.items.length" class="grid">
+          <PosterCard v-for="(it, i) in g.items" :key="it.id" :item="it" :index="Math.min(i, 18)" @open="openResult(g, it)" />
+        </div>
+        <p v-else-if="g.status === 'done'" class="sub">该服务器无结果</p>
+      </section>
+      <EmptyState v-if="!anyLoading && searched && totalCount === 0"
+        :title="`没找到「${query}」`" desc="换个关键词试试，或确认内容已入库。" />
     </template>
   </div>
 </template>

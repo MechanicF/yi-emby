@@ -334,6 +334,217 @@ pub async fn search_items(
     .await
 }
 
+/// 聚合搜索单服查询（0.5.7）：前端对每台服务器并行调用，渐进出结果。
+#[tauri::command]
+pub async fn search_server(
+    state: State<'_, AppState>,
+    server_id: String,
+    query: String,
+) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let query = query.trim().to_string();
+        if query.is_empty() { return Ok(Vec::new()); }
+        let server = {
+            let cfg = st.config.lock().unwrap();
+            cfg.servers.iter().find(|sv| sv.id == server_id).cloned()
+                .ok_or_else(|| "服务器不存在".to_string())?
+        };
+        let mut items = EmbyClient::from_server(&server, &st.device_id()).search(&query)?;
+        for it in &mut items {
+            it.server_id = Some(server.id.clone());
+            it.server_name = Some(server.server_name.clone().unwrap_or_else(|| server.name.clone()));
+        }
+        Ok(items)
+    }).await
+}
+
+#[derive(serde::Serialize)]
+pub struct TmdbItemDto {
+    pub tmdb_id: i64, pub name: String, pub year: Option<i64>,
+    pub overview: Option<String>, pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>, pub rating: Option<f64>,
+    pub media_type: String,
+}
+
+include!(concat!(env!("OUT_DIR"), "/tmdb_default.rs"));
+
+/// 内置默认 TMDB Key（0.5.8，Simon 授权默认使用其 Key）：
+/// 构建时由环境注入并 XOR 编码，源码/开源仓无明文，界面不显示；
+/// 设置里填自定义 Key 时优先用自定义，留空用默认。
+fn tmdb_default_key() -> String {
+    TMDB_DEFAULT_ENCODED.iter().map(|b| (b ^ 0x5A) as char).collect()
+}
+
+/// TMDB 热门 hero：自定义 Key 优先，留空用内置默认；
+/// 两者皆无返回空，前端兜底服务器热门。
+#[tauri::command]
+pub async fn tmdb_trending(state: State<'_, AppState>) -> Result<Vec<TmdbItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let custom = { st.config.lock().unwrap().settings.tmdb_api_key.clone() };
+        let key = if custom.trim().is_empty() { tmdb_default_key() } else { custom };
+        if key.trim().is_empty() { return Ok(Vec::new()); }
+        let url = format!("https://api.themoviedb.org/3/trending/all/day?language=zh-CN&api_key={}", emby::url_encode(key.trim()));
+        let agent = crate::emby::make_agent_pub();
+        let resp = agent.get(&url).call().map_err(|e| format!("TMDB 请求失败: {e}"))?;
+        let v: serde_json::Value = resp.into_json().map_err(|e| format!("TMDB 解析失败: {e}"))?;
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
+            for r in arr.iter().take(12) {
+                let name = r.get("title").or_else(|| r.get("name")).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+                if name.is_empty() { continue; }
+                let date = r.get("release_date").or_else(|| r.get("first_air_date")).and_then(|x| x.as_str()).unwrap_or("");
+                out.push(TmdbItemDto {
+                    tmdb_id: r.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                    name,
+                    year: date.get(0..4).and_then(|y| y.parse().ok()),
+                    overview: r.get("overview").and_then(|x| x.as_str()).map(|x| x.to_string()),
+                    poster_url: r.get("poster_path").and_then(|x| x.as_str()).map(|x| format!("https://image.tmdb.org/t/p/w500{x}")),
+                    backdrop_url: r.get("backdrop_path").and_then(|x| x.as_str()).map(|x| format!("https://image.tmdb.org/t/p/w1280{x}")),
+                    rating: r.get("vote_average").and_then(|x| x.as_f64()),
+                    media_type: r.get("media_type").and_then(|x| x.as_str()).unwrap_or("movie").to_string(),
+                });
+            }
+        }
+        Ok(out)
+    }).await
+}
+
+/// 首页继续观看聚合（0.5.7）：所有已登录服务器并行拉 Resume，
+/// 按 LastPlayedDate 倒序合并，标注来源；单服失败只记日志跳过。
+#[tauri::command]
+pub async fn get_resume_all(state: State<'_, AppState>) -> Result<Vec<ItemDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let servers = { st.config.lock().unwrap().servers.clone() };
+        let device_id = st.device_id();
+        let mut handles = Vec::new();
+        for server in servers {
+            let device_id = device_id.clone();
+            handles.push(std::thread::spawn(move || {
+                let name = server.server_name.clone().unwrap_or_else(|| server.name.clone());
+                match EmbyClient::from_server(&server, &device_id).resume() {
+                    Ok(mut items) => {
+                        for it in &mut items {
+                            it.server_id = Some(server.id.clone());
+                            it.server_name = Some(name.clone());
+                        }
+                        items
+                    }
+                    Err(e) => {
+                        util::log(&format!("[resume-all] {name} 拉取失败，跳过: {e}"));
+                        Vec::new()
+                    }
+                }
+            }));
+        }
+        let mut all: Vec<ItemDto> = handles.into_iter()
+            .flat_map(|h| h.join().unwrap_or_default()).collect();
+        all.sort_by(|a, b| b.last_played_date.cmp(&a.last_played_date));
+        all.truncate(60);
+        Ok(all)
+    }).await
+}
+
+fn dir_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for e in entries.flatten() {
+            if let Ok(meta) = e.metadata() {
+                if meta.is_dir() { total += dir_bytes(&e.path()); }
+                else { total += meta.len(); }
+            }
+        }
+    } else if let Ok(meta) = std::fs::metadata(path) {
+        total = meta.len();
+    }
+    total
+}
+
+fn cache_dirs(st: &AppState) -> Vec<(&'static str, std::path::PathBuf)> {
+    let play_dir = {
+        let cfg = st.config.lock().unwrap();
+        let custom = cfg.settings.play_cache_dir.trim().to_string();
+        if custom.is_empty() { st.cache_dir.join("mpv-cache") } else { std::path::PathBuf::from(custom) }
+    };
+    let shot_dir = {
+        let cfg = st.config.lock().unwrap();
+        let custom = cfg.settings.screenshot_dir.trim().to_string();
+        if custom.is_empty() { st.cache_dir.join("screenshots") } else { std::path::PathBuf::from(custom) }
+    };
+    vec![
+        ("metadata", st.config_dir.clone()),
+        ("image", st.cache_dir.join("images")),
+        ("danmu", st.cache_dir.join("danmu")),
+        ("play", play_dir),
+        ("screenshot", shot_dir),
+    ]
+}
+
+#[derive(Serialize)]
+pub struct CacheStatsDto {
+    pub metadata_bytes: u64,
+    pub image_bytes: u64,
+    pub danmu_bytes: u64,
+    pub play_bytes: u64,
+    pub screenshot_bytes: u64,
+}
+
+/// 储存与缓存真实占用（0.5.7）：逐目录统计字节数。
+#[tauri::command]
+pub async fn cache_stats(state: State<'_, AppState>) -> Result<CacheStatsDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let get = |k: &str| cache_dirs(&st).into_iter().find(|(n, _)| *n == k)
+            .map(|(_, p)| dir_bytes(&p)).unwrap_or(0);
+        Ok(CacheStatsDto {
+            metadata_bytes: get("metadata"),
+            image_bytes: get("image"),
+            danmu_bytes: get("danmu"),
+            play_bytes: get("play"),
+            screenshot_bytes: get("screenshot"),
+        })
+    }).await
+}
+
+/// 手动清理某类缓存（metadata 只清日志，不动 config.json）。
+#[tauri::command]
+pub async fn clear_cache(state: State<'_, AppState>, kind: String) -> Result<u64, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let dir = cache_dirs(&st).into_iter().find(|(n, _)| *n == kind)
+            .map(|(_, p)| p).ok_or_else(|| "未知缓存类型".to_string())?;
+        // DS P1：自定义目录防误删——拒绝根目录/过浅路径/系统目录
+        {
+            let comps = dir.components().count();
+            let lower = dir.to_string_lossy().to_ascii_lowercase();
+            if comps < 3 || lower.contains("\\windows") || lower.ends_with(":\\") {
+                return Err("缓存目录不安全，已拒绝清理".to_string());
+            }
+        }
+        let before = dir_bytes(&dir);
+        if kind == "metadata" {
+            for name in ["yiemby.log", "mpv.log"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        } else if dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    let path = e.path();
+                    if kind == "screenshot" {
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                        if ["png","jpg","jpeg","webp"].contains(&ext.as_str()) { let _ = std::fs::remove_file(&path); }
+                    } else if path.is_dir() && !path.is_symlink() { let _ = std::fs::remove_dir_all(&path); }
+                    else { let _ = std::fs::remove_file(&path); }
+                }
+            }
+        }
+        util::log(&format!("[cache] 清理 {kind} 释放 {before} B"));
+        Ok(before)
+    }).await
+}
+
 #[tauri::command]
 pub async fn get_detail(
     state: State<'_, AppState>,
@@ -1032,6 +1243,7 @@ pub fn set_settings(
     {
         let cfg = state.config.lock().unwrap();
         util::set_current_proxy(cfg.effective_proxy());
+        util::set_ignore_ssl(cfg.settings.ignore_ssl);
     }
     // 同步原生标题栏主题（与前端 UI 主题一致）；失败不拦保存，
     // 下次启动 lib.rs 会按 config 再 set 一次。
@@ -1121,7 +1333,7 @@ pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 dm.1e.lol，
+// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 内置默认弹幕服务，
 // 已探活无 token）。匹配与解析都是纯逻辑可单测；网络走 spawn_blocking，
 // 超时 15s，错误给人话、细节脱敏进日志。
 // danmu_enabled 开关由前端决定调不调命令，后端不拦截。
@@ -1164,13 +1376,23 @@ fn danmu_base_url(st: &AppState) -> Result<String, String> {
     Ok(base)
 }
 
-/// GET JSON（超时 15s）。错误只给人话；状态码/传输细节脱敏进日志。
+/// GET JSON（超时 20s + 失败重试一次；服务端 search 实测可达 4.5s+，
+/// 旧 6s 超时在慢网络全灭）。加载中前端只提示匹配中，不报失败。
 fn danmu_get_json(url: &str, action: &str) -> Result<Value, String> {
+    match danmu_get_json_once(url, action) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            util::log(&format!("[danmu] {action} 首次失败，重试一次: {e}"));
+            danmu_get_json_once(url, action)
+        }
+    }
+}
+fn danmu_get_json_once(url: &str, action: &str) -> Result<Value, String> {
     let agent = crate::util::with_current_proxy(
         ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(6))
-            .timeout_connect(std::time::Duration::from_secs(4))
-            .timeout_read(std::time::Duration::from_secs(6)),
+            .timeout(std::time::Duration::from_secs(20))
+            .timeout_connect(std::time::Duration::from_secs(8))
+            .timeout_read(std::time::Duration::from_secs(20)),
     )
     .build();
     let started = std::time::Instant::now();
@@ -1279,7 +1501,7 @@ fn title_match_score(query: &str, candidate: &str) -> f64 {
     60.0 * (2.0 * hits as f64 / (qb.len() + cb.len()) as f64)
 }
 
-/// 从集标题里抠集号（纯逻辑，可单测）。dm.1e.lol 实测标题形态：
+/// 从集标题里抠集号（纯逻辑，可单测）。内置默认弹幕服务 实测标题形态：
 /// 「【bilibili1】 第1话 冒险的结束」「【qq】 第1季[普通话版] 第12话」
 /// 「【migu】 《葬送的芙莉莲》01冒险的结束」「【qq】 铃芽之旅（原声版）」。
 /// 优先级：第N话/集/回（取最后一个）> EPn > 最后一个 <=999 的数字串
@@ -1662,7 +1884,7 @@ mod danmu_tests {
         assert_eq!(episode_number_from_title("EP03 开始"), Some(3));
         assert_eq!(episode_number_from_title("剧场版"), None);
         assert_eq!(episode_number_from_title(""), None);
-        // dm.1e.lol 实测标题形态（2026-12-22 探活）
+        // 内置默认弹幕服务 实测标题形态（2026-12-22 探活）
         assert_eq!(
             episode_number_from_title("【bilibili1】 第1话 冒险的结束"),
             Some(1)

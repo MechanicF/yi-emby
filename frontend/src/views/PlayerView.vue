@@ -3,6 +3,7 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { api } from '../api/client.js'
 import { goBack, toast, store } from '../store.js'
 import WindowControls from '../components/WindowControls.vue'
+import Anime4kPicker from '../components/Anime4kPicker.vue'
 import Danmaku from 'danmaku/dist/esm/danmaku.dom.js'
 import {
   fmtClock, episodeShort, epTitle, displayTitle,
@@ -39,6 +40,12 @@ const volume = ref(80)
 const speed = ref(1)
 const buffering = ref(true)
 const starting = ref(true) // start() 到 mpv file-loaded 之间
+const loadStuck = ref(false) // mpv 长时间无画面（黑屏卡死）提示
+let loadStuckTimer = null
+function armLoadStuck() {
+  clearTimeout(loadStuckTimer); loadStuck.value = false
+  loadStuckTimer = setTimeout(() => { if (starting.value) loadStuck.value = true }, 25000)
+}
 const loaded = ref(false)
 let cmdQueue = [] // 加载期操作排队，loaded 后顺序执行（seek 只留最新）
 const error = ref('')
@@ -237,6 +244,7 @@ async function start(item, { startTicks = 0, sourceId = null } = {}) {
   const seq = ++playSeq
   buffering.value = true
   starting.value = true
+  armLoadStuck()
   loaded.value = false
   cmdQueue = []
   error.value = ''
@@ -344,13 +352,13 @@ watch(() => store.settings, (s) => {
   a4kRestore.value = s.anime4k_restore !== false
   a4kEnhance.value = !!s.anime4k_enhance
 }, { immediate: true })
-function toggleA4kOpt(kind) {
+function toggleA4kOpt(kind, value) {
   if (kind === 'restore') {
-    a4kRestore.value = !a4kRestore.value
+    a4kRestore.value = value ?? !a4kRestore.value
     cmd('anime4k_restore', a4kRestore.value)
     toast(`Anime4K Restore：${a4kRestore.value ? '开' : '关'}`)
   } else {
-    a4kEnhance.value = !a4kEnhance.value
+    a4kEnhance.value = value ?? !a4kEnhance.value
     cmd('anime4k_enhance', a4kEnhance.value)
     toast(`Anime4K 增强（Darken+Thin）：${a4kEnhance.value ? '开' : '关'}`)
   }
@@ -654,6 +662,11 @@ const danmuSettings = computed(() => {
     opacity: clampNum(opacity, 0.1, 1, 0.85),
     fontSize: clampNum(s.danmu_font_size, 12, 48, 22),
     speed: clampNum(s.danmu_speed, 0.5, 2.5, 1),
+    style: ['scroll','top','bottom'].includes(s.danmu_style) ? s.danmu_style : 'scroll',
+    font: s.danmu_font || 'Microsoft YaHei UI',
+    color: /^#[0-9a-f]{6}$/i.test(s.danmu_color || '') ? s.danmu_color : '#FFFFFF',
+    forceOverride: s.danmu_force_override === true,
+    lineHeight: clampNum(s.danmu_line_height, 1, 2.5, 1.3),
   }
 })
 const danmuOn = ref(true)
@@ -711,17 +724,20 @@ function destroyDanmaku() {
 function buildDanmaku() {
   destroyDanmaku()
   if (!danmuLayerEl.value || !danmuList.length) return
-  const { fontSize, speed: speedSetting } = danmuSettings.value
+  const { fontSize, speed: speedSetting, style: danmuStyle, font, color: danmuForceColor, forceOverride, lineHeight } = danmuSettings.value
   danmaku = new Danmaku({
     container: danmuLayerEl.value,
     media: fakeMedia,
     comments: danmuList.map((c) => ({
       text: String(c.text).replace(/\s+/g, ' ').slice(0, 120),
-      mode: c.mode === 4 ? 'bottom' : c.mode === 5 ? 'top' : 'rtl',
+      mode: danmuStyle === 'top' ? 'top' : danmuStyle === 'bottom' ? 'bottom'
+        : c.mode === 4 ? 'bottom' : c.mode === 5 ? 'top' : 'rtl',
       time: c.time_sec,
       style: {
         fontSize: `${fontSize}px`,
-        color: danmuColor(c.color),
+        fontFamily: font,
+        lineHeight: String(lineHeight),
+        color: forceOverride ? danmuForceColor : danmuColor(c.color),
         textShadow: '1px 0 2px rgba(0,0,0,.9),-1px 0 2px rgba(0,0,0,.9),0 1px 2px rgba(0,0,0,.9),0 -1px 2px rgba(0,0,0,.9)',
       },
     })),
@@ -731,7 +747,7 @@ function buildDanmaku() {
   danmuSyncEvent()
 }
 // 字号/速度设置变化时重建（播放中改设置即时生效）
-watch(() => [danmuSettings.value.fontSize, danmuSettings.value.speed], () => {
+watch(() => [danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight], () => {
   if (danmuList.length) buildDanmaku()
 })
 
@@ -867,6 +883,7 @@ onMounted(async () => {
       loaded.value = true
       starting.value = false
       buffering.value = false
+      loadStuck.value = false; clearTimeout(loadStuckTimer)
       flushCmdQueue()
     }
   }))
@@ -942,9 +959,17 @@ onBeforeUnmount(() => {
           :style="{ opacity: danmuSettings.opacity }"
         />
         <div v-if="buffering && !error" class="buffering">
-          <div>
-            <div class="spinner" />
-            <p>正在加载影片… {{ rateLabel }}</p>
+          <div class="load-brand" role="status" aria-label="正在加载影片">
+            <div class="load-logo" aria-hidden="true">壹</div>
+            <div class="load-bar" aria-hidden="true"><i /></div>
+            <p class="load-meta">正在加载影片… {{ rateLabel }}</p>
+            <template v-if="loadStuck">
+              <p class="load-meta">画面长时间未出现，可能是线路卡住或解码异常</p>
+              <div style="display:flex;gap:12px">
+                <button class="btn primary" @click="start(current, { startTicks: Math.round(position * 10_000_000) })">重试播放</button>
+                <button class="btn" @click="exit">返回</button>
+              </div>
+            </template>
           </div>
         </div>
         <div v-if="error" class="p-error" @click.stop>
@@ -1113,17 +1138,12 @@ onBeforeUnmount(() => {
       >
         <template v-if="openMenu === 'anime4k'">
           <span class="ms-title">ANIME4K 超分</span>
-          <button
-            v-for="a in ANIME4K_OPTIONS" :key="a.v"
-            :class="{ on: anime4kState === a.v }" :aria-pressed="anime4kState === a.v"
-            @click="setAnime4k(a.v)"
-          >{{ a.label }}<small>{{ a.desc }}</small></button>
-          <button :class="{ on: a4kRestore }" :aria-pressed="a4kRestore" @click="toggleA4kOpt('restore')">
-            Restore {{ a4kRestore ? '开' : '关' }}<small>线条修复步</small>
-          </button>
-          <button :class="{ on: a4kEnhance }" :aria-pressed="a4kEnhance" @click="toggleA4kOpt('enhance')">
-            增强 {{ a4kEnhance ? '开' : '关' }}<small>Darken+Thin</small>
-          </button>
+          <Anime4kPicker
+            :model-value="anime4kState" :restore="a4kRestore" :enhance="a4kEnhance"
+            @update:model-value="setAnime4k"
+            @update:restore="(v) => toggleA4kOpt('restore', v)"
+            @update:enhance="(v) => toggleA4kOpt('enhance', v)"
+          />
         </template>
         <template v-else-if="openMenu === 'speed'">
           <span class="ms-title">播放速度</span>

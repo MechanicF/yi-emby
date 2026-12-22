@@ -162,6 +162,11 @@ pub struct ItemDto {
     pub collection_type: Option<String>,
     /// PremiereDate（ISO 日期时间字符串，前端自行格式化；Upcoming 靠它显示播出日）
     pub premiere_date: Option<String>,
+    /// UserData.LastPlayedDate（聚合继续观看按最近播放排序）
+    pub last_played_date: Option<String>,
+    /// 聚合来源服务器（单服接口为 None）
+    pub server_id: Option<String>,
+    pub server_name: Option<String>,
 }
 
 /// EmbyClient::home 的聚合结果（命令层再映射成 HomeDto）。
@@ -429,6 +434,9 @@ impl EmbyClient {
             official_rating: s(v, "OfficialRating"),
             collection_type: s(v, "CollectionType"),
             premiere_date: s(v, "PremiereDate"),
+            last_played_date: s(&user_data, "LastPlayedDate"),
+            server_id: None,
+            server_name: None,
         }
     }
 
@@ -747,28 +755,75 @@ pub struct EmbyClient {
 /// 全局共享 Agent：ureq Agent 克隆共享同一连接池。以前每个 EmbyClient
 /// 新建 Agent，命令之间无法复用 keep-alive/TLS，慢服务器上每次都付
 /// TCP+TLS 握手（真机点播放详情 10060 的放大因素之一）。
+pub fn make_agent_pub() -> ureq::Agent { make_agent() }
 fn make_agent() -> ureq::Agent {
-    // 连接池共享，但代理改了要即时生效：按当前代理地址缓存 Agent，
-    // 地址变了就重建（旧池随引用释放）。
-    static AGENT: std::sync::Mutex<Option<(Option<String>, ureq::Agent)>> =
+    // 连接池共享，但代理/SSL 设置改了要即时生效：按 (代理, ignore_ssl) 缓存。
+    static AGENT: std::sync::Mutex<Option<((Option<String>, bool), ureq::Agent)>> =
         std::sync::Mutex::new(None);
-    let proxy = crate::util::current_proxy();
+    let key = (crate::util::current_proxy(), crate::util::ignore_ssl());
     let mut slot = AGENT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_proxy, agent)) = slot.as_ref() {
-        if *cached_proxy == proxy {
+    if let Some((cached, agent)) = slot.as_ref() {
+        if *cached == key {
             return agent.clone();
         }
     }
-    let agent = crate::util::with_current_proxy(
-        ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(10)),
-    )
-    .build();
-    *slot = Some((proxy, agent.clone()));
+    let mut builder = ureq::AgentBuilder::new()
+        // 部分 Emby 反代/WAF（如 Cloudflare 前置）拦截 ureq 默认 UA，
+        // 用浏览器 UA 试探（0.5.7 plus.younoyes.com 403）
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .timeout(Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(10));
+    if key.1 {
+        builder = builder.tls_config(std::sync::Arc::new(no_verify_tls_config()));
+    }
+    let agent = crate::util::with_current_proxy(builder).build();
+    *slot = Some((key, agent.clone()));
     agent
+}
+
+/// 忽略证书校验的 rustls 配置（用户在网络设置显式开启，默认关）。
+fn no_verify_tls_config() -> rustls::ClientConfig {
+    #[derive(Debug)]
+    struct NoVerify;
+    impl rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+        .with_no_client_auth()
 }
 
 /// 请求策略：普通请求总超时 15s；详情/PlaybackInfo 放宽到 30s 并对
@@ -807,6 +862,19 @@ struct MappedError {
     /// HTTP 状态码（传输层错误为 None）。降级决策靠它，如 Latest 的
     /// 422「parentid should not be empty」要逐库带 ParentId 重拉。
     status: Option<u16>,
+    /// 403 且响应是网关/WAF 的 HTML 页（nginx/Cloudflare），非 Emby 本身
+    /// 的鉴权拒绝。登录文案据此区分「账号密码错误」与「被网关拦截」。
+    gateway_block: bool,
+}
+
+/// 403 响应体是不是网关/WAF 的 HTML 拦截页（纯逻辑，可单测）。
+fn is_gateway_block(code: u16, body: &str) -> bool {
+    if code != 403 {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    b.contains("<html") || b.contains("nginx") || b.contains("cloudflare")
+        || b.contains("just a moment") || b.contains("attention required")
 }
 
 fn is_timeout_text(t: &str) -> bool {
@@ -818,7 +886,11 @@ fn map_ureq_error(err: ureq::Error, action: &str) -> MappedError {
     match err {
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
+            let gateway_block = is_gateway_block(code, &body);
             let user = match code {
+                403 if gateway_block => format!(
+                    "{action}失败：被服务器网关/WAF 拦截（403），请检查地址与端口是否正确、是否需要开启本地代理，或换网络重试"
+                ),
                 401 | 403 => format!("{action}失败：登录已失效或无权限，请重新添加服务器"),
                 404 => format!("{action}失败：服务器上找不到该内容"),
                 500..=599 => format!("{action}失败：服务器繁忙，请稍后重试"),
@@ -829,6 +901,7 @@ fn map_ureq_error(err: ureq::Error, action: &str) -> MappedError {
                 detail: format!("HTTP {code} {}", util::truncate(body.trim(), 300)),
                 retryable: false,
                 status: Some(code),
+                gateway_block,
             }
         }
         ureq::Error::Transport(t) => {
@@ -838,7 +911,7 @@ fn map_ureq_error(err: ureq::Error, action: &str) -> MappedError {
             } else {
                 format!("{action}失败：无法连接服务器，请检查网络或服务器地址")
             };
-            MappedError { user, detail, retryable: true, status: None }
+            MappedError { user, detail, retryable: true, status: None, gateway_block: false }
         }
     }
 }
@@ -1016,6 +1089,7 @@ impl EmbyClient {
                                 detail: format!("HTTP {status} JSON 解析失败: {e}"),
                                 retryable: false,
                                 status: Some(status),
+                                gateway_block: false,
                             });
                         }
                     }
@@ -1144,7 +1218,7 @@ impl EmbyClient {
         username: &str,
         password: &str,
         device_id: &str,
-    ) -> Result<(String, String), (Option<u16>, String)> {
+    ) -> Result<(String, String), (Option<u16>, bool, String)> {
         let agent = make_agent();
         let url = format!("{address}/Users/AuthenticateByName");
         let resp = agent
@@ -1159,18 +1233,18 @@ impl EmbyClient {
                     util::redact_url(address),
                     m.detail
                 ));
-                (m.status, m.user)
+                (m.status, m.gateway_block, m.user)
             })?;
         let v: Value = resp.into_json().map_err(|e| {
             util::log(&format!("登录响应 JSON 解析失败: {e}"));
-            (None, "登录失败：服务器响应异常，请重试".to_string())
+            (None, false, "登录失败：服务器响应异常，请重试".to_string())
         })?;
         let token = s(&v, "AccessToken")
-            .ok_or((None, "登录失败：服务器未返回 AccessToken".to_string()))?;
+            .ok_or((None, false, "登录失败：服务器未返回 AccessToken".to_string()))?;
         let user_id = v
             .get("User")
             .and_then(|u| s(u, "Id"))
-            .ok_or((None, "登录失败：服务器未返回用户 ID".to_string()))?;
+            .ok_or((None, false, "登录失败：服务器未返回用户 ID".to_string()))?;
         Ok((token, user_id))
     }
 
@@ -1209,7 +1283,8 @@ impl EmbyClient {
 
     /// AuthenticateByName 登录（带地址探测）。密码只在此函数内存中使用，
     /// 绝不落盘/打日志。返回 (token, user_id, 实际命中的基地址)。
-    /// 区分失败：401/403=账号密码错误；两候选都 404=地址路径不对。
+    /// 区分失败：401=账号密码错误；403 网关 HTML=被 WAF 拦截；
+    /// 两候选都 404=地址路径不对。
     pub fn login(
         input_address: &str,
         username: &str,
@@ -1231,6 +1306,7 @@ impl EmbyClient {
             .collect();
         scored.sort_by_key(|(score, _)| *score);
         let mut saw_auth_error = false;
+        let mut saw_gateway_block = false;
         let mut saw_not_found = false;
         let mut last_user_msg = String::new();
         for (score, cand) in &scored {
@@ -1239,9 +1315,10 @@ impl EmbyClient {
             }
             match Self::login_attempt(cand, username, password, device_id) {
                 Ok((token, user_id)) => return Ok((token, user_id, cand.clone())),
-                Err((status, user)) => {
+                Err((status, gateway_block, user)) => {
                     last_user_msg = user;
                     match status {
+                        Some(403) if gateway_block => saw_gateway_block = true,
                         Some(401) | Some(403) => {
                             saw_auth_error = true;
                             // 探明是 Emby 根还 401，就是账号密码问题，不再换路径
@@ -1255,7 +1332,9 @@ impl EmbyClient {
                 }
             }
         }
-        if saw_auth_error && !saw_not_found {
+        if saw_gateway_block && !saw_auth_error {
+            Err("登录失败：被服务器网关/WAF 拦截（403，非账号密码问题）。请检查地址与端口是否正确（如是否需带端口/特定路径）、是否需要开启本地代理，或换网络后重试".to_string())
+        } else if saw_auth_error && !saw_not_found {
             Err("登录失败：账号或密码错误".to_string())
         } else if saw_not_found && !saw_auth_error {
             Err("登录失败：该地址下找不到 Emby 接口（已试带 /emby 与不带两种路径），请检查服务器地址与端口".to_string())
@@ -2132,6 +2211,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gateway_block_detection() {
+        assert!(is_gateway_block(403, "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>"));
+        assert!(is_gateway_block(403, "Attention Required! | Cloudflare"));
+        assert!(!is_gateway_block(403, "Access denied"));
+        assert!(!is_gateway_block(401, "<html>nginx</html>"));
+    }
+
+    #[test]
     fn normalize_bare_host_port() {
         assert_eq!(
             normalize_address("192.168.1.10:8096").unwrap(),
@@ -2346,6 +2433,7 @@ mod tests {
             detail: detail.into(),
             retryable: false,
             status,
+            gateway_block: false,
         };
         // emos 实锤：422 parentid should not be empty -> 逐库
         assert_eq!(

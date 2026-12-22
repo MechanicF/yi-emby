@@ -67,7 +67,7 @@ function open(v) {
         :title="v.name" @click="open(v)"
       >
         <span class="cat-cover">
-          <img v-if="v.backdrop_url || v.poster_url" :src="v.backdrop_url || v.poster_url" alt="" loading="lazy" />
+          <img decoding="async" v-if="v.backdrop_url || v.poster_url" :src="v.backdrop_url || v.poster_url" alt="" loading="lazy" />
           <span class="cat-name">{{ v.name }}</span>
         </span>
         <span class="cat-meta">

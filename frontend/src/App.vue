@@ -210,7 +210,7 @@ watch(() => effectiveRoute.value.name, async (name) => {
     :secondary-subtitle-track="effectiveRoute.params.secondarySubtitleTrack ?? null"
   />
 
-  <div v-else class="shell">
+  <div v-else class="shell" :class="{ 'home-immersive': effectiveRoute.name === 'home' }">
     <TopBar />
     <main class="main">
       <div :key="viewKey" class="page-anim" :class="`dir-${store.direction}`">

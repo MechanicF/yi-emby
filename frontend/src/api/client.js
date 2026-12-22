@@ -41,6 +41,11 @@ export const api = {
   getItems: ({ parentId, start = 0, limit = 60, sort = 'name', collectionType = null }) =>
     call('get_items', { parentId, start, limit, sort, collectionType }, { parent_id: parentId, start, limit, sort }),
   searchItems: (query) => call('search_items', { query }),
+  searchServer: (serverId, query) => call('search_server', { serverId, query }, { server_id: serverId, query }),
+  getResumeAll: () => call('get_resume_all'),
+  tmdbTrending: () => call('tmdb_trending'),
+  cacheStats: () => call('cache_stats'),
+  clearCache: (kind) => call('clear_cache', { kind }),
   getDetail: (itemId) => call('get_detail', { itemId }, { item_id: itemId }),
   getSeasons: (seriesId) => call('get_seasons', { seriesId }, { series_id: seriesId }),
   getEpisodes: (seriesId, seasonId) =>

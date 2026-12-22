@@ -10,6 +10,7 @@ import {
 } from '../utils/format.js'
 import Badges from '../components/Badges.vue'
 import TrackSelect from '../components/TrackSelect.vue'
+import Anime4kPicker from '../components/Anime4kPicker.vue'
 import EmptyState from '../components/EmptyState.vue'
 
 const props = defineProps({ itemId: { type: String, required: true } })
@@ -274,7 +275,6 @@ const resourceBadges = computed(() =>
   <div class="detail-page">
     <!-- 加载中：骨架 + 共享海报落位（FLIP 目标在信息带） -->
     <div v-if="loading" class="detail-card">
-      <div class="detail-stage skel" aria-hidden="true" />
       <div class="detail-band">
         <div class="detail-poster skel" data-shared-target aria-hidden="true" />
         <div class="detail-main">
@@ -300,28 +300,11 @@ const resourceBadges = computed(() =>
     </div>
 
     <template v-else-if="detail">
-      <div class="detail-card">
-        <!-- 全屏 backdrop：无图时深色渐变 + 衬线水印字兜底 -->
-        <section
-          class="detail-stage"
-          :style="{ '--ph-hue': placeholderHue(detail.series_name || detail.name) }"
-        >
-          <img decoding="async"
-            v-if="detail.backdrop_url || detail.poster_url" class="bg"
-            :class="{ 'poster-only': !detail.backdrop_url }"
-            :src="detail.backdrop_url || detail.poster_url" alt=""
-          />
-          <div
-            v-if="!detail.backdrop_url" class="detail-watermark" aria-hidden="true"
-          >{{ isEpisode && detail.series_name ? detail.series_name : detail.name }}</div>
-          <div class="shade" />
-          <svg class="contour-reveal" viewBox="0 0 1600 700" preserveAspectRatio="none" aria-hidden="true">
-            <path d="M-40,560 C260,470 420,610 720,520 C1020,430 1180,560 1640,450" />
-            <path d="M-40,620 C300,530 520,660 860,570 C1180,485 1320,600 1640,520" />
-            <path d="M-40,500 C220,420 380,545 660,465 C960,380 1120,500 1640,390" />
-          </svg>
+      <div class="detail-card" :style="{ '--ph-hue': placeholderHue(detail.series_name || detail.name) }">
+        <!-- 顶部只留返回与氛围渐变，海报/标题信息直接开始 -->
+        <div class="detail-toolbar">
           <button class="back-btn" title="返回" aria-label="返回" @click="goBack()">‹<span>返回</span></button>
-        </section>
+        </div>
 
         <!-- 底部信息带：海报 / 标题评分简介操作 / 资源面板 -->
         <div class="detail-band">
@@ -425,51 +408,7 @@ const resourceBadges = computed(() =>
 
               <div v-if="resourceItem.media_sources?.length > 1" class="pre-group">
                 <div class="pre-label">版本</div>
-                <div class="pre-chips">
-                  <button
-                    v-for="s in resourceItem.media_sources" :key="s.id"
-                    class="pre-chip" :class="{ on: s.id === mediaSourceId }"
-                    :aria-pressed="s.id === mediaSourceId"
-                    :title="s.name || '默认版本'"
-                    @click="mediaSourceId = s.id"
-                  >{{ s.name || '默认版本' }}</button>
-                </div>
-              </div>
-
-              <!-- 音轨/字幕改紧凑下拉：超长轨道名截断+徽标，不再撑乱面板 -->
-              <div v-if="selectedSource.audio_tracks?.length" class="pre-group">
-                <div class="pre-label">预选音轨</div>
-                <TrackSelect
-                  v-model="preAudio" :tracks="selectedSource.audio_tracks"
-                  fallback="音轨" qa="audio-select"
-                />
-              </div>
-
-              <div v-if="selectedSource.subtitle_tracks?.length" class="pre-group">
-                <div class="pre-label">预选字幕 · 双字幕</div>
-                <div class="pre-sub-label">主字幕</div>
-                <TrackSelect
-                  v-model="preSubtitle" :tracks="selectedSource.subtitle_tracks"
-                  fallback="字幕" allow-off
-                />
-                <div class="pre-sub-label">副字幕</div>
-                <TrackSelect
-                  v-model="preSecondary" :tracks="selectedSource.subtitle_tracks"
-                  fallback="字幕" allow-off
-                />
-              </div>
-
-              <div class="pre-group">
-                <div class="pre-label">画面增强 · Anime4K</div>
-                <div class="pre-chips">
-                  <button class="pre-chip" :class="{ on: preAnime4k === 'auto' }" :aria-pressed="preAnime4k === 'auto'" @click="preAnime4k = 'auto'">自动</button>
-                  <button
-                    v-for="a in ANIME4K_OPTIONS" :key="a.v"
-                    class="pre-chip" :class="{ on: preAnime4k === a.v }"
-                    :aria-pressed="preAnime4k === a.v"
-                    @click="preAnime4k = a.v"
-                  >{{ a.v === 'off' ? '关闭' : a.label }}</button>
-                </div>
+                <Anime4kPicker v-model="preAnime4k" show-auto />
                 <p class="pre-hint">自动 = 按设置档位，动漫开启、真人关闭；播放中可随时切换。</p>
               </div>
             </template>

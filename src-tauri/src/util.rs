@@ -285,6 +285,48 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
 // ---------------------------------------------------------------------------
 
 static CURRENT_PROXY: Mutex<Option<String>> = Mutex::new(None);
+static IGNORE_SSL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_ignore_ssl(v: bool) {
+    IGNORE_SSL.store(v, std::sync::atomic::Ordering::Relaxed);
+    if v { log("[tls] 已忽略 SSL 证书校验（用户开启）"); }
+}
+pub fn ignore_ssl() -> bool { IGNORE_SSL.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// 系统代理：环境变量优先，Windows 再读 WinINET 注册表 ProxyEnable/ProxyServer。
+pub fn system_proxy() -> Option<String> {
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                let cand = if v.contains("://") { v } else { format!("http://{v}") };
+                if let Ok(Some(p)) = validate_proxy_url(&cand) { return Some(p); }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let query = |name: &str| -> Option<String> {
+            let out = std::process::Command::new("reg")
+                .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings", "/v", name])
+                .output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines().find(|l| l.contains(name))
+                .and_then(|l| l.split_whitespace().last().map(|v| v.to_string()))
+        };
+        if query("ProxyEnable").as_deref() == Some("0x1") {
+            if let Some(server) = query("ProxyServer") {
+                // 形态 host:port 或 http=host:port;https=host:port
+                let picked = server.split(';')
+                    .find_map(|part| part.strip_prefix("https=").or_else(|| part.strip_prefix("http=")))
+                    .unwrap_or(&server);
+                let cand = format!("http://{}", picked.trim());
+                if let Ok(Some(p)) = validate_proxy_url(&cand) { return Some(p); }
+            }
+        }
+    }
+    None
+}
 
 /// 校验代理地址：http:// 或 socks5:// host:port，可带 user:pass@。
 /// 返回规范化地址（去尾斜杠）或人话错误。空串 = 未填。

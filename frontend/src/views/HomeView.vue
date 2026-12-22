@@ -5,7 +5,7 @@ import { store, navigate, toast, activeServer, serverDisplayName } from '../stor
 import { prefersReducedMotion } from '../utils/color.js'
 import {
   fmtRuntime, fmtClock, ticksToSec, itemBadges, anime4kLabelOf, fmtUpcoming,
-  episodeShort, cleanOverview, placeholderHue,
+  episodeShort, cleanOverview, placeholderHue, remainingLabel, displayTitle,
 } from '../utils/format.js'
 import RowSection from '../components/RowSection.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
@@ -33,7 +33,9 @@ const home = ref({ views: [], resume: [], latest: [], favorites: [], upcoming: [
 const rootEl = ref(null)
 
 // ---- hero 轮播 ----
+const tmdbItems = ref([])
 const heroItems = computed(() => {
+  if (tmdbItems.value.length) return tmdbItems.value.slice(0, 8)
   const seen = new Set()
   // H hero 轮播继续观看；无/不足继续观看时用收藏、最新入库兜底。
   // 缺 backdrop 也上，用衬线水印字兜底，不因缺图把 hero 让给有图的片。
@@ -79,6 +81,10 @@ function onHeroPointerUp(e) {
   heroDragX = null
   if (Math.abs(dx) > 60) heroGo(heroIdx.value + (dx < 0 ? 1 : -1))
 }
+function onHeroClick(e) {
+  if (e.target.closest('button')) return
+  if (hero.value?.is_tmdb) navigate('search', { query: hero.value.name })
+}
 function heroGo(i) {
   if (!heroItems.value.length) return
   heroIdx.value = (i + heroItems.value.length) % heroItems.value.length
@@ -101,8 +107,8 @@ const anime4kBadge = computed(() => {
   return v && v !== 'off' ? anime4kLabelOf(v) : ''
 })
 const heroBadges = computed(() =>
-  hero.value ? itemBadges(hero.value, { anime4k: hero.value.is_anime ? anime4kBadge.value : '' }) : [])
-const heroPlayable = computed(() => hero.value && ['Movie', 'Episode'].includes(hero.value.type))
+  hero.value ? itemBadges(hero.value, { anime4k: hero.value.is_anime ? anime4kBadge.value : '' }).filter((b) => b.kind !== 'gold') : [])
+const heroPlayable = computed(() => hero.value && !hero.value.is_tmdb && ['Movie', 'Episode'].includes(hero.value.type))
 const heroPlayLabel = computed(() => {
   const h = hero.value
   if (!h) return ''
@@ -111,19 +117,30 @@ const heroPlayLabel = computed(() => {
     const sec = ticksToSec(h.resume_ticks)
     return sec > 30 ? `继续播放 · ${fmtClock(sec)}` : '继续播放'
   }
+  if (h.is_tmdb) return '在我的服务器中查找'
   return h.type === 'Episode' ? `播放 ${episodeShort(h)}` : '立即播放'
 })
 
-function openItem(item) {
+async function ensureServer(item) {
+  if (item?.server_id && activeServer()?.id !== item.server_id) {
+    await api.setActiveServer(item.server_id)
+    store.servers = store.servers.map((x) => ({ ...x, active: x.id === item.server_id }))
+  }
+}
+async function openItem(item) {
+  if (item?.is_tmdb) { navigate('search', { query: item.name }); return }
+  try { await ensureServer(item) } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
   if (item.type === 'CollectionFolder') {
     navigate('library', { parentId: item.id, title: item.name })
   } else {
     navigate('detail', { itemId: item.id })
   }
 }
-function playHero() {
+async function playHero() {
   const h = hero.value
   if (!h) return
+  if (h.is_tmdb) { navigate('search', { query: h.name }); return }
+  try { await ensureServer(h) } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
   if (!heroPlayable.value) { openItem(h); return }
   navigate('player', {
     item: h, mediaSourceId: null, startTicks: h.resume_ticks || 0,
@@ -310,6 +327,25 @@ async function retrySingleWarning(epoch, first) {
   } catch { /* 静默 */ }
 }
 
+// 聚合继续观看（全服并行、最近播放排序）+ TMDB 热门 hero（无 Key 兜底服务器热门）
+async function loadAggregates(epoch) {
+  api.getResumeAll().then((items) => {
+    if (epoch !== store.homeEpoch || !items?.length) return
+    home.value = { ...home.value, resume: items }
+    store.resumeCount = items.length
+  }).catch(() => {})
+  api.tmdbTrending().then((items) => {
+    if (epoch !== store.homeEpoch || !items?.length) return
+    tmdbItems.value = items.map((t) => ({
+      id: `tmdb-${t.tmdb_id}`, name: t.name, type: t.media_type === 'tv' ? 'Series' : 'Movie',
+      year: t.year, overview: t.overview, poster_url: t.poster_url, backdrop_url: t.backdrop_url,
+      rating: t.rating, runtime_min: null, progress_pct: null, resume_ticks: 0,
+      series_name: null, genres: [], is_anime: false, is_tmdb: true,
+    }))
+    heroIdx.value = 0
+  }).catch(() => {})
+}
+
 async function load() {
   if (loadInFlight) return
   const epoch = store.homeEpoch
@@ -338,6 +374,7 @@ async function load() {
     if (epoch !== store.homeEpoch) return
     applyHome(data, { keepHero: !!cached, anchor: !cached })
     writeHomeCache(data)
+    loadAggregates(epoch)
     if (warningCountOf(data) === 1) retrySingleWarning(epoch, data)
   } catch (e) {
     if (epoch !== store.homeEpoch) return
@@ -393,6 +430,21 @@ onBeforeUnmount(() => {
 })
 
 const serverName = computed(() => serverDisplayName(activeServer()))
+// 0.5.8 首页改版：hero 底部继续播放聚合条带（全服 resume 前 4）
+const continueStrip = computed(() => (home.value.resume || []).slice(0, 4))
+const favBusy = ref(false)
+async function toggleHeroFavorite() {
+  const h = hero.value
+  if (!h || h.is_tmdb || favBusy.value) return
+  favBusy.value = true
+  const next = !h.is_favorite
+  try {
+    await ensureServer(h)
+    await api.setFavorite(h.id, next)
+    h.is_favorite = next
+    toast(next ? '已收藏' : '已取消收藏')
+  } catch (e) { toast(e?.message || '收藏失败', 'error') } finally { favBusy.value = false }
+}
 const isEmpty = computed(() =>
   !loading.value && !error.value &&
   !home.value.latest?.length && !home.value.resume?.length && !home.value.favorites?.length)
@@ -401,7 +453,7 @@ const isEmpty = computed(() =>
 <template>
   <div ref="rootEl" class="page home-page">
     <template v-if="loading">
-      <div class="hero skel" aria-hidden="true" />
+      <div class="hero hero-full skel" aria-hidden="true" />
       <p v-if="slowHint" class="home-slow-hint">服务器响应较慢，正在加载…</p>
       <SkeletonRow title="继续观看" wide :count="4" />
       <SkeletonRow title="最新入库" :count="7" />
@@ -458,10 +510,10 @@ const isEmpty = computed(() =>
 
       <!-- Hero 轮播 -->
       <section
-        v-if="hero" ref="heroEl" class="hero"
+        v-if="hero" ref="heroEl" class="hero hero-full"
         @mouseenter="heroPaused = true" @mouseleave="heroPaused = false"
         @focusin="heroPaused = true" @focusout="heroPaused = false"
-        @pointerdown="onHeroPointerDown" @pointerup="onHeroPointerUp"
+        @pointerdown="onHeroPointerDown" @pointerup="onHeroPointerUp" @click="onHeroClick"
       >
         <div class="hero-imgs">
           <img decoding="async"
@@ -471,6 +523,16 @@ const isEmpty = computed(() =>
           />
         </div>
         <div class="shade" />
+        <nav class="home-rail" aria-label="快捷导航">
+          <button class="rail-logo" title="壹Emby 首页" aria-label="首页" @click="navigate('home')">壹</button>
+          <button class="rail-btn on" title="首页" aria-label="首页" aria-current="page" @click="navigate('home')">⌂</button>
+          <button class="rail-btn" title="媒体库" aria-label="媒体库" @click="navigate('categories')">▦</button>
+          <button class="rail-btn" title="搜索" aria-label="搜索" @click="navigate('search')">⌕</button>
+          <button class="rail-btn" title="收藏" aria-label="收藏" @click="navigate('favorites')">♥</button>
+          <button class="rail-btn" title="继续观看" aria-label="继续观看" @click="navigate('continue')">◷</button>
+          <span class="rail-sp" />
+          <button class="rail-btn" title="设置" aria-label="设置" @click="navigate('settings')">⚙</button>
+        </nav>
         <div
           v-if="!hero.backdrop_url" class="hero-watermark" aria-hidden="true"
           :style="{ '--ph-hue': placeholderHue(hero.name) }"
@@ -481,10 +543,12 @@ const isEmpty = computed(() =>
         <div :key="hero.id" class="inner hero-content">
           <div class="kicker">
             <template v-if="hero.progress_pct != null">继续观看 · 已看 {{ Math.round(hero.progress_pct) }}%</template>
+            <template v-else-if="hero.is_tmdb">TMDB 热门 · 今日</template>
             <template v-else>今日精选{{ serverName ? ` · ${serverName}` : '' }}</template>
           </div>
           <h1 :title="hero.type === 'Episode' && hero.series_name ? hero.series_name : hero.name">{{ hero.type === 'Episode' && hero.series_name ? hero.series_name : hero.name }}</h1>
           <div class="meta">
+            <span v-if="hero.rating" class="hero-rating">★ {{ Number(hero.rating).toFixed(1) }}</span>
             <Badges :badges="heroBadges" />
             <span v-if="hero.year">{{ hero.year }}</span>
             <span v-if="hero.genres?.length">{{ hero.genres.join(' / ') }}</span>
@@ -493,8 +557,9 @@ const isEmpty = computed(() =>
           </div>
           <p v-if="cleanOverview(hero.overview)" class="ov">{{ cleanOverview(hero.overview) }}</p>
           <div class="actions">
-            <button class="btn primary big glow" @click="playHero">▶ {{ heroPlayable ? heroPlayLabel : '查看详情' }}</button>
+            <button class="btn primary big glow" @click="playHero">▶ {{ hero.is_tmdb ? heroPlayLabel : heroPlayable ? heroPlayLabel : '查看详情' }}</button>
             <button v-if="heroPlayable" class="btn big glass-btn" @click="openItem(hero)">详情</button>
+            <button v-if="!hero.is_tmdb" class="btn big hero-ghost" :disabled="favBusy" :aria-pressed="!!hero.is_favorite" @click="toggleHeroFavorite">{{ hero.is_favorite ? '♥ 已收藏' : '＋ 收藏' }}</button>
           </div>
         </div>
         <div v-if="sliverItems.length" class="hero-slivers">
@@ -513,6 +578,23 @@ const isEmpty = computed(() =>
               :style="{ '--ph-hue': placeholderHue(item.name) }"
             >{{ item.series_name || item.name }}</span>
           </button>
+        </div>
+        <div v-if="continueStrip.length" id="home-resume" class="hero-continue">
+          <div class="hc-head"><h2>继续播放</h2><small>全部服务器聚合 · 按最近播放</small></div>
+          <div class="hc-cards">
+            <button
+              v-for="it in continueStrip" :key="`${it.server_id || ''}-${it.id}`" class="hc-card"
+              :title="displayTitle(it)" @click="openItem(it)"
+            >
+              <img decoding="async" v-if="it.backdrop_url || it.poster_url" :src="it.backdrop_url || it.poster_url" alt="" loading="lazy" />
+              <span v-else class="hc-ph" :style="{ '--ph-hue': placeholderHue(it.name) }" />
+              <span class="hc-shade" />
+              <em v-if="it.server_name" class="hc-server">{{ it.server_name }}</em>
+              <b>{{ displayTitle(it) }}<template v-if="it.type === 'Episode' && it.episode_number"> 第 {{ it.episode_number }} 集</template></b>
+              <span class="hc-left">{{ remainingLabel(it) || (it.progress_pct != null ? `已看 ${Math.round(it.progress_pct)}%` : '') }}</span>
+              <i v-if="it.progress_pct != null" class="hc-progress" :style="{ width: Math.min(100, Math.max(0, it.progress_pct)) + '%' }" />
+            </button>
+          </div>
         </div>
         <div v-if="heroItems.length > 1" class="hero-dots">
           <button
@@ -539,7 +621,7 @@ const isEmpty = computed(() =>
         </div>
 
         <div
-          v-else-if="entry.id === 'resume' && sectionHasData('resume')"
+          v-else-if="entry.id === 'resume' && sectionHasData('resume') && !hero"
           id="home-resume" :class="{ flash: flashSection === 'resume' }"
         >
           <RowSection
