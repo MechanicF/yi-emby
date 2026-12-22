@@ -455,9 +455,12 @@ async function playNext() {
 }
 
 async function exit() {
+  if (leaving) return
   leaving = true // 主动退出：此后 player-error 不再 toast
-  try { await api.stopPlayer() } catch { /* leaving anyway */ }
-  if (document.fullscreenElement) { try { await document.exitFullscreen() } catch { /* noop */ } }
+  // 0.6.1：先返回再停播。stopPlayer 含 mpv quit 等待+进度上报，
+  // sidecar 串行 dispatch 时 await 它会把人卡在播放页（真机卡死）。
+  api.stopPlayer().catch(() => {})
+  if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}) }
   goBack()
 }
 
@@ -925,6 +928,8 @@ onMounted(async () => {
       armBlackWatchdog(current.value, Math.round(position.value * 10_000_000), null, playSeq)
     }
   }))
+  unlisteners.push(await api.on('media-key', ({ payload }) => { if (disposed) return; if (payload?.action === 'toggle') togglePause(); else if (payload?.action === 'next' && nextItem.value) playNext() }))
+  unlisteners.push(await api.on('player-escape', () => { if (disposed) return; if (openMenu.value) openMenu.value = null; else exit() }))
   unlisteners.push(await api.on('player-ended', () => {
     if (disposed) return
     if (nextItem.value) playNext()
@@ -964,7 +969,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="rootEl" class="player" :class="{ 'show-ui': showUi }" @mousemove="pokeUi">
-    <div class="p-top-hot" aria-hidden="true" @mouseenter="pokeUi" />
+    <div class="p-top-hot" aria-hidden="true" @mouseenter="pokeUi" @mousemove="pokeUi" />
+    <div class="p-bottom-hot" aria-hidden="true" @mouseenter="pokeUi" @mousemove="pokeUi" />
     <!-- 顶栏（布局空间，mpv 矩形之外） -->
     <header class="p-top" data-tauri-drag-region>
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
@@ -1264,7 +1270,8 @@ onBeforeUnmount(() => {
 
 /* 菜单条：底栏内覆盖（原在布局流里展开挤视频），内部滚动 */
 .menu-strip.popover {
-  position: absolute; left: 22px; right: 22px;
+  position: absolute; right: 22px; left: auto;
+  width: min(560px, calc(100% - 44px));
   bottom: calc(100% + 10px); /* 向上展开覆盖视频区下沿 */
   margin-top: 0; max-height: 46vh; padding: 12px 14px;
   align-content: flex-start; z-index: 20;
@@ -1287,4 +1294,14 @@ onBeforeUnmount(() => {
   font-weight: 600; line-height: 1.4;
 }
 .danmu-layer > div { font-weight: 600; line-height: 1.4; }
+</style>
+
+<style scoped>
+/* 0.6.1 底部唤出热区：底栏隐藏时 pointer-events 关闭，视频区 mousemove
+   被 mpv 子窗口吞掉，靠底部条接鼠标（与顶部热区对称） */
+.p-bottom-hot {
+  position: absolute; bottom: 0; left: 0; right: 0; height: 28px; z-index: 8;
+}
+.player.show-ui .p-bottom-hot { pointer-events: none; }
+.menu-strip.popover .a4k-picker { width: 100%; }
 </style>
