@@ -72,7 +72,7 @@ const form = ref({
   screenshot_dir: '',
   anime4k_restore: true,
   anime4k_enhance: false,
-  proxy_mode: 'direct', ignore_ssl: false,
+  proxy_mode: 'system', ignore_ssl: false,
   hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false, tmdb_api_key: '',
   sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
   sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
@@ -102,7 +102,7 @@ function normalize() {
   form.value.anime4k_restore = form.value.anime4k_restore !== false
   form.value.anime4k_enhance = !!form.value.anime4k_enhance
   const f = form.value
-  f.proxy_mode = ['direct','system','custom'].includes(f.proxy_mode) ? f.proxy_mode : (f.proxy_enabled ? 'custom' : 'direct')
+  f.proxy_mode = ['direct','system','custom'].includes(f.proxy_mode) ? f.proxy_mode : (f.proxy_enabled ? 'custom' : 'system')
   f.ignore_ssl = !!f.ignore_ssl
   f.hwdec = ['auto','d3d11-copy','d3d11','no'].includes(f.hwdec) ? f.hwdec : 'auto'
   f.gpu_adapter = f.gpu_adapter || ''; f.sdr_to_hdr = !!f.sdr_to_hdr; f.tmdb_api_key = f.tmdb_api_key || ''
@@ -275,17 +275,36 @@ const subPreviewStyle = (which) => {
   if (st === 'outline') return { ...base, textShadow: '1px 0 2px #000,-1px 0 2px #000,0 1px 2px #000,0 -1px 2px #000' }
   return base
 }
+const SETTING_CATS = [
+  { id: 'set-general', label: '通用' }, { id: 'set-network', label: '网络' },
+  { id: 'set-video', label: '视频' }, { id: 'set-subtitle', label: '字幕' },
+  { id: 'set-danmu', label: '弹幕' }, { id: 'set-cache', label: '缓存' },
+  { id: 'set-about', label: '关于' },
+]
+const activeCat = ref('set-general')
+function goCat(id) {
+  activeCat.value = id
+  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 onMounted(() => { resetAccent(); load() })
 </script>
 
 <template>
-  <div class="page" style="max-width:880px">
+  <div class="page settings-page">
     <div class="kicker">— 设置</div>
     <h1>设置</h1>
     <p class="sub" style="margin-bottom:30px">播放与记录偏好，保存后立即生效。</p>
     <div v-if="loading" class="spinner" />
-    <template v-else>
-      <section class="setting-block glass">
+    <div v-else class="settings-layout">
+      <nav class="settings-nav" aria-label="设置分类">
+        <button
+          v-for="c in SETTING_CATS" :key="c.id"
+          :class="{ on: activeCat === c.id }" :aria-current="activeCat === c.id ? 'true' : undefined"
+          @click="goCat(c.id)"
+        >{{ c.label }}</button>
+      </nav>
+      <div class="settings-main">
+      <section id="set-general" class="setting-block glass">
         <h3>外观</h3>
         <p>界面主题，切换立即预览，点下方「保存设置」后持久化。播放页始终保持影院黑，不受主题影响。</p>
         <div class="seg">
@@ -301,6 +320,107 @@ onMounted(() => { resetAccent(); load() })
       </section>
 
       <section class="setting-block glass">
+        <h3>首页栏目</h3>
+        <p>继续观看 / 收藏 / 我的栏目 / 最新入库 / 媒体库的顺序与显隐，在首页编辑模式里拖动编排。</p>
+        <UiButton variant="secondary" @click="navigate('home', { editNonce: Date.now() })">✎ 编辑首页栏目</UiButton>
+      </section>
+
+      <section class="setting-block glass">
+        <h3>DuckLog 观看记录</h3>
+        <p>登录后播放记录会同步到 DuckLog，点登录打开系统浏览器授权即可。</p>
+        <div class="duck-status-row">
+          <span v-if="form.ducklog_logged_in" style="display:inline-flex;align-items:center;gap:8px">
+            <span class="dot" />已登录{{ form.ducklog_username ? `：${form.ducklog_username}` : '' }}
+          </span>
+          <span v-else style="color:var(--muted)">未登录</span>
+          <UiButton v-if="!form.ducklog_logged_in" variant="secondary" :disabled="duckBusy" @click="duckLogin">
+            {{ duckBusy ? '等待浏览器授权…' : '登录 DuckLog' }}
+          </UiButton>
+          <UiButton v-else variant="destructive" :disabled="duckBusy" @click="duckLogout">登出</UiButton>
+        </div>
+      </section>
+
+      <section id="set-network" class="setting-block glass">
+        <h3>网络设置</h3>
+        <p>全局代理：Emby 接口、图片、弹幕、DuckLog、TMDB、播放流与热更新全部走代理，无直连例外。默认系统代理；保存后即时生效（图片需重启应用）。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>代理模式</b><small>直连 / 跟随系统代理 / 自定义地址</small></div>
+          <UiSelect v-model="form.proxy_mode" :options="[{value:'direct',label:'直连'},{value:'system',label:'系统代理'},{value:'custom',label:'自定义'}]" aria-label="代理模式" />
+        </div>
+        <div class="setting-row" :class="{ off: form.proxy_mode !== 'custom' }">
+          <div class="sr-info"><b>代理地址</b><small>http:// 或 socks5://，可带账号密码</small></div>
+          <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
+            <UiInput v-model="form.proxy_url" class="max-w-72" type="password" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false" aria-label="代理地址" :disabled="form.proxy_mode !== 'custom'" />
+          </div>
+          <UiButton variant="ghost" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试连接' }}</UiButton>
+        </div>
+        <p v-if="proxyTestResult" class="proxy-result">{{ proxyTestResult }}</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>忽略 SSL 证书校验</b><small>仅自签证书服务器需要；开启后存在中间人风险，默认关</small></div>
+          <UiSwitch :model-value="form.ignore_ssl" aria-label="忽略 SSL 证书校验" @update:modelValue="toggleIgnoreSsl" />
+        </div>
+        <p v-if="form.ignore_ssl" class="ssl-warn">⚠ 已忽略证书校验：连接不再验证服务器身份，请勿在不可信网络下使用。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>TMDB API Key</b><small>首页 hero 显示 TMDB 热门；留空使用内置默认，填自己的 Key 则覆盖默认</small></div>
+          <UiInput v-model="form.tmdb_api_key" class="max-w-72" type="password" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="TMDB API Key" />
+        </div>
+      </section>
+
+      <section id="set-video" class="setting-block glass">
+        <h3>Anime4K 默认档位</h3>
+        <p>开始播放时默认应用的超分档位（详情页预选「自动」时生效）；播放中按 A 键可随时切换。动漫内容建议开启。</p>
+        <Anime4kPicker
+          v-model="form.anime4k_default"
+          :restore="form.anime4k_restore" :enhance="form.anime4k_enhance"
+          @update:restore="form.anime4k_restore = $event"
+          @update:enhance="form.anime4k_enhance = $event"
+        />
+        <p>播放器内手动切换的档位与开关会被记住，下次自动沿用。</p>
+      </section>
+
+      <section class="setting-block glass">
+        <h3>视频设置</h3>
+        <p>硬件解码与输出选项，下次播放生效。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>硬件解码</b><small>D3D11 Copy 兼容性最好；软解最吃 CPU</small></div>
+          <UiSelect v-model="form.hwdec" :options="[{value:'auto',label:'自动'},{value:'d3d11-copy',label:'D3D11 Copy'},{value:'d3d11',label:'D3D11'},{value:'no',label:'软解'}]" aria-label="硬件解码" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>显卡适配器</b><small>留空自动；可填适配器名称或序号（多显卡时指定）</small></div>
+          <UiInput v-model="form.gpu_adapter" class="max-w-72" placeholder="自动" aria-label="显卡适配器" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>SDR 转 HDR</b><small>逆色调映射提升亮度，HDR 显示器上效果更明显</small></div>
+          <UiSwitch v-model="form.sdr_to_hdr" aria-label="SDR 转 HDR" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>Anime4K 默认档</b><small>与下方 Anime4K 分组选择同步</small></div>
+          <UiSelect v-model="form.anime4k_default" :options="[{value:'off',label:'关闭'}, ...A4K_MODES.map(m => ({value:m.id,label:m.label}))]" aria-label="Anime4K 默认档" />
+        </div>
+      </section>
+
+      <section id="set-subtitle" class="setting-block glass">
+        <h3>字幕样式</h3>
+        <p>主字幕样式下次播放生效；副字幕跟随主字幕渲染（mpv 无独立副字幕样式），其设置保留预览。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>主字幕</b><small>样式 / 字体 / 颜色</small></div>
+          <UiSelect v-model="form.sub_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="主字幕样式" />
+          <UiInput v-model="form.sub_font" class="max-w-72" aria-label="主字幕字体" />
+          <input v-model="form.sub_color" type="color" class="set-color" aria-label="主字幕颜色" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>副字幕</b><small>样式 / 字体 / 颜色（预览）</small></div>
+          <UiSelect v-model="form.sub2_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="副字幕样式" />
+          <UiInput v-model="form.sub2_font" class="max-w-72" aria-label="副字幕字体" />
+          <input v-model="form.sub2_color" type="color" class="set-color" aria-label="副字幕颜色" />
+        </div>
+        <div class="style-preview sub-preview" aria-hidden="true">
+          <span :style="subPreviewStyle(1)">主字幕预览：这是一句台词</span>
+          <span :style="subPreviewStyle(2)">Secondary subtitle preview</span>
+        </div>
+      </section>
+
+      <section id="set-danmu" class="setting-block glass">
         <h3>弹幕</h3>
         <p>播放时从弹幕接口拉取并滚动显示。接口地址留空使用内置默认，也可填自定义地址。</p>
         <div class="setting-row">
@@ -369,93 +489,7 @@ onMounted(() => { resetAccent(); load() })
         <p class="compat-note">兼容弹幕 API：内置默认（留空）或任意 danmu-api 兼容服务根地址，填入上方「接口地址」即可。</p>
       </section>
 
-<section class="setting-block glass">
-        <h3>网络设置</h3>
-        <p>Emby 接口、DuckLog、弹幕与播放流的代理方式；保存后即时生效。海报/背景图由 WebView 直接加载，不走代理。</p>
-        <div class="setting-row">
-          <div class="sr-info"><b>代理模式</b><small>直连 / 跟随系统代理 / 自定义地址</small></div>
-          <UiSelect v-model="form.proxy_mode" :options="[{value:'direct',label:'直连'},{value:'system',label:'系统代理'},{value:'custom',label:'自定义'}]" aria-label="代理模式" />
-        </div>
-        <div class="setting-row" :class="{ off: form.proxy_mode !== 'custom' }">
-          <div class="sr-info"><b>代理地址</b><small>http:// 或 socks5://，可带账号密码</small></div>
-          <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
-            <UiInput v-model="form.proxy_url" class="max-w-72" type="password" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false" aria-label="代理地址" :disabled="form.proxy_mode !== 'custom'" />
-          </div>
-          <UiButton variant="ghost" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试连接' }}</UiButton>
-        </div>
-        <p v-if="proxyTestResult" class="proxy-result">{{ proxyTestResult }}</p>
-        <div class="setting-row">
-          <div class="sr-info"><b>忽略 SSL 证书校验</b><small>仅自签证书服务器需要；开启后存在中间人风险，默认关</small></div>
-          <UiSwitch :model-value="form.ignore_ssl" aria-label="忽略 SSL 证书校验" @update:modelValue="toggleIgnoreSsl" />
-        </div>
-        <p v-if="form.ignore_ssl" class="ssl-warn">⚠ 已忽略证书校验：连接不再验证服务器身份，请勿在不可信网络下使用。</p>
-        <div class="setting-row">
-          <div class="sr-info"><b>TMDB API Key</b><small>首页 hero 显示 TMDB 热门；留空使用内置默认，填自己的 Key 则覆盖默认</small></div>
-          <UiInput v-model="form.tmdb_api_key" class="max-w-72" type="password" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="TMDB API Key" />
-        </div>
-      </section>
-
-      <section class="setting-block glass">
-        <h3>Anime4K 默认档位</h3>
-        <p>开始播放时默认应用的超分档位（详情页预选「自动」时生效）；播放中按 A 键可随时切换。动漫内容建议开启。</p>
-        <Anime4kPicker
-          v-model="form.anime4k_default"
-          :restore="form.anime4k_restore" :enhance="form.anime4k_enhance"
-          @update:restore="form.anime4k_restore = $event"
-          @update:enhance="form.anime4k_enhance = $event"
-        />
-        <p>播放器内手动切换的档位与开关会被记住，下次自动沿用。</p>
-      </section>
-
-      <section class="setting-block glass">
-        <h3>视频设置</h3>
-        <p>硬件解码与输出选项，下次播放生效。</p>
-        <div class="setting-row">
-          <div class="sr-info"><b>硬件解码</b><small>D3D11 Copy 兼容性最好；软解最吃 CPU</small></div>
-          <UiSelect v-model="form.hwdec" :options="[{value:'auto',label:'自动'},{value:'d3d11-copy',label:'D3D11 Copy'},{value:'d3d11',label:'D3D11'},{value:'no',label:'软解'}]" aria-label="硬件解码" />
-        </div>
-        <div class="setting-row">
-          <div class="sr-info"><b>显卡适配器</b><small>留空自动；可填适配器名称或序号（多显卡时指定）</small></div>
-          <UiInput v-model="form.gpu_adapter" class="max-w-72" placeholder="自动" aria-label="显卡适配器" />
-        </div>
-        <div class="setting-row">
-          <div class="sr-info"><b>SDR 转 HDR</b><small>逆色调映射提升亮度，HDR 显示器上效果更明显</small></div>
-          <UiSwitch v-model="form.sdr_to_hdr" aria-label="SDR 转 HDR" />
-        </div>
-        <div class="setting-row">
-          <div class="sr-info"><b>Anime4K 默认档</b><small>与下方 Anime4K 分组选择同步</small></div>
-          <UiSelect v-model="form.anime4k_default" :options="[{value:'off',label:'关闭'}, ...A4K_MODES.map(m => ({value:m.id,label:m.label}))]" aria-label="Anime4K 默认档" />
-        </div>
-      </section>
-
-      <section class="setting-block glass">
-        <h3>字幕样式</h3>
-        <p>主字幕样式下次播放生效；副字幕跟随主字幕渲染（mpv 无独立副字幕样式），其设置保留预览。</p>
-        <div class="setting-row">
-          <div class="sr-info"><b>主字幕</b><small>样式 / 字体 / 颜色</small></div>
-          <UiSelect v-model="form.sub_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="主字幕样式" />
-          <UiInput v-model="form.sub_font" class="max-w-72" aria-label="主字幕字体" />
-          <input v-model="form.sub_color" type="color" class="set-color" aria-label="主字幕颜色" />
-        </div>
-        <div class="setting-row">
-          <div class="sr-info"><b>副字幕</b><small>样式 / 字体 / 颜色（预览）</small></div>
-          <UiSelect v-model="form.sub2_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="副字幕样式" />
-          <UiInput v-model="form.sub2_font" class="max-w-72" aria-label="副字幕字体" />
-          <input v-model="form.sub2_color" type="color" class="set-color" aria-label="副字幕颜色" />
-        </div>
-        <div class="style-preview sub-preview" aria-hidden="true">
-          <span :style="subPreviewStyle(1)">主字幕预览：这是一句台词</span>
-          <span :style="subPreviewStyle(2)">Secondary subtitle preview</span>
-        </div>
-      </section>
-
-      <section class="setting-block glass">
-        <h3>首页栏目</h3>
-        <p>继续观看 / 收藏 / 我的栏目 / 最新入库 / 媒体库的顺序与显隐，在首页编辑模式里拖动编排。</p>
-        <UiButton variant="secondary" @click="navigate('home', { editNonce: Date.now() })">✎ 编辑首页栏目</UiButton>
-      </section>
-
-      <section class="setting-block glass">
+<section id="set-cache" class="setting-block glass">
         <h3>储存与缓存</h3>
         <p>已用空间为真实目录统计；清理只删缓存文件，不动账号与配置。</p>
         <div class="setting-row">
@@ -470,7 +504,7 @@ onMounted(() => { resetAccent(); load() })
           <UiButton variant="ghost" size="sm" @click="clearCacheKind(c.kind, c.label)">清理</UiButton>
         </div>
         <div class="setting-row">
-          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>MB / 天</small></div>
+          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>上限按约 0.5MB/张换算内存条目数；更新间隔未生效（WebView 自行管理磁盘缓存）</small></div>
           <UiInput v-model.number="form.image_cache_mb" class="w-28" type="number" aria-label="图片缓存上限 MB" min="64" max="8192" />
           <UiInput v-model.number="form.image_cache_refresh_days" class="w-28" type="number" aria-label="图片缓存更新间隔天" min="1" max="90" />
         </div>
@@ -489,22 +523,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <section class="setting-block glass">
-        <h3>DuckLog 观看记录</h3>
-        <p>登录后播放记录会同步到 DuckLog，点登录打开系统浏览器授权即可。</p>
-        <div class="duck-status-row">
-          <span v-if="form.ducklog_logged_in" style="display:inline-flex;align-items:center;gap:8px">
-            <span class="dot" />已登录{{ form.ducklog_username ? `：${form.ducklog_username}` : '' }}
-          </span>
-          <span v-else style="color:var(--muted)">未登录</span>
-          <UiButton v-if="!form.ducklog_logged_in" variant="secondary" :disabled="duckBusy" @click="duckLogin">
-            {{ duckBusy ? '等待浏览器授权…' : '登录 DuckLog' }}
-          </UiButton>
-          <UiButton v-else variant="destructive" :disabled="duckBusy" @click="duckLogout">登出</UiButton>
-        </div>
-      </section>
-
-      <section class="setting-block glass">
+      <section id="set-about" class="setting-block glass">
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
         <div style="display:flex;align-items:center;gap:14px">
@@ -518,6 +537,7 @@ onMounted(() => { resetAccent(); load() })
       <UiButton size="lg" :disabled="saving" @click="save()">
         {{ saving ? '保存中…' : '保存设置' }}
       </UiButton>
-    </template>
+      </div>
+    </div>
   </div>
 </template>

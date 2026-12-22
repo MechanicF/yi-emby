@@ -23,7 +23,7 @@ const SECTION_DEFS = [
   { id: 'favorites', label: '我的收藏', desc: '收藏的电影与剧集' },
   { id: 'bento', label: '我的栏目', desc: '追剧日历 · DuckLog · 精选' },
   { id: 'latest', label: '最新入库', desc: '服务器最近添加的内容' },
-  { id: 'libraries', label: '媒体库', desc: '当前服务器的全部媒体库' },
+  { id: 'libraries', label: '媒体库', desc: '所有服务器的媒体库' },
 ]
 const DEFAULT_LAYOUT = SECTION_DEFS.map((s) => ({ id: s.id, visible: true }))
 
@@ -286,15 +286,16 @@ const slowHint = ref(false)
 let slowTimer = null
 let loadInFlight = false
 
+const homeCacheKey = () => store.servers.map((x) => x.id).sort().join(',')
 function readHomeCache() {
-  const serverId = activeServer()?.id
-  if (!serverId) return null
-  return store.homeCache?.serverId === serverId ? store.homeCache.data : null
+  const key = homeCacheKey()
+  if (!key) return null
+  return store.homeCache?.serverId === key ? store.homeCache.data : null
 }
 function writeHomeCache(data) {
-  const serverId = activeServer()?.id
-  if (!serverId || !data) return
-  store.homeCache = { serverId, data, at: Date.now() }
+  const key = homeCacheKey()
+  if (!key || !data) return
+  store.homeCache = { serverId: key, data, at: Date.now() }
 }
 
 function applyHome(data, { keepHero = false, anchor = true } = {}) {
@@ -302,7 +303,10 @@ function applyHome(data, { keepHero = false, anchor = true } = {}) {
     views: [], resume: [], latest: [], favorites: [], upcoming: [], warnings: [],
     ...data,
   }
-  store.views = home.value.views || []
+  // 分类页只跟当前服：从聚合 views 里按来源过滤（切服后缓存也能即时对齐）
+  const actViews = (home.value.views || []).filter((v) => v.server_id === activeServer()?.id)
+  store.views = actViews.length ? actViews
+    : (home.value.active_views?.length ? home.value.active_views : (home.value.views || []))
   store.resumeCount = home.value.resume?.length ?? null
   store.favoritesCount = home.value.favorites?.length ?? null
   if (!keepHero) heroIdx.value = 0
@@ -318,7 +322,7 @@ function applyHome(data, { keepHero = false, anchor = true } = {}) {
 // 更少才替换（缺的栏目补上），否则保持现状、无黄条。
 async function retrySingleWarning(epoch, first) {
   try {
-    const again = await api.getHome()
+    const again = await api.getHomeAll()
     if (epoch !== store.homeEpoch) return
     if (warningCountOf(again) < warningCountOf(first)) {
       applyHome(again, { keepHero: true, anchor: false })
@@ -329,11 +333,6 @@ async function retrySingleWarning(epoch, first) {
 
 // 聚合继续观看（全服并行、最近播放排序）+ TMDB 热门 hero（无 Key 兜底服务器热门）
 async function loadAggregates(epoch) {
-  api.getResumeAll().then((items) => {
-    if (epoch !== store.homeEpoch || !items?.length) return
-    home.value = { ...home.value, resume: items }
-    store.resumeCount = items.length
-  }).catch(() => {})
   api.tmdbTrending().then((items) => {
     if (epoch !== store.homeEpoch || !items?.length) return
     tmdbItems.value = items.map((t) => ({
@@ -355,6 +354,7 @@ async function load() {
   if (cached && store.homeCache?.at && Date.now() - store.homeCache.at < 60_000) {
     applyHome(cached)
     loading.value = false
+    loadAggregates(epoch)
     return
   }
   if (cached) {
@@ -365,15 +365,15 @@ async function load() {
     loading.value = true
     slowHint.value = false
     clearTimeout(slowTimer)
-    slowTimer = setTimeout(() => { slowHint.value = true }, 3500)
+    slowTimer = setTimeout(() => { slowHint.value = true }, 1500)
   }
   loadInFlight = true
   try {
-    const data = await api.getHome()
+    const data = await api.getHomeAll()
     // 切服后旧请求晚返回不得污染新服务器 views/counts（DS P1-1）
     if (epoch !== store.homeEpoch) return
     applyHome(data, { keepHero: !!cached, anchor: !cached })
-    writeHomeCache(data)
+    if (!data.warnings?.length) writeHomeCache(data) // 部分失败不缓存，下次重试
     loadAggregates(epoch)
     if (warningCountOf(data) === 1) retrySingleWarning(epoch, data)
   } catch (e) {
@@ -464,10 +464,7 @@ const isEmpty = computed(() =>
         <span style="flex:1">{{ error }}</span>
         <button class="btn small" @click="load">重试</button>
       </div>
-      <div v-else-if="uniqueWarnings.length >= 2" class="error-box warn">
-        <span style="flex:1">部分内容加载失败：{{ uniqueWarnings.join('；') }}</span>
-        <button class="btn small" @click="load">重试</button>
-      </div>
+      <!-- 部分栏目失败（收藏超时等）静默降级，不弹条遮挡内容（0.5.10） -->
 
       <!-- 编辑模式：栏目编排 -->
       <section v-if="editing" class="edit-panel glass">
@@ -530,8 +527,6 @@ const isEmpty = computed(() =>
           <button class="rail-btn" title="搜索" aria-label="搜索" @click="navigate('search')">⌕</button>
           <button class="rail-btn" title="收藏" aria-label="收藏" @click="navigate('favorites')">♥</button>
           <button class="rail-btn" title="继续观看" aria-label="继续观看" @click="navigate('continue')">◷</button>
-          <span class="rail-sp" />
-          <button class="rail-btn" title="设置" aria-label="设置" @click="navigate('settings')">⚙</button>
         </nav>
         <div
           v-if="!hero.backdrop_url" class="hero-watermark" aria-hidden="true"
@@ -715,11 +710,11 @@ const isEmpty = computed(() =>
         <section v-else-if="entry.id === 'libraries' && sectionHasData('libraries')" class="row-section reveal">
           <div class="row-head">
             <h2>媒体库</h2>
-            <span class="row-sub">随当前服务器动态生成</span>
+            <span class="row-sub">所有已登录服务器 · 点击进入对应服务器</span>
           </div>
           <div class="row-scroll">
             <div
-              v-for="(v, i) in home.views" :key="v.id" class="poster-card wide lib-card"
+              v-for="(v, i) in home.views" :key="`${v.server_id || ''}-${v.id}`" class="poster-card wide lib-card"
               :style="{ '--i': i }" role="button" tabindex="0"
               :aria-label="v.name" :title="v.name"
               @click="openItem(v)" @keydown.enter.prevent="openItem(v)"
@@ -735,7 +730,7 @@ const isEmpty = computed(() =>
                   <div class="ph-sub">媒体库</div>
                 </div>
                 <div class="lib-shade" />
-                <div class="lib-name">{{ v.name }}</div>
+                <div class="lib-name">{{ v.name }}<small v-if="v.server_name" class="lib-server">{{ v.server_name }}</small></div>
                 <div v-if="v.child_count != null" class="lib-count">{{ v.child_count }} 部</div>
               </div>
             </div>

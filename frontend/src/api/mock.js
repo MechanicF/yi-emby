@@ -161,7 +161,7 @@ let settings = {
   screenshot_dir: '',
   anime4k_restore: true,
   anime4k_enhance: false,
-  proxy_mode: 'direct', ignore_ssl: false,
+  proxy_mode: 'system', ignore_ssl: false,
   hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false,
   sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
   sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
@@ -464,6 +464,15 @@ export const mock = {
     if (!q) return []
     const srv = servers.find((x) => x.id === server_id)
     return items.filter((i) => i.name.toLowerCase().includes(q)).map((i) => ({ ...pub(i), server_id, server_name: srv?.server_name || srv?.name }))
+  },
+  async get_home_all() {
+    const h = await this.get_home()
+    const tag = (list) => list.map((i, idx) => ({ ...i,
+      server_id: servers[idx % servers.length]?.id,
+      server_name: servers[idx % servers.length]?.server_name || servers[idx % servers.length]?.name }))
+    return { ...h, views: tag(h.views), active_views: h.views,
+      resume: tag(h.resume), latest: tag(h.latest),
+      favorites: tag(h.favorites), upcoming: tag(h.upcoming) }
   },
   async get_resume_all() {
     await delay(200)

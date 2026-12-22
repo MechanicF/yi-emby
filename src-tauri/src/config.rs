@@ -45,7 +45,7 @@ pub fn default_home_layout() -> String {
 // ---------------------------------------------------------------------------
 
 pub const DEFAULT_THEME: &str = "light";
-pub const DEFAULT_DANMU_API_URL: &str = "https://内置默认弹幕服务";
+pub const DEFAULT_DANMU_API_URL: &str = "https://dm.1e.lol";
 pub const DEFAULT_DANMU_OPACITY: f64 = 0.85;
 pub const DEFAULT_DANMU_FONT_SIZE: i64 = 22;
 pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
@@ -178,7 +178,7 @@ pub struct StoredSettings {
     /// 弹幕开关（0.4.0，旧配置缺省开）。
     #[serde(default = "default_danmu_enabled")]
     pub danmu_enabled: bool,
-    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 内置默认弹幕服务）。
+    /// 弹幕 API 基地址（弹弹play 兼容接口，0.4.0，旧配置缺省 dm.1e.lol）。
     /// 空串 = 用户清空，danmu 命令报错提示，不自动恢复默认。
     #[serde(default = "default_danmu_api_url")]
     pub danmu_api_url: String,
@@ -626,13 +626,16 @@ impl Config {
     pub fn effective_proxy_mode(&self) -> String {
         let m = validate_enum(&self.settings.proxy_mode, &["direct","system","custom"], "");
         if !m.is_empty() { return m; }
-        if self.settings.proxy_enabled { "custom".into() } else { "direct".into() }
+        if self.settings.proxy_enabled { "custom".into() } else { "system".into() } // 0.5.10 默认系统代理
     }
 
     /// 生效的代理：按模式取自定义/系统代理，直连返回 None。
     pub fn effective_proxy(&self) -> Option<String> {
         match self.effective_proxy_mode().as_str() {
-            "custom" => crate::util::validate_proxy_url(&self.settings.proxy_url).ok().flatten(),
+            "custom" => match crate::util::validate_proxy_url(&self.settings.proxy_url) {
+                Ok(v) => v,
+                Err(e) => { crate::util::log(&format!("[proxy] 自定义代理地址无效，本次直连: {e}")); None }
+            },
             "system" => crate::util::system_proxy(),
             _ => None,
         }
@@ -749,7 +752,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(text).unwrap();
         assert_eq!(cfg.settings.theme, "light");
         assert!(cfg.settings.danmu_enabled);
-        assert_eq!(cfg.settings.danmu_api_url, "https://内置默认弹幕服务");
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
         assert_eq!(cfg.settings.danmu_opacity, 0.85);
         assert_eq!(cfg.settings.danmu_font_size, 22);
         assert_eq!(cfg.settings.danmu_speed, 1.0);
@@ -842,12 +845,12 @@ mod tests {
         assert_eq!(validate_danmu_speed(f64::INFINITY), DEFAULT_DANMU_SPEED);
 
         // API 地址：清空=内置默认；超长保留现值
-        dto.danmu_api_url = Some("  https://内置默认弹幕服务///  ".to_string());
+        dto.danmu_api_url = Some("  https://dm.1e.lol///  ".to_string());
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, "https://内置默认弹幕服务");
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
         dto.danmu_api_url = Some("x".repeat(600));
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.danmu_api_url, "https://内置默认弹幕服务");
+        assert_eq!(cfg.settings.danmu_api_url, "https://dm.1e.lol");
         dto.danmu_api_url = Some("".to_string());
         cfg.apply_settings(&dto);
         assert_eq!(cfg.settings.danmu_api_url, DEFAULT_DANMU_API_URL);

@@ -1,6 +1,6 @@
 [package]
 name = "nep-emby-player"
-version = "0.5.9"
+version = "0.5.10"
 description = "壹Emby — 纯 Emby Windows PC 播放器（Tauri 2 + Vue 3，mpv 内嵌）"
 edition = "2021"
 
@@ -19,6 +19,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2"
 ureq = { version = "2", features = ["tls", "json", "socks-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha2 = "0.10"

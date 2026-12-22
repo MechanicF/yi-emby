@@ -1888,3 +1888,75 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
   .hc-cards .hc-card:nth-child(n+3) { display: block; }
   .home-page .row-section, .home-page .edit-panel, .home-page .error-box { margin-left: 32px; }
 }
+
+/* ---------- 0.5.10 设置分栏：左分类导航 + 右内容 ---------- */
+.settings-page { max-width: 1120px; }
+.settings-layout { display: flex; gap: 36px; align-items: flex-start; }
+.settings-nav {
+  position: sticky; top: 24px; flex: 0 0 168px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.settings-nav button {
+  text-align: left; padding: 11px 16px; border-radius: 10px;
+  font-size: 15px; color: var(--muted);
+}
+.settings-nav button:hover { background: var(--hover); color: var(--text); }
+.settings-nav button.on { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+.settings-main { flex: 1; min-width: 0; }
+.settings-main .setting-block { scroll-margin-top: 24px; }
+@media (max-width: 860px) {
+  .settings-layout { flex-direction: column; gap: 16px; }
+  .settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+}
+.lib-server { display: block; font-size: 11px; font-weight: 400; opacity: .75; margin-top: 2px; }
+
+/* ---------- 0.5.10 浅色主题首页真正生效 ----------
+   此前 hero/顶栏/图标栏恒深色，白色模式首页没变化。浅色下改暖纸白
+   scrim + 墨字，backdrop 图仍透出但整体是浅色版面。 */
+:root[data-theme="light"] .shell.home-immersive { background: var(--bg); }
+:root[data-theme="light"] .shell.home-immersive .topbar {
+  background: linear-gradient(180deg, rgba(246,243,236,.88), transparent);
+  color: var(--text);
+}
+:root[data-theme="light"] .shell.home-immersive .top-logo,
+:root[data-theme="light"] .shell.home-immersive .top-pill,
+:root[data-theme="light"] .shell.home-immersive .top-action,
+:root[data-theme="light"] .shell.home-immersive .top-duck { color: var(--text); }
+:root[data-theme="light"] .shell.home-immersive .top-pill.on { background: var(--hover-strong); }
+:root[data-theme="light"] .shell.home-immersive .server-pill,
+:root[data-theme="light"] .shell.home-immersive .top-search {
+  background: rgba(253,251,246,.72); border-color: var(--border-strong); color: var(--text);
+}
+:root[data-theme="light"] .shell.home-immersive .top-search input { color: var(--text); }
+:root[data-theme="light"] .hero.hero-full {
+  background: radial-gradient(90% 80% at 72% 18%, #e9dfc9 0%, #f1ebdd 45%, var(--bg) 78%);
+  color: var(--text);
+}
+:root[data-theme="light"] .hero.hero-full .shade {
+  background: linear-gradient(90deg, rgba(246,243,236,.94) 0%, rgba(246,243,236,.62) 46%, rgba(246,243,236,.08) 78%),
+              linear-gradient(0deg, var(--bg) 4%, transparent 42%);
+}
+:root[data-theme="light"] .hero.hero-full .kicker { color: var(--accent); }
+:root[data-theme="light"] .hero.hero-full h1 { text-shadow: 0 2px 24px rgba(246,243,236,.8); }
+:root[data-theme="light"] .hero.hero-full .meta { color: var(--muted); }
+:root[data-theme="light"] .hero.hero-full .ov { color: var(--ov-text); }
+:root[data-theme="light"] .hero.hero-full .btn.primary { background: #26221a; color: #f6f3ec; }
+:root[data-theme="light"] .hero.hero-full .btn.primary:hover { background: #3a3428; }
+:root[data-theme="light"] .hero-ghost {
+  background: rgba(253,251,246,.72); color: var(--text); border-color: var(--border-strong);
+}
+:root[data-theme="light"] .hero-ghost:hover { background: var(--surface); }
+:root[data-theme="light"] .hero.hero-full .hero-dots button::after { background: rgba(38,32,22,.3); }
+:root[data-theme="light"] .hero.hero-full .hero-dots button.on::after { background: var(--accent); }
+:root[data-theme="light"] .home-rail {
+  background: linear-gradient(90deg, rgba(246,243,236,.92), rgba(246,243,236,.45) 70%, transparent);
+}
+:root[data-theme="light"] .rail-btn { color: var(--muted); }
+:root[data-theme="light"] .rail-btn:hover { color: var(--text); background: var(--hover); }
+:root[data-theme="light"] .rail-btn.on { color: var(--accent); }
+:root[data-theme="light"] .hc-head small { color: var(--faint); }
+
+/* 0.5.10 布局避让：顶栏内容右移避开左图标栏（76px），图标栏 logo 下移避顶栏 */
+.shell.home-immersive .topbar { padding-left: 96px; }
+.home-rail { padding-top: 80px; }
+@media (max-width: 860px) { .shell.home-immersive .topbar { padding-left: 22px; } }

@@ -38,6 +38,7 @@ export const api = {
   removeServer: (id) => call('remove_server', { id }),
   setActiveServer: (id) => call('set_active_server', { id }),
   getHome: () => call('get_home'),
+  getHomeAll: () => call('get_home_all'),
   getItems: ({ parentId, start = 0, limit = 60, sort = 'name', collectionType = null }) =>
     call('get_items', { parentId, start, limit, sort, collectionType }, { parent_id: parentId, start, limit, sort }),
   searchItems: (query) => call('search_items', { query }),
@@ -56,8 +57,8 @@ export const api = {
   getFavorites: () => call('get_favorites'),
   getResume: () => call('get_resume'),
   removeResume: (itemId) => call('remove_resume', { itemId }, { item_id: itemId }),
-  play: ({ itemId, mediaSourceId = null, startTicks = 0, anime4k = 'auto' }) =>
-    call('play', { itemId, mediaSourceId, startTicks, anime4k },
+  play: ({ itemId, mediaSourceId = null, startTicks = 0, anime4k = 'auto', voOverride = null, hwdecOverride = null }) =>
+    call('play', { itemId, mediaSourceId, startTicks, anime4k, voOverride, hwdecOverride },
       { item_id: itemId, media_source_id: mediaSourceId, start_ticks: startTicks, anime4k }),
   // cmd 含 secondary_subtitle_track（副字幕，-1=关）
   playerCmd: (cmd, value = null) => call('player_cmd', { cmd, value }),

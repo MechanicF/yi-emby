@@ -181,6 +181,8 @@ pub fn set_active_server(state: State<'_, AppState>, id: String) -> Result<(), S
 #[derive(Serialize)]
 pub struct HomeDto {
     pub views: Vec<ItemDto>,
+    /// 当前服务器媒体库（分类页用；聚合首页 views 为全服合并）
+    pub active_views: Vec<ItemDto>,
     pub resume: Vec<ItemDto>,
     pub latest: Vec<ItemDto>,
     /// 我的收藏（失败降级为空，不进 warnings）
@@ -271,6 +273,7 @@ pub async fn get_home(state: State<'_, AppState>) -> Result<HomeDto, String> {
             std::thread::spawn(move || backfill_server_name(&st2, &client2));
         }
         Ok(HomeDto {
+            active_views: home.views.clone(),
             views: home.views,
             resume: home.resume,
             latest: home.latest,
@@ -280,6 +283,108 @@ pub async fn get_home(state: State<'_, AppState>) -> Result<HomeDto, String> {
         })
     })
     .await
+}
+
+/// 首页全聚合（0.5.10）：所有已登录服务器并行拉 home，栏目合并标注来源，
+/// 点选条目时前端切到来源服；views 为全服媒体库，active_views 只含当前服
+/// （切服只影响媒体库/分类页，首页不分服）。单服慢/失败降级跳过不拖整页
+/// （每服 home() 自带 11s 截止）。
+#[tauri::command]
+pub async fn get_home_all(state: State<'_, AppState>) -> Result<HomeDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (servers, active_id) = {
+            let cfg = st.config.lock().unwrap();
+            (cfg.servers.clone(), cfg.active_server_id.clone())
+        };
+        if servers.is_empty() { return Err("尚未添加服务器".to_string()); }
+        let device_id = st.device_id();
+        // 当前服排第一（合并轮转优先），其余保持添加顺序
+        let mut ordered = servers.clone();
+        ordered.sort_by_key(|sv| if Some(&sv.id) == active_id.as_ref() { 0 } else { 1 });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let total_servers = ordered.len();
+        for server in ordered {
+            let device_id = device_id.clone();
+            let is_active = Some(&server.id) == active_id.as_ref();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let name = server.server_name.clone().unwrap_or_else(|| server.name.clone());
+                let mut home = EmbyClient::from_server(&server, &device_id).home();
+                for list in [&mut home.views, &mut home.resume, &mut home.latest,
+                             &mut home.favorites, &mut home.upcoming] {
+                    for it in list.iter_mut() {
+                        it.server_id = Some(server.id.clone());
+                        it.server_name = Some(name.clone());
+                    }
+                }
+                let _ = tx.send((name, is_active, home));
+            });
+        }
+        drop(tx);
+        // 整体截止 12s（DS P1）：慢服超时跳过，不拖整页
+        let mut per_server: Vec<_> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while per_server.len() < total_servers {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() { break; }
+            match rx.recv_timeout(remain) {
+                Ok(v) => per_server.push(v),
+                Err(_) => break,
+            }
+        }
+        // 当前服优先排前（轮转合并配额）
+        per_server.sort_by_key(|(_, is_active, _)| if *is_active { 0 } else { 1 });
+        // 轮转合并：各服轮流取一条，避免一台服刷满栏目
+        fn interleave(lists: Vec<Vec<ItemDto>>, cap: usize) -> Vec<ItemDto> {
+            let mut out = Vec::new();
+            let mut idx = vec![0usize; lists.len()];
+            loop {
+                let mut progressed = false;
+                for (li, list) in lists.iter().enumerate() {
+                    if out.len() >= cap { return out; }
+                    if idx[li] < list.len() {
+                        out.push(list[idx[li]].clone());
+                        idx[li] += 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed { return out; }
+            }
+        }
+        let mut warnings = Vec::new();
+        let mut active_views = Vec::new();
+        for (name, is_active, home) in &per_server {
+            if *is_active { active_views = home.views.clone(); }
+            // 只报整服核心全挂；单区块失败静默降级（栏目自动少一块）
+            if home.warnings.len() >= 3 && home.favorites.is_empty() {
+                warnings.push(format!("{name} 加载失败，已跳过"));
+            }
+        }
+        let mut resume: Vec<ItemDto> = per_server.iter()
+            .flat_map(|(_, _, h)| h.resume.clone()).collect();
+        resume.sort_by(|a, b| b.last_played_date.cmp(&a.last_played_date));
+        resume.truncate(60);
+        let dto = HomeDto {
+            views: interleave(per_server.iter().map(|(_, _, h)| h.views.clone()).collect(), 60),
+            active_views,
+            resume,
+            latest: interleave(per_server.iter().map(|(_, _, h)| h.latest.clone()).collect(), 48),
+            favorites: interleave(per_server.iter().map(|(_, _, h)| h.favorites.clone()).collect(), 48),
+            upcoming: interleave(per_server.iter().map(|(_, _, h)| h.upcoming.clone()).collect(), 24),
+            warnings,
+        };
+        util::log(&format!(
+            "[home-all] servers={} views={} resume={} latest={} favorites={} warnings={}",
+            per_server.len(), dto.views.len(), dto.resume.len(),
+            dto.latest.len(), dto.favorites.len(), dto.warnings.len()
+        ));
+        if dto.views.is_empty() && dto.resume.is_empty() && dto.latest.is_empty()
+            && dto.favorites.is_empty() && dto.upcoming.is_empty() {
+            return Err("首页加载失败：所有服务器均无响应".to_string());
+        }
+        Ok(dto)
+    }).await
 }
 
 #[tauri::command]
@@ -646,6 +751,8 @@ pub async fn play(
     media_source_id: Option<String>,
     start_ticks: i64,
     anime4k: String,
+    vo_override: Option<String>,
+    hwdec_override: Option<String>,
 ) -> Result<PlayResultDto, String> {
     let st = state.inner().clone();
     #[cfg(windows)]
@@ -785,6 +892,8 @@ pub async fn play(
                 glsl_shaders_arg: glsl_arg,
                 anime4k_mode,
                 video_width,
+                vo_override: vo_override.filter(|v| ["gpu", "gpu-next"].contains(&v.as_str())),
+                hwdec_override: hwdec_override.filter(|v| ["auto", "d3d11-copy", "d3d11", "no"].contains(&v.as_str())),
                 main_hwnd,
             },
         )?;
@@ -1130,6 +1239,15 @@ pub async fn stop_player(
     let st = state.inner().clone();
     blocking(move || {
         mpv::stop_current(&st, Some(&app));
+        // 保留播放缓存关：停播后清理 mpv 缓存目录（0.5.10 接通，原为摆设）
+        let keep = st.config.lock().unwrap().settings.play_cache_keep;
+        if !keep {
+            if let Some((_, dir)) = cache_dirs(&st).into_iter().find(|(n, _)| *n == "play") {
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::create_dir_all(&dir);
+                crate::util::log("[cache] 停播后已清理播放缓存（保留开关关）");
+            }
+        }
         Ok(())
     })
     .await
@@ -1333,7 +1451,7 @@ pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 内置默认弹幕服务，
+// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 dm.1e.lol，
 // 已探活无 token）。匹配与解析都是纯逻辑可单测；网络走 spawn_blocking，
 // 超时 15s，错误给人话、细节脱敏进日志。
 // danmu_enabled 开关由前端决定调不调命令，后端不拦截。
@@ -1501,7 +1619,7 @@ fn title_match_score(query: &str, candidate: &str) -> f64 {
     60.0 * (2.0 * hits as f64 / (qb.len() + cb.len()) as f64)
 }
 
-/// 从集标题里抠集号（纯逻辑，可单测）。内置默认弹幕服务 实测标题形态：
+/// 从集标题里抠集号（纯逻辑，可单测）。dm.1e.lol 实测标题形态：
 /// 「【bilibili1】 第1话 冒险的结束」「【qq】 第1季[普通话版] 第12话」
 /// 「【migu】 《葬送的芙莉莲》01冒险的结束」「【qq】 铃芽之旅（原声版）」。
 /// 优先级：第N话/集/回（取最后一个）> EPn > 最后一个 <=999 的数字串
@@ -1884,7 +2002,7 @@ mod danmu_tests {
         assert_eq!(episode_number_from_title("EP03 开始"), Some(3));
         assert_eq!(episode_number_from_title("剧场版"), None);
         assert_eq!(episode_number_from_title(""), None);
-        // 内置默认弹幕服务 实测标题形态（2026-12-22 探活）
+        // dm.1e.lol 实测标题形态（2026-12-22 探活）
         assert_eq!(
             episode_number_from_title("【bilibili1】 第1话 冒险的结束"),
             Some(1)
@@ -1972,10 +2090,22 @@ pub struct UpdateInfoDto {
     pub notes: Option<String>,
 }
 
+fn proxied_updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let mut builder = app.updater_builder();
+    // 热更新也走全局代理（0.5.10，无直连例外）
+    if let Some(proxy) = crate::util::current_proxy() {
+        if let Ok(url) = url::Url::parse(&proxy) {
+            crate::util::log(&format!("[proxy] 热更新走代理 {}", crate::util::redact_userinfo(&proxy)));
+            builder = builder.proxy(url);
+        }
+    }
+    builder.build().map_err(|e| format!("更新器不可用：{e}"))
+}
+
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfoDto>, String> {
-    use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|e| format!("更新器不可用：{e}"))?;
+    let updater = proxied_updater(&app)?;
     match updater.check().await {
         Ok(Some(u)) => Ok(Some(UpdateInfoDto { version: u.version.clone(), notes: u.body.clone() })),
         Ok(None) => Ok(None),
@@ -1985,8 +2115,7 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfoDto>, Strin
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
-    use tauri_plugin_updater::UpdaterExt;
-    let updater = app.updater().map_err(|e| format!("更新器不可用：{e}"))?;
+    let updater = proxied_updater(&app)?;
     let update = updater.check().await
         .map_err(|e| format!("检查更新失败：{e}"))?
         .ok_or_else(|| "已是最新版本".to_string())?;

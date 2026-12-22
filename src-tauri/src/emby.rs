@@ -21,7 +21,7 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 // ---------------------------------------------------------------------------
 
 /// 规范化用户填写的服务器地址为 API 基地址：
-/// - 无 scheme 时补 http://
+/// - 无 scheme 时：公网域名补 https://，局域网 IP/localhost/.local 补 http://
 /// - 去尾斜杠、去首尾空白
 /// - 保留反代路径（如 https://host/emby-proxy）
 /// - 智能补 /emby：路径已以 /emby 结尾则不重复补，否则在路径后追加 /emby
@@ -32,6 +32,22 @@ pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// - "https://host/emby"            -> "https://host/emby"
 /// - "https://host/proxy/emby/"     -> "https://host/proxy/emby"
 /// - "https://host/my-emby"         -> "https://host/my-emby/emby"
+/// 局域网主机判定：私有/回环 IP、localhost、.local、单段主机名（无点）
+/// 默认 http（局域网 Emby 多为 http:8096，https 反而连不上）。
+fn is_lan_host(raw: &str) -> bool {
+    let host = raw.split('/').next().unwrap_or(raw);
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.trim_start_matches('[');
+    let host = host.split([':', ']']).next().unwrap_or(host).to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || !host.contains('.') {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_private() || ip.is_loopback() || ip.is_link_local();
+    }
+    host == "::1"
+}
+
 pub fn normalize_address(input: &str) -> Result<String, String> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -39,8 +55,10 @@ pub fn normalize_address(input: &str) -> Result<String, String> {
     }
     let with_scheme = if raw.contains("://") {
         raw.to_string()
-    } else {
+    } else if is_lan_host(raw) {
         format!("http://{raw}")
+    } else {
+        format!("https://{raw}")
     };
     // 拆 scheme 与其余部分
     let (scheme, rest) = with_scheme
@@ -83,6 +101,16 @@ pub fn address_candidates(input: &str) -> Result<Vec<String>, String> {
     let mut out = vec![normalized];
     if bare != out[0] {
         out.push(bare);
+    }
+    // 用户没填协议时再兜底另一协议（https 优先失败后试 http，反之亦然）
+    // DS P1：公网禁止 https->http 自动降级（token 明文），仅局域网兜底另一协议
+    if !input.trim().contains("://") && is_lan_host(input.trim()) {
+        let alt: Vec<String> = out.iter().map(|u| {
+            if let Some(r) = u.strip_prefix("https://") { format!("http://{r}") }
+            else if let Some(r) = u.strip_prefix("http://") { format!("https://{r}") }
+            else { u.clone() }
+        }).collect();
+        for u in alt { if !out.contains(&u) { out.push(u); } }
     }
     Ok(out)
 }
@@ -840,6 +868,8 @@ const POLICY_LONG: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(30), ret
 const POLICY_OPTIONAL: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(5), retry_transport: false };
 /// Upcoming 在 okemby 上必超时：单独 6 秒兜底，失败静默降级为空。
 const POLICY_UPCOMING: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(3), retry_transport: false };
+/// 首页核心区块专用：10s 上限（普通请求 15s 对切服太慢），配合 home() 总截止。
+const POLICY_HOME: ReqPolicy = ReqPolicy { timeout: Duration::from_secs(10), retry_transport: false };
 
 fn auth_header(device_id: &str, token: Option<&str>) -> String {
     let mut header = format!(
@@ -1394,7 +1424,8 @@ impl EmbyClient {
         views
     }
 
-    pub fn views(&self) -> Result<Vec<ItemDto>, String> {
+    pub fn views(&self) -> Result<Vec<ItemDto>, String> { self.views_with(POLICY_NORMAL) }
+    fn views_with(&self, policy: ReqPolicy) -> Result<Vec<ItemDto>, String> {
         // 先带 Fields 拿 ChildCount/CollectionType；服务器不认参数
         // （400/404/响应异常类）时降级重试裸请求，媒体库不能因多要
         // 两个字段就整个挂掉。超时/连不上/登录失效不重试（重试只会更慢）。
@@ -1403,16 +1434,16 @@ impl EmbyClient {
             self.user_id,
             Self::VIEWS_FIELDS
         );
-        match self.get_json(&with_fields, "获取媒体库") {
+        match self.get_json_policy(&with_fields, "获取媒体库", policy) {
             Ok(v) => Ok(self.parse_views(&v)),
             Err(e) => {
                 if e.contains("超时") || e.contains("无法连接") || e.contains("登录已失效") {
                     return Err(e);
                 }
                 util::log(&format!("[views] 带 Fields 请求失败，降级重试裸请求: {e}"));
-                let v = self.get_json(
+                let v = self.get_json_policy(
                     &format!("/Users/{}/Views", self.user_id),
-                    "获取媒体库",
+                    "获取媒体库", policy,
                 )?;
                 Ok(self.parse_views(&v))
             }
@@ -1439,28 +1470,37 @@ impl EmbyClient {
     /// 失败只记日志、不进 warnings，避免黄条常驻。Upcoming/收藏另有
     /// 短超时策略（6s/8s），不阻塞首页返回超过其超时上限。
     pub fn home(&self) -> HomeData {
+        // 五请求全并行（不再限并发 3 排队）+ 总截止 11s：慢服单项
+        // 超时降级为空，不拖整页；未完成线程 detached，结果丢弃。
         type JobResult = Result<Vec<ItemDto>, String>;
-        let c = self.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, JobResult)>();
         let jobs: Vec<Box<dyn FnOnce() -> JobResult + Send>> = vec![
-            Box::new(move || c.views()),
-            {
-                let c = self.clone();
-                Box::new(move || c.resume())
-            },
-            {
-                let c = self.clone();
-                Box::new(move || c.latest())
-            },
-            {
-                let c = self.clone();
-                Box::new(move || c.favorites())
-            },
-            {
-                let c = self.clone();
-                Box::new(move || c.upcoming())
-            },
+            { let c = self.clone(); Box::new(move || c.views_with(POLICY_HOME)) },
+            { let c = self.clone(); Box::new(move || c.resume_with(POLICY_HOME)) },
+            { let c = self.clone(); Box::new(move || c.latest_with(POLICY_HOME)) },
+            { let c = self.clone(); Box::new(move || c.favorites()) },
+            { let c = self.clone(); Box::new(move || c.upcoming()) },
         ];
-        let mut results = run_bounded_pool(jobs, 3).into_iter();
+        for (i, job) in jobs.into_iter().enumerate() {
+            let tx = tx.clone();
+            std::thread::spawn(move || { let _ = tx.send((i, job())); });
+        }
+        drop(tx);
+        let names = ["媒体库", "继续观看", "最新入库", "收藏", "即将播出"];
+        let mut slots: Vec<Option<JobResult>> = (0..5).map(|_| None).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(11);
+        let mut got = 0;
+        while got < 5 {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() { break; }
+            match rx.recv_timeout(remain) {
+                Ok((i, r)) => { slots[i] = Some(r); got += 1; }
+                Err(_) => break,
+            }
+        }
+        let mut results = slots.into_iter().enumerate().map(|(i, r)| {
+            r.unwrap_or_else(|| Err(format!("{}加载超时，已跳过", names[i])))
+        });
         let views_r = results.next().unwrap();
         let resume_r = results.next().unwrap();
         let latest_r = results.next().unwrap();
@@ -1469,38 +1509,20 @@ impl EmbyClient {
         let mut warnings = Vec::new();
         let mut take_core = |r: JobResult| match r {
             Ok(v) => v,
-            Err(e) => {
-                util::log(&format!("[home] {e}"));
-                warnings.push(e);
-                Vec::new()
-            }
+            Err(e) => { util::log(&format!("[home] {e}")); warnings.push(e); Vec::new() }
         };
         let views = take_core(views_r);
         let resume = take_core(resume_r);
         let latest = take_core(latest_r);
-        // 非核心：失败只记日志，区块为空前端自然不渲染
         let favorites = match favorites_r {
             Ok(v) => v,
-            Err(e) => {
-                util::log(&format!("[home] 收藏区块降级为空: {e}"));
-                Vec::new()
-            }
+            Err(e) => { util::log(&format!("[home] 收藏区块降级为空: {e}")); Vec::new() }
         };
         let upcoming = match upcoming_r {
             Ok(v) => v,
-            Err(e) => {
-                util::log(&format!("[home] 即将播出区块降级为空: {e}"));
-                Vec::new()
-            }
+            Err(e) => { util::log(&format!("[home] 即将播出区块降级为空: {e}")); Vec::new() }
         };
-        HomeData {
-            views,
-            resume,
-            latest,
-            favorites,
-            upcoming,
-            warnings,
-        }
+        HomeData { views, resume, latest, favorites, upcoming, warnings }
     }
 
     /// 我的收藏（首页区块 + get_favorites 命令共用）。
@@ -1567,13 +1589,14 @@ impl EmbyClient {
         self.request_no_body("DELETE", &path, "移除继续观看")
     }
 
-    pub fn resume(&self) -> Result<Vec<ItemDto>, String> {
+    pub fn resume(&self) -> Result<Vec<ItemDto>, String> { self.resume_with(POLICY_NORMAL) }
+    fn resume_with(&self, policy: ReqPolicy) -> Result<Vec<ItemDto>, String> {
         let path = format!(
             "/Users/{}/Items/Resume?Limit=60&MediaTypes=Video&Fields={}",
             self.user_id,
             Self::HOME_FIELDS
         );
-        let v = self.get_json(&path, "获取继续观看")?;
+        let v = self.get_json_policy(&path, "获取继续观看", policy)?;
         Ok(self.parse_items_envelope(&v))
     }
 
@@ -1582,13 +1605,14 @@ impl EmbyClient {
     /// 此时降级为逐个媒体库带 ParentId 拉、合并去重按 DateCreated
     /// 倒序截断。其他 HTTP 错误（服务器不认 Fields 等）降级裸请求
     /// 小 Limit 重试一次；超时/连不上/登录失效不重试（只会更慢）。
-    pub fn latest(&self) -> Result<Vec<ItemDto>, String> {
+    pub fn latest(&self) -> Result<Vec<ItemDto>, String> { self.latest_with(POLICY_NORMAL) }
+    fn latest_with(&self, policy: ReqPolicy) -> Result<Vec<ItemDto>, String> {
         let path = format!(
             "/Users/{}/Items/Latest?Limit=36&Fields={}",
             self.user_id,
             Self::LATEST_FIELDS
         );
-        match self.get_json_req(&path, "获取最近添加", POLICY_NORMAL) {
+        match self.get_json_req(&path, "获取最近添加", policy) {
             Ok(v) => Ok(self.parse_items_envelope(&v)),
             Err(e) => match latest_degrade(&e) {
                 LatestDegrade::PerView => {
@@ -1596,7 +1620,7 @@ impl EmbyClient {
                         "[latest] 全局 Latest 被拒（{}），降级逐库带 ParentId 拉",
                         e.detail
                     ));
-                    self.latest_per_view()
+                    self.latest_per_view(policy)
                 }
                 LatestDegrade::BareRetry => {
                     // goemby 类服务器 Latest 接口直接 500，裸重试也 500；
@@ -1623,8 +1647,8 @@ impl EmbyClient {
     /// 逐库 Latest：先拿 Views 的库 id（首页 Views 请求与此独立，
     /// 只有 422 的服务器才多付这一次），每库带 ParentId 拉，
     /// 并发上限 3；单库失败只记日志跳过，全失败才报错。
-    fn latest_per_view(&self) -> Result<Vec<ItemDto>, String> {
-        let views = self.views()?;
+    fn latest_per_view(&self, policy: ReqPolicy) -> Result<Vec<ItemDto>, String> {
+        let views = self.views_with(policy)?;
         let view_ids: Vec<String> = views.iter().map(|v| v.id.clone()).collect();
         if view_ids.is_empty() {
             util::log("[latest] 逐库降级但媒体库为空，返回空");
@@ -1649,7 +1673,7 @@ impl EmbyClient {
                         per_view_limit,
                         Self::LATEST_FIELDS
                     );
-                    let v = c.get_json(&path, "获取最近添加")?;
+                    let v = c.get_json_policy(&path, "获取最近添加", policy)?;
                     Ok(raw_items(&v))
                 }) as Box<dyn FnOnce() -> JobResult + Send>
             })
@@ -1657,7 +1681,7 @@ impl EmbyClient {
         let mut raw: Vec<Value> = Vec::new();
         let mut first_err: Option<String> = None;
         let mut ok_views = 0usize;
-        for (view_id, result) in view_ids.iter().zip(run_bounded_pool(jobs, 3)) {
+        for (view_id, result) in view_ids.iter().zip(run_bounded_pool(jobs, 6)) {
             match result {
                 Ok(items) => {
                     ok_views += 1;
@@ -2226,7 +2250,7 @@ mod tests {
         );
         assert_eq!(
             normalize_address("  emby.example.com  ").unwrap(),
-            "http://emby.example.com/emby"
+            "https://emby.example.com/emby"
         );
     }
 
@@ -2236,8 +2260,8 @@ mod tests {
         assert_eq!(
             address_candidates("plusjp1.younoyes.com:443").unwrap(),
             vec![
-                "http://plusjp1.younoyes.com:443/emby".to_string(),
-                "http://plusjp1.younoyes.com:443".to_string(),
+                "https://plusjp1.younoyes.com:443/emby".to_string(),
+                "https://plusjp1.younoyes.com:443".to_string(),
             ]
         );
         assert_eq!(

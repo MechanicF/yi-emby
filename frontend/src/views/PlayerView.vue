@@ -112,12 +112,13 @@ function resetRate() {
   bufferSec.value = null
   rateUiAt = 0
 }
+// 无速率数据时返回空串：不显示「↓ --」占位，徽标与加载文案都不渲染速率段
 const rateLabel = computed(() => {
   const v = rateBps.value
-  const speed = v == null ? '↓ --'
-    : '↓ ' + (v >= 1048576 ? `${(v / 1048576).toFixed(1)} MB/s`
-      : v >= 1024 ? `${(v / 1024).toFixed(0)} KB/s`
-        : `${Math.round(v)} B/s`)
+  if (v == null) return ''
+  const speed = '↓ ' + (v >= 1048576 ? `${(v / 1048576).toFixed(1)} MB/s`
+    : v >= 1024 ? `${(v / 1024).toFixed(0)} KB/s`
+      : `${Math.round(v)} B/s`)
   return bufferSec.value != null ? `${speed} · 缓冲 ${Math.round(bufferSec.value)}s` : speed
 })
 const audioLabel = computed(() => {
@@ -170,6 +171,7 @@ let leaving = false
 function pokeUi() {
   showUi.value = true
   clearTimeout(hideTimer)
+  clearTimeout(blackTimer)
   hideTimer = setTimeout(() => {
     if (!paused.value && !openMenu.value && !error.value) showUi.value = false
   }, 3000)
@@ -240,7 +242,40 @@ async function applyTrackChoices() {
 }
 
 let playSeq = 0
-async function start(item, { startTicks = 0, sourceId = null } = {}) {
+// 黑屏看门狗（0.5.10）：file-loaded 后 10s 无首帧（playback-restart）
+// 且进度未推进，自动换 vo/hwdec 重试并提示；最多两档，之后给手动重试。
+const BLACK_RETRIES = [
+  { voOverride: 'gpu', hwdecOverride: 'd3d11-copy', label: '兼容渲染 + D3D11 Copy 硬解' },
+  { voOverride: 'gpu-next', hwdecOverride: 'no', label: '软解' },
+]
+let blackRetryIdx = 0
+let firstFrameSeen = false
+let blackTimer = null
+function armBlackWatchdog(item, startTicks, sourceId, seq) {
+  clearTimeout(blackTimer)
+  if (api.isMock) return
+  const startPos = startTicks / 10_000_000
+  blackTimer = setTimeout(() => {
+    if (disposed || seq !== playSeq || firstFrameSeen || error.value) return
+    if (position.value > startPos + 1) return // 进度在走，画面大概率正常
+    if (paused.value || buffering.value) { // 暂停/缓冲不误判，延后复查
+      armBlackWatchdog(item, startTicks, sourceId, seq); return
+    }
+    if (blackRetryIdx < BLACK_RETRIES.length) {
+      const r = BLACK_RETRIES[blackRetryIdx++]
+      toast(`画面未出现，自动切换${r.label}重试…`)
+      start(item, { startTicks: Math.round(position.value * 10_000_000), sourceId, ...r, keepBlackRetry: true })
+    } else {
+      loadStuck.value = true
+      buffering.value = true
+      toast('画面仍未出现，可重试或返回', 'error')
+    }
+  }, 10000)
+}
+async function start(item, { startTicks = 0, sourceId = null, voOverride = null, hwdecOverride = null, keepBlackRetry = false } = {}) {
+  if (!keepBlackRetry) blackRetryIdx = 0
+  firstFrameSeen = false
+  clearTimeout(blackTimer)
   const seq = ++playSeq
   buffering.value = true
   starting.value = true
@@ -261,6 +296,7 @@ async function start(item, { startTicks = 0, sourceId = null } = {}) {
   try {
     const res = await api.play({
       itemId: item.id, mediaSourceId: sourceId, startTicks, anime4k: anime4kState.value,
+      voOverride, hwdecOverride,
     })
     if (seq !== playSeq || disposed) return // 快速切集旧响应不覆盖新集（DS P1-2）
     applyMediaSource(res?.media_source)
@@ -879,12 +915,14 @@ onMounted(async () => {
     if (payload.subtitle_track != null) curSubtitle.value = payload.subtitle_track
     if (payload.secondary_subtitle_track != null) curSecondary.value = payload.secondary_subtitle_track
     buffering.value = !!payload.buffering
+    if (payload.first_frame) firstFrameSeen = true
     if (payload.loaded && starting.value) {
       loaded.value = true
       starting.value = false
       buffering.value = false
       loadStuck.value = false; clearTimeout(loadStuckTimer)
       flushCmdQueue()
+      armBlackWatchdog(current.value, Math.round(position.value * 10_000_000), null, playSeq)
     }
   }))
   unlisteners.push(await api.on('player-ended', () => {
@@ -909,6 +947,7 @@ onBeforeUnmount(() => {
   api.setCaptionColor(store.settings?.theme === 'dark' ? 'dark' : 'light')
   document.removeEventListener('pointerdown', onDocPointerDown)
   clearTimeout(hideTimer)
+  clearTimeout(blackTimer)
   clearTimeout(resizeTrailTimer)
   cancelAnimationFrame(danmuRaf)
   destroyDanmaku()
@@ -931,7 +970,8 @@ onBeforeUnmount(() => {
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
-      <span v-if="!starting || error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
+      <!-- 加载/缓冲时速率只在中央加载层显示，顶栏徽标隐藏避免重复；无数据不渲染 -->
+      <span v-if="rateLabel && !buffering && !error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
       <WindowControls class="on-dark" />
     </header>
 
@@ -962,7 +1002,7 @@ onBeforeUnmount(() => {
           <div class="load-brand" role="status" aria-label="正在加载影片">
             <div class="load-logo" aria-hidden="true">壹</div>
             <div class="load-bar" aria-hidden="true"><i /></div>
-            <p class="load-meta">正在加载影片… {{ rateLabel }}</p>
+            <p class="load-meta">{{ starting ? '正在加载影片…' : '缓冲中…' }}<template v-if="rateLabel"> {{ rateLabel }}</template></p>
             <template v-if="loadStuck">
               <p class="load-meta">画面长时间未出现，可能是线路卡住或解码异常</p>
               <div style="display:flex;gap:12px">

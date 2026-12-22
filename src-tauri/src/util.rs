@@ -338,6 +338,10 @@ pub fn validate_proxy_url(raw: &str) -> Result<Option<String>, String> {
     if t.len() > 512 {
         return Err("代理地址太长".to_string());
     }
+    // 裸 host:port（用户常填 192.168.1.6:7890）自动补 http://，
+    // 此前直接报错被 effective_proxy 静默吞掉，表现为代理完全无效。
+    let t_owned;
+    let t = if t.contains("://") { t } else { t_owned = format!("http://{t}"); &t_owned };
     let lower = t.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("http://") {
         &t[t.len() - r.len()..]
@@ -375,7 +379,11 @@ pub fn current_proxy() -> Option<String> {
 }
 
 /// 给 AgentBuilder 挂当前代理（无代理/地址非法则直连，非法只记脱敏日志）。
-pub fn with_current_proxy(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+pub fn with_current_proxy(mut builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+    // 忽略 SSL 全局生效（Emby/DuckLog/弹幕/TMDB 共用此入口，0.5.10 验证接通）
+    if ignore_ssl() {
+        builder = builder.tls_config(std::sync::Arc::new(no_verify_tls_config()));
+    }
     match current_proxy() {
         Some(url) => match ureq::Proxy::new(&url) {
             Ok(proxy) => builder.proxy(proxy),
@@ -386,6 +394,49 @@ pub fn with_current_proxy(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
         },
         None => builder,
     }
+}
+
+/// 忽略证书校验的 rustls 配置（用户显式开启，默认关）。
+pub fn no_verify_tls_config() -> rustls::ClientConfig {
+    #[derive(Debug)]
+    struct NoVerify;
+    impl rustls::client::danger::ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _e: &rustls::pki_types::CertificateDer<'_>,
+            _i: &[rustls::pki_types::CertificateDer<'_>],
+            _n: &rustls::pki_types::ServerName<'_>,
+            _o: &[u8],
+            _t: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &rustls::pki_types::CertificateDer<'_>,
+            _d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(NoVerify))
+        .with_no_client_auth()
 }
 
 #[cfg(test)]
@@ -448,7 +499,7 @@ mod tests {
             Some("http://127.0.0.1:7890")
         );
         assert!(validate_proxy_url("socks5://user:pass@127.0.0.1:1080").is_ok());
-        assert!(validate_proxy_url("127.0.0.1:7890").is_err());
+        assert_eq!(validate_proxy_url("192.168.1.6:7890").unwrap().as_deref(), Some("http://192.168.1.6:7890"));
         assert!(validate_proxy_url("http://127.0.0.1").is_err());
         assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
         let r = redact_userinfo("socks5://user:secret@127.0.0.1:1080");

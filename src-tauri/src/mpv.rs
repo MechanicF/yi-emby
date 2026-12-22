@@ -33,6 +33,9 @@ pub struct PlayRequest {
     pub glsl_shaders_arg: String,
     pub anime4k_mode: String,
     pub video_width: i64,
+    /// 黑屏重试覆盖（前端看门狗）：vo gpu/gpu-next、hwdec 设置口径
+    pub vo_override: Option<String>,
+    pub hwdec_override: Option<String>,
     /// 主窗口 HWND（仅 Windows 用）；非 Windows 传 0
     pub main_hwnd: isize,
 }
@@ -541,6 +544,7 @@ pub struct MpvArgsInput<'a> {
     pub thumbfast_script: Option<&'a std::path::Path>,
     /// 视频/字幕设置（0.5.7）
     pub hwdec: &'a str,
+    pub vo_override: Option<&'a str>,
     pub gpu_adapter: &'a str,
     pub sdr_to_hdr: bool,
     pub sub_style: &'a str,
@@ -598,7 +602,7 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
             args.push(format!("--http-proxy={}", proxy.trim()));
         }
     }
-    args.push(format!("--vo={}", input.mode.vo()));
+    args.push(format!("--vo={}", input.vo_override.unwrap_or_else(|| input.mode.vo())));
     args.push(format!("--hwdec={}", match input.hwdec {
         "d3d11-copy" => "d3d11va-copy",
         "d3d11" => "d3d11va",
@@ -864,7 +868,8 @@ pub fn start(
             url: &first_candidate.url,
             proxy: crate::util::current_proxy().as_deref(),
             thumbfast_script: thumbfast.as_deref(),
-            hwdec: &hwdec,
+            hwdec: req.hwdec_override.as_deref().unwrap_or(&hwdec),
+            vo_override: req.vo_override.as_deref(),
             gpu_adapter: &gpu_adapter,
             sdr_to_hdr,
             sub_style: &sub_style,
@@ -881,6 +886,19 @@ pub fn start(
 
         let mut cmd = std::process::Command::new(&mpv_path);
         cmd.args(&args);
+        // 代理双保险：--http-proxy 之外再注入子进程环境变量，
+        // ffmpeg lavf 部分协议/重定向只认 env（flclash 实测视频不走代理）
+        match crate::util::current_proxy() {
+            Some(proxy) => {
+                util::log(&format!("[proxy] mpv 走代理 {} (--http-proxy + env)", util::redact_userinfo(&proxy)));
+                cmd.env("http_proxy", &proxy)
+                    .env("https_proxy", &proxy)
+                    .env("HTTP_PROXY", &proxy)
+                    .env("HTTPS_PROXY", &proxy)
+                    .env("all_proxy", &proxy);
+            }
+            None => util::log("[proxy] mpv 直连（未启用代理或地址无效）"),
+        }
         // 捕获 stdout/stderr：参数解析错误只打 stderr 且发生在
         // log-file 初始化之前，不捕获就什么都看不到。
         cmd.stdout(std::process::Stdio::piped());
@@ -1316,6 +1334,18 @@ fn ipc_reader_loop(
                     let _ = app.emit("player-state", &event);
                 }
             }
+            Some("playback-restart") => {
+                // 首帧已渲染（黑屏看门狗信号）；seek 后也会触发，幂等
+                let event = {
+                    let mut player = state.player.lock().unwrap();
+                    if !player.state.first_frame {
+                        util::log("[mpv] 首帧已渲染 (playback-restart)");
+                    }
+                    player.state.first_frame = true;
+                    player.state.clone()
+                };
+                let _ = app.emit("player-state", &event);
+            }
             Some("file-loaded") => {
                 let (kind, idx, total, event) = {
                     let mut player = state.player.lock().unwrap();
@@ -1743,7 +1773,7 @@ mod tests {
             url: "https://video.1e.lol/Videos/1/stream.mkv?api_key=SECRET",
             proxy: None,
             thumbfast_script: None,
-            hwdec: "auto", gpu_adapter: "", sdr_to_hdr: false,
+            hwdec: "auto", vo_override: None, gpu_adapter: "", sdr_to_hdr: false,
             sub_style: "outline", sub_font: "", sub_color: "",
         })
     }
@@ -1792,7 +1822,7 @@ mod tests {
             cache_dir: None, log_file: None, cache_mb: 512, title: "t",
             start_sec: 0.0, glsl_shaders_arg: "", url: "", proxy: None,
             thumbfast_script: Some(Path::new(r"C:\app\mpv-scripts\thumbfast.lua")),
-            hwdec: "auto", gpu_adapter: "", sdr_to_hdr: false,
+            hwdec: "auto", vo_override: None, gpu_adapter: "", sdr_to_hdr: false,
             sub_style: "outline", sub_font: "", sub_color: "",
         };
         let args = build_mpv_args(&input);

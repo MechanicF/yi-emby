@@ -101,6 +101,8 @@ pub struct PlayerStateEvent {
     pub buffering: bool,
     /// mpv file-loaded 已到达（0.5.1：前端据此排队加载期操作）
     pub loaded: bool,
+    /// 首帧已渲染（mpv playback-restart；黑屏看门狗据此换 vo/hwdec 重试）
+    pub first_frame: bool,
     /// 实时下载速率（字节/秒，mpv cache-speed；0.4.0，前端自行格式化 MB/s）
     pub cache_speed_bps: f64,
     /// 已缓冲时长（秒，mpv demuxer-cache-duration；0.4.0）
@@ -119,6 +121,7 @@ impl Default for PlayerStateEvent {
             subtitle_track: -1,
             buffering: false,
             loaded: false,
+            first_frame: false,
             cache_speed_bps: 0.0,
             buffer_sec: 0.0,
         }

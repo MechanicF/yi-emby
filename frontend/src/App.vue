@@ -2,6 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, defineAsyncComponent } from 'vue'
 import { api } from './api/client.js'
 import { store, navigate, toast } from './store.js'
+import { setImageCacheMb } from './utils/imageCache.js'
 import { prefersReducedMotion } from './utils/color.js'
 import TopBar from './components/TopBar.vue'
 import WindowControls from './components/WindowControls.vue'
@@ -89,6 +90,7 @@ onMounted(async () => {
   }
   api.getSettings().then((s) => {
     store.settings = s
+    setImageCacheMb(s.image_cache_mb)
     applyTheme(s?.theme)
     // Mock QA：#xxx-dark 深链强制深色截图（不持久化；改 store 值免 watch 覆盖）
     if (api.isMock && location.hash.endsWith('-dark')) {

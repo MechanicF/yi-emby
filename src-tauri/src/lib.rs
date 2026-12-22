@@ -14,7 +14,49 @@ use config::Config;
 use state::{AppState, PlayerShared};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 图片走全局代理（0.5.10）：WebView2 创建前按 config 预读代理，
+/// 经 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 注入 --proxy-server。
+/// 改代理后图片需重启应用生效（其余通道即时生效）。
+fn apply_webview_proxy_env() {
+    #[cfg(windows)]
+    {
+        let Some(appdata) = std::env::var_os("APPDATA") else { return };
+        let path = std::path::PathBuf::from(appdata)
+            .join("lol.1e.nepemby").join("config.json");
+        let proxy = std::fs::read_to_string(&path).ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| {
+                let st = v.get("settings")?;
+                let mode = st.get("proxy_mode").and_then(|x| x.as_str()).unwrap_or("");
+                let enabled = st.get("proxy_enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                match mode {
+                    "custom" => st.get("proxy_url").and_then(|x| x.as_str())
+                        .and_then(|u| crate::util::validate_proxy_url(u).ok().flatten()),
+                    "direct" => None,
+                    "system" => crate::util::system_proxy(),
+                    _ if enabled => st.get("proxy_url").and_then(|x| x.as_str())
+                        .and_then(|u| crate::util::validate_proxy_url(u).ok().flatten()),
+                    _ => crate::util::system_proxy(), // 默认系统代理
+                }
+            })
+            .or_else(crate::util::system_proxy);
+        if let Some(proxy) = proxy {
+            // Chromium --proxy-server 不支持 userinfo，剥掉（需认证代理图片仍可能失败）
+            let server = match proxy.split_once("://") {
+                Some((scheme, rest)) => format!("{scheme}://{}", rest.rsplit('@').next().unwrap_or(rest)),
+                None => proxy.clone(),
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+                format!("--proxy-server={server}"));
+            for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy"] {
+                std::env::set_var(k, &proxy);
+            }
+        }
+    }
+}
+
 pub fn run() {
+    apply_webview_proxy_env();
     // panic 落盘（0.5.6 闪退排障）：任何线程 panic 都写 yiemby.log
     // （含位置与 payload，脱敏截断），再走默认 hook。日志路径在 setup
     // 里才设置，setup 前的 panic 只进 stderr。
@@ -156,6 +198,7 @@ pub fn run() {
             commands::remove_server,
             commands::set_active_server,
             commands::get_home,
+            commands::get_home_all,
             commands::get_items,
             commands::search_items,
             commands::search_server,
