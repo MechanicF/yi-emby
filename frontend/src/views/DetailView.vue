@@ -27,6 +27,9 @@ const favBusy = ref(false)
 const overviewOpen = ref(false)
 const chapterImgFailed = ref(new Set()) // 章节图加载失败 -> 渐变占位，不裂图
 const epImgFailed = ref(new Set()) // 分集封面全档失败 -> 占位
+const posterFailed = ref(false)
+const logoFailed = ref(false)
+const castImgFailed = ref(new Set())
 
 // 资源卡：电影/单集用 detail 自身；剧集用 mainTarget 那一集的详情
 // （懒加载，不阻塞首屏）。预选轨道/Anime4K 从这里带入播放页。
@@ -369,7 +372,7 @@ const resourceBadges = computed(() =>
         <!-- 底部信息带：海报 / 标题评分简介操作 / 资源面板 -->
         <div class="detail-band">
           <div class="detail-poster" data-shared-target>
-            <img decoding="async" v-if="detail.poster_url" :src="detail.poster_url" :alt="detail.name" />
+            <FallbackImg v-if="(detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.poster_url, detail.backdrop_url]" :alt="detail.name" @fail="posterFailed = true" />
             <div
               v-else class="poster-empty"
               :style="{ '--ph-hue': placeholderHue(detail.name) }"
@@ -387,8 +390,8 @@ const resourceBadges = computed(() =>
               <template v-if="detail.tmdb_id"> · TMDB 已匹配</template>
               · DuckLog {{ store.settings?.ducklog_logged_in ? '同步中' : '未登录' }}
             </div>
-            <img decoding="async" v-if="detail.logo_url" class="logo" :src="detail.logo_url" :alt="detail.name" />
-            <h1 v-else :title="isEpisode && detail.series_name ? detail.series_name : detail.name">{{ isEpisode && detail.series_name ? detail.series_name : detail.name }}</h1>
+            <img decoding="async" v-if="detail.logo_url && !logoFailed" class="logo" :src="detail.logo_url" :alt="detail.name" @error="logoFailed = true" />
+            <h1 v-if="!detail.logo_url || logoFailed" :title="isEpisode && detail.series_name ? detail.series_name : detail.name">{{ isEpisode && detail.series_name ? detail.series_name : detail.name }}</h1>
             <div v-if="isEpisode" class="detail-ep-title">
               {{ epTitle(detail) }}
             </div>
@@ -448,10 +451,10 @@ const resourceBadges = computed(() =>
             </div>
           </div>
 
-          <!-- 右侧当前资源卡：一屏看全 -->
+          <!-- 右侧当前资源卡 -->
           <aside class="resource-card glass">
             <div class="rc-head">
-              <span>当前资源 · 一屏看全</span>
+              <span>当前资源</span>
               <span v-if="isSeries && mainTarget" class="rc-ep">{{ episodeShort(mainTarget) }}</span>
             </div>
             <template v-if="resourceLoading">
@@ -573,7 +576,7 @@ const resourceBadges = computed(() =>
           <div class="row-head"><h2>演职员</h2></div>
           <div class="cast-row">
             <div v-for="(c, i) in detail.cast" :key="i" class="cast" :style="{ '--i': i }">
-              <img decoding="async" v-if="c.poster_url" :src="c.poster_url" :alt="c.name" loading="lazy" />
+              <FallbackImg v-if="c.poster_url && !castImgFailed.has(i)" :srcs="[c.poster_url]" :alt="c.name" @fail="castImgFailed = new Set(castImgFailed).add(i)" />
               <div v-else class="cast-ph">{{ c.name?.slice(0, 1) }}</div>
               <div class="n" :title="c.name">{{ c.name }}</div>
               <div class="r" :title="c.role">{{ c.role }}</div>

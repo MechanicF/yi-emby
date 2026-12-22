@@ -1,82 +1,90 @@
 'use strict'
 
-// 播放页菜单浮层（0.6.2）：独立透明置顶子窗口覆盖在 mpv 原生
-// 子窗口之上。旧方案开菜单时临时收高 video rect 给 DOM 浮层让位
-// （airspace），画面被挤压跳变；浮层窗口覆盖则 rect 零变化。
-// 渲染层传模型 { title, width, anchor:{right,bottom}, items[] }，
-// item: { label, sub?, value, active?, header?, keepOpen? }
-// 点击经 'menu-action' 事件回主渲染层 { value, keepOpen }。
+// 播放页菜单浮层（0.6.2 起，0.6.4 重写）：独立透明置顶子窗口覆盖
+// mpv 原生子窗口，video rect 零变化。
+// 0.6.4 修三件事：
+//  1) 阴影怪：透明窗 body padding 只有 6px，box-shadow 被窗边界裁切。
+//     改四周 28px 透明留白，阴影完整落在窗内，锚点按留白补偿。
+//  2) 滚动条露馅：panel overflow-y:auto + thin 滚动条在 Windows 露出。
+//     改隐藏滚动条（滚轮仍可滚），内容常规高度不溢出。
+//  3) 弹出延迟：旧版每次 show 都 loadURL data: 整页重载 + 双 rAF 等
+//     高度上报 + 250ms 竞速。改常驻页面预加载，模型经 IPC 下发、
+//     DOM 原地更新、同步量高后立即 show；每次弹出打毫秒日志。
 
 const path = require('node:path')
 const { BrowserWindow, ipcMain } = require('electron')
 
+const PAD = 28 // 透明留白，给阴影完整空间
+
 let menuWindow = null
-let menuBottom = 0 // 底边在屏幕坐标（DIP），高度上报后保持底边不动
+let menuBottom = 0
 let menuRight = 0
+let showToken = 0
+let pendingShow = null
+let pageReady = null
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (
-  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-))
-
-function menuHtml(model, token) {
-  const items = (model.items || []).map((it) => {
-    if (it.header) return `<div class="hd">${esc(it.label)}${it.sub ? `<span>${esc(it.sub)}</span>` : ''}</div>`
-    if (it.note) return `<div class="note">${esc(it.label)}</div>`
-    const sub = it.sub ? `<small>${esc(it.sub)}</small>` : ''
-    return `<button class="${it.active ? 'on' : ''}${it.span === 2 ? ' span2' : ''}" data-v="${esc(JSON.stringify(it.value ?? ''))}" data-k="${it.keepOpen ? 1 : 0}">${esc(it.label)}${sub}</button>`
-  }).join('')
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
-    *{box-sizing:border-box;margin:0;padding:0}
-    body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:transparent;overflow:hidden;padding:6px}
-    .panel{background:rgba(22,22,25,.94);border:1px solid rgba(255,255,255,.16);
-      border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,.55);padding:14px;
-      max-height:calc(100vh - 12px);overflow-y:auto;scrollbar-width:thin;
-      animation:pop .18s cubic-bezier(.22,.9,.26,1);transform-origin:bottom right}
-    .panel::-webkit-scrollbar{width:6px}
-    .panel::-webkit-scrollbar-track{background:transparent}
-    .panel::-webkit-scrollbar-thumb{background:rgba(255,255,255,.18);border-radius:3px}
-    @keyframes pop{from{opacity:0;transform:translateY(6px)}}
-    .title{font-size:11px;letter-spacing:2px;color:rgba(255,255,255,.45);
-      font-weight:600;margin:2px 2px 10px}
-    .hd{font-size:11px;letter-spacing:1.6px;color:rgba(255,255,255,.45);
-      font-weight:600;margin:12px 2px 6px}
-    .hd:first-of-type{margin-top:0}
-    .hd span{letter-spacing:0;font-weight:400;color:rgba(255,255,255,.38);margin-left:8px}
-    .note{flex-basis:100%;font-size:11.5px;line-height:1.65;color:rgba(255,255,255,.45);margin-top:10px}
-    .grid{display:flex;flex-wrap:wrap;gap:8px}
-    /* 0.6.3 紧凑布局：a4k 三列（组名|快速|高质量）一行一组；
-       list 单列全宽；chips 横排。150% DPI 下不溢出不滚动。 */
-    .grid.a4k{display:grid;grid-template-columns:104px 1fr 1fr;gap:6px;align-items:stretch}
-    .grid.a4k .hd{margin:0;align-self:center;line-height:1.35}
-    .grid.a4k .hd span{display:block;margin:1px 0 0;font-size:10.5px}
-    .grid.a4k button{text-align:center;min-height:34px;padding:6px 10px}
-    .grid.a4k .span2{grid-column:span 2}
-    .grid.a4k .note{grid-column:1/-1;margin-top:4px}
-    .grid.list{display:grid;grid-template-columns:1fr;gap:6px}
-    .grid.list .hd{margin:8px 2px 2px}
-    .grid.list button{width:100%}
-    button{min-height:36px;padding:7px 14px;border-radius:9px;border:1px solid transparent;
-      background:rgba(255,255,255,.06);color:rgba(255,255,255,.72);
-      font-size:13px;font-weight:500;cursor:pointer;text-align:left;
-      transition:background .14s,color .14s,transform .14s;max-width:100%}
-    button small{display:block;font-size:11px;color:rgba(255,255,255,.42);margin-top:1px}
-    button:hover{background:rgba(255,255,255,.12);color:#fff}
-    button:active{transform:scale(.96)}
-    button.on{color:#e8c87a;border-color:rgba(232,200,122,.45);background:rgba(232,200,122,.12)}
-    button.on small{color:rgba(232,200,122,.65)}
-  </style></head><body><div class="panel" id="panel">
-    ${model.title ? `<div class="title">${esc(model.title)}</div>` : ''}
-    <div class="grid ${esc(model.layout || '')}">${items}</div>
-  </div><script>
-    document.querySelectorAll('button').forEach((b) => {
-      b.addEventListener('click', () => {
-        window.yiMenu.action({ value: JSON.parse(b.dataset.v), keepOpen: b.dataset.k === '1' })
-      })
-    })
-    const report = () => window.yiMenu.height({ h: document.getElementById('panel').offsetHeight + 12, token: ${Number(token) || 0} })
-    requestAnimationFrame(() => requestAnimationFrame(report))
-  </script></body></html>`
-}
+const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:transparent;overflow:hidden;padding:${PAD}px}
+  .panel{background:rgba(22,22,25,.94);border:1px solid rgba(255,255,255,.16);
+    border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.45),0 2px 8px rgba(0,0,0,.35);padding:14px;
+    max-height:calc(100vh - ${PAD * 2}px);overflow-y:auto;scrollbar-width:none;
+    animation:pop .16s cubic-bezier(.22,.9,.26,1);transform-origin:bottom right}
+  .panel::-webkit-scrollbar{display:none;width:0;height:0}
+  @keyframes pop{from{opacity:0;transform:translateY(6px) scale(.98)}}
+  .title{font-size:11px;letter-spacing:2px;color:rgba(255,255,255,.45);font-weight:600;margin:2px 2px 10px}
+  .hd{font-size:11px;letter-spacing:1.6px;color:rgba(255,255,255,.45);font-weight:600;margin:12px 2px 6px}
+  .hd:first-of-type{margin-top:0}
+  .hd span{letter-spacing:0;font-weight:400;color:rgba(255,255,255,.38);margin-left:8px}
+  .note{flex-basis:100%;font-size:11.5px;line-height:1.65;color:rgba(255,255,255,.45);margin-top:10px}
+  .grid{display:flex;flex-wrap:wrap;gap:8px}
+  .grid.a4k{display:grid;grid-template-columns:104px 1fr 1fr;gap:6px;align-items:stretch}
+  .grid.a4k .hd{margin:0;align-self:center;line-height:1.35}
+  .grid.a4k .hd span{display:block;margin:1px 0 0;font-size:10.5px}
+  .grid.a4k button{text-align:center;min-height:34px;padding:6px 10px}
+  .grid.a4k .span2{grid-column:span 2}
+  .grid.a4k .note{grid-column:1/-1;margin-top:4px}
+  .grid.list{display:grid;grid-template-columns:1fr;gap:6px}
+  .grid.list .hd{margin:8px 2px 2px}
+  .grid.list button{width:100%}
+  button{min-height:36px;padding:7px 14px;border-radius:9px;border:1px solid transparent;
+    background:rgba(255,255,255,.06);color:rgba(255,255,255,.72);font-size:13px;font-weight:500;
+    cursor:pointer;text-align:left;transition:background .14s,color .14s,transform .14s;max-width:100%}
+  button small{display:block;font-size:11px;color:rgba(255,255,255,.42);margin-top:1px}
+  button:hover{background:rgba(255,255,255,.12);color:#fff}
+  button:active{transform:scale(.96)}
+  button.on{color:#e8c87a;border-color:rgba(232,200,122,.45);background:rgba(232,200,122,.12)}
+  button.on small{color:rgba(232,200,122,.65)}
+</style></head><body><div class="panel" id="panel"></div><script>
+  const panel = document.getElementById('panel')
+  function el(tag, cls, text) {
+    const n = document.createElement(tag)
+    if (cls) n.className = cls
+    if (text != null) n.textContent = text
+    return n
+  }
+  window.yiMenu.onModel(({ model, token }) => {
+    panel.textContent = ''
+    panel.style.animation = 'none'; void panel.offsetWidth; panel.style.animation = ''
+    if (model.title) panel.appendChild(el('div', 'title', model.title))
+    const grid = el('div', 'grid ' + (model.layout || ''))
+    for (const it of model.items || []) {
+      if (it.header) {
+        const hd = el('div', 'hd', it.label)
+        if (it.sub) hd.appendChild(el('span', '', it.sub))
+        grid.appendChild(hd); continue
+      }
+      if (it.note) { grid.appendChild(el('div', 'note', it.label)); continue }
+      const b = el('button', (it.active ? 'on' : '') + (it.span === 2 ? ' span2' : ''), it.label)
+      if (it.sub) b.appendChild(el('small', '', it.sub))
+      b.addEventListener('click', () => window.yiMenu.action({ value: it.value ?? '', keepOpen: !!it.keepOpen }))
+      grid.appendChild(b)
+    }
+    panel.appendChild(grid)
+    panel.scrollTop = 0
+    window.yiMenu.height({ h: panel.offsetHeight + ${PAD * 2}, token })
+  })
+</script></body></html>`
 
 function hideMenu() {
   showToken++
@@ -84,78 +92,60 @@ function hideMenu() {
   if (menuWindow && !menuWindow.isDestroyed()) menuWindow.hide()
 }
 
-let showToken = 0
-let pendingShow = null // { token, resolve } 渲染+高度上报后才 show，防闪烁
-
 function ensureWindow(main) {
   if (menuWindow && !menuWindow.isDestroyed()) return menuWindow
   menuWindow = new BrowserWindow({
-    parent: main,
-    frame: false,
-    transparent: true,
-    resizable: false,
-    movable: false,
-    minimizable: false,
-    maximizable: false,
-    skipTaskbar: true,
-    focusable: false,
-    alwaysOnTop: true,
-    show: false,
-    width: 420,
-    height: 200,
+    parent: main, frame: false, transparent: true, resizable: false,
+    movable: false, minimizable: false, maximizable: false,
+    skipTaskbar: true, focusable: false, alwaysOnTop: true, show: false,
+    width: 420 + PAD * 2, height: 200 + PAD * 2,
     webPreferences: {
       preload: path.join(__dirname, 'preload-menu.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
     },
   })
   menuWindow.setAlwaysOnTop(true, 'screen-saver')
-  menuWindow.on('closed', () => { menuWindow = null })
-  // 预热渲染进程，首次点开不现建窗口
-  menuWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(menuHtml({ items: [] }, 0))).catch(() => {})
+  menuWindow.on('closed', () => { menuWindow = null; pageReady = null })
+  pageReady = menuWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(PAGE)).catch(() => {})
   return menuWindow
 }
 
 function registerMenuOverlay(getMainWindow, sendEvent) {
-  // 预创建复用（0.6.3 防闪烁）：主窗口就绪即建好隐藏浮层
   const main0 = getMainWindow()
   if (main0) {
     ensureWindow(main0)
-    for (const evt of ['move', 'resize', 'minimize', 'blur', 'hide']) {
-      main0.on(evt, hideMenu)
-    }
+    for (const evt of ['move', 'resize', 'minimize', 'blur', 'hide']) main0.on(evt, hideMenu)
   }
 
   ipcMain.handle('yiemby:menu:show', async (_evt, model) => {
+    const t0 = Date.now()
     const main = getMainWindow()
     if (!main || !model) return false
     const content = main.getContentBounds()
-    const width = Math.min(560, content.width - 44, Math.max(240, Number(model.width) || 420))
+    const panelWidth = Math.min(560, content.width - 44, Math.max(240, Number(model.width) || 420))
+    const width = panelWidth + PAD * 2
     const right = Number(model.anchor?.right) || 22
     const bottom = Number(model.anchor?.bottom) || 120
-    menuRight = content.x + content.width - right
-    menuBottom = content.y + content.height - bottom
-    const rows = model.layout === 'a4k' ? 9
-      : model.layout === 'list' ? (model.items?.length || 4) : 2
+    menuRight = content.x + content.width - right + PAD
+    menuBottom = content.y + content.height - bottom + PAD
+    const rows = model.layout === 'a4k' ? 9 : model.layout === 'list' ? (model.items?.length || 4) : 2
     const avail = Math.max(160, menuBottom - content.y - 8)
-    const estHeight = Math.min(avail, model.layout === 'a4k' ? 452
-      : 76 + rows * (model.layout === 'list' ? 46 : 40))
+    const estHeight = Math.min(avail, (model.layout === 'a4k' ? 452 : 76 + rows * (model.layout === 'list' ? 46 : 40)) + PAD * 2)
     const win = ensureWindow(main)
     const token = ++showToken
-    const x = Math.max(content.x + 8, Math.round(menuRight - width))
-    // 先隐藏定位+渲染，高度上报（双 rAF 后）再 show，杜绝白闪/跳位
+    const x = Math.max(content.x + 8 - PAD, Math.round(menuRight - width))
     win.hide()
     win.setBounds({ x, y: Math.round(menuBottom - estHeight), width: Math.round(width), height: Math.round(estHeight) })
-    const shown = new Promise((resolve) => { pendingShow = { token, resolve } })
-    try {
-      await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(menuHtml(model, token)))
-    } catch { /* 加载失败也走超时兜底 */ }
-    // 高度上报通常紧随 load；最多等 250ms 兜底显示
-    await Promise.race([shown, new Promise((r) => setTimeout(r, 250))])
+    const shown = new Promise((resolve) => { pendingShow = { token, resolve, t0 } })
+    if (pageReady) await pageReady
+    if (token !== showToken || win.isDestroyed()) return true
+    win.webContents.send('yiemby:menu:model', { model, token })
+    await Promise.race([shown, new Promise((r) => setTimeout(r, 120))])
     if (token !== showToken || win.isDestroyed()) return true
     win.showInactive()
-    return true
+    const ms = Date.now() - t0
+    console.log(`[menu] ${model.title || model.layout || 'menu'} 弹出 ${ms}ms`)
+    return { ok: true, ms }
   })
 
   ipcMain.handle('yiemby:menu:hide', () => { showToken++; hideMenu(); return true })
@@ -164,22 +154,18 @@ function registerMenuOverlay(getMainWindow, sendEvent) {
     if (!menuWindow || menuWindow.isDestroyed()) return
     const h = typeof payload === 'object' ? payload.h : payload
     const token = typeof payload === 'object' ? payload.token : null
-    const height = Math.min(720, Math.max(80, Math.round(Number(h) || 0)))
+    const height = Math.min(720 + PAD * 2, Math.max(80, Math.round(Number(h) || 0)))
     const b = menuWindow.getBounds()
     if (Math.abs(b.height - height) >= 2) {
       menuWindow.setBounds({ x: b.x, y: Math.round(menuBottom - height), width: b.width, height })
     }
-    if (pendingShow && token === pendingShow.token) {
-      pendingShow.resolve()
-      pendingShow = null
-    }
+    if (pendingShow && token === pendingShow.token) { pendingShow.resolve(); pendingShow = null }
   })
 
   ipcMain.on('yiemby:menu:action', (_evt, payload) => {
     sendEvent('menu-action', payload)
     if (!payload?.keepOpen) {
       hideMenu()
-      // 焦点还给主窗口，空格/快捷键继续生效（切界面回来卡死感）
       const main = getMainWindow()
       if (main && !main.isDestroyed()) main.focus()
     }

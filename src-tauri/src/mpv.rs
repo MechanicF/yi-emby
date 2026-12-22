@@ -593,6 +593,9 @@ pub struct MpvArgsInput<'a> {
     pub sub_style: &'a str,
     pub sub_font: &'a str,
     pub sub_color: &'a str,
+    /// 键鼠绑定文件（0.6.4）：嵌入模式点击/空格落在 mpv 子窗口上，
+    /// DOM 收不到；绑定 cycle pause 等让 mpv 直接响应，状态事件同步 UI。
+    pub input_conf: Option<&'a std::path::Path>,
 }
 
 /// 拼 mpv 命令行参数（纯逻辑，可单测）。所有参数走 Command::args 逐个传，
@@ -628,7 +631,14 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
     args.push(if input.mode.embedded() { "--osc=no" } else { "--osc=yes" }.to_string());
     args.push("--osd-level=0".to_string());
     args.push("--input-default-bindings=no".to_string());
-    args.push("--input-vo-keyboard=no".to_string());
+    // 0.6.4 暂停无法播放根因之一：嵌入模式 mpv 子窗口盖住 video-area，
+    // 点击画面/空格都落在 mpv 上，旧参数 vo-keyboard=no 且无绑定，
+    // 操作被吞。开 vo-keyboard + 自定义 input.conf（空格/左键 cycle
+    // pause、方向键 seek/音量、滚轮音量），mpv 状态事件同步回 UI。
+    args.push("--input-vo-keyboard=yes".to_string());
+    if let Some(conf) = input.input_conf {
+        args.push(format!("--input-conf={}", conf.display()));
+    }
     args.push("--keep-open=yes".to_string());
     args.push("--ytdl=no".to_string());
     // thumbfast 时轴预览（嵌入模式）：脚本在 mpv 内 overlay 渲染，
@@ -680,6 +690,11 @@ pub fn build_mpv_args(input: &MpvArgsInput) -> Vec<String> {
         }
         _ => {}
     }
+    // 弹幕 ASS 走 secondary-sid：mpv 默认 --secondary-sub-ass-override=strip
+    // 会抹掉 ASS 的 \\move/\\pos/\\an 定位标签，弹幕全堆屏幕中央不滚动
+    // （0.6.4 NC 实测复现+验证）。=no 保留 ASS 原始定位；双字幕副轨
+    // 是普通字幕时同样保留其自带样式，无副作用。
+    args.push("--secondary-sub-ass-override=no".to_string());
     args.push("--cache=yes".to_string());
     // 缓冲调优（0.5.5）：预读 60s、缓存上限 180s、起播不等满缓冲，
     // 慢服直串首帧更快、抖动时不断流。
@@ -869,8 +884,8 @@ pub fn start(
         }
     };
     // mpv.log 放 app 数据目录（与 yiemby.log 同处）；目录建不出来就省略
-    let log_file = match std::fs::create_dir_all(&state.config_dir) {
-        Ok(()) => Some(state.config_dir.join("mpv.log")),
+    let log_file = match std::fs::create_dir_all(state.logs_dir()) {
+        Ok(()) => Some(state.logs_dir().join("mpv.log")),
         Err(e) => {
             util::log(&format!("[mpv] 创建数据目录失败: {e}，省略 --log-file"));
             None
@@ -892,6 +907,14 @@ pub fn start(
     }
     // 0.6.2：进度条缩略图预览已移除，不再加载 thumbfast 脚本
     let thumbfast: Option<std::path::PathBuf> = None;
+    // 键鼠绑定文件写缓存目录（数据目录整理：cache/input.conf）
+    let input_conf = {
+        let dir = state.cache_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("input.conf");
+        let body = "SPACE cycle pause\nk cycle pause\nMBTN_LEFT cycle pause\nLEFT seek -10\nRIGHT seek 10\nUP add volume 5\nDOWN add volume -5\nWHEEL_UP add volume 5\nWHEEL_DOWN add volume -5\n";
+        match std::fs::write(&p, body) { Ok(()) => Some(p), Err(_) => None }
+    };
     let plan = launch_plan(req.main_hwnd);
     let mut last_exit_code: Option<i32> = None;
     let mut last_reason = String::new();
@@ -918,6 +941,7 @@ pub fn start(
             sub_style: &sub_style,
             sub_font: &sub_font,
             sub_color: &sub_color,
+            input_conf: input_conf.as_deref(),
         });
         util::log(&format!(
             "[mpv] 启动尝试 {}/{} [{}] 参数: {}",
@@ -1331,6 +1355,9 @@ fn ipc_reader_loop(
                         }
                         "pause" => {
                             if let Some(p) = data.as_bool() {
+                                if player.state.paused != p {
+                                    crate::util::log(&format!("[pause] mpv 状态变化 paused={p} pos={:.1}s", player.state.position_sec));
+                                }
                                 player.state.paused = p;
                                 important = true;
                             }
@@ -1627,7 +1654,7 @@ fn ipc_reader_loop(
                 }
             };
             util::log(&format!("[mpv] 异常退出 generation={generation} {exit_desc}"));
-            let tail = util::log_tail_redacted(&state.config_dir.join("mpv.log"), 40, 6000);
+            let tail = util::log_tail_redacted(&state.logs_dir().join("mpv.log"), 40, 6000);
             if !tail.is_empty() {
                 util::log(&format!("[mpv] 异常退出 mpv.log 尾部: {tail}"));
             }
@@ -1852,7 +1879,7 @@ mod tests {
             proxy: None,
             thumbfast_script: None,
             hwdec: "auto", vo_override: None, gpu_adapter: "", sdr_to_hdr: false,
-            sub_style: "outline", sub_font: "", sub_color: "",
+            sub_style: "outline", sub_font: "", sub_color: "", input_conf: None,
         })
     }
 
@@ -1902,6 +1929,7 @@ mod tests {
             thumbfast_script: Some(Path::new(r"C:\app\mpv-scripts\thumbfast.lua")),
             hwdec: "auto", vo_override: None, gpu_adapter: "", sdr_to_hdr: false,
             sub_style: "outline", sub_font: "", sub_color: "",
+            input_conf: None,
         };
         let args = build_mpv_args(&input);
         assert!(args.iter().any(|a| a.starts_with("--script=") && a.ends_with("thumbfast.lua")));

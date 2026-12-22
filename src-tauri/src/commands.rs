@@ -579,7 +579,7 @@ fn cache_dirs(st: &AppState) -> Vec<(&'static str, std::path::PathBuf)> {
         if custom.is_empty() { st.cache_dir.join("screenshots") } else { std::path::PathBuf::from(custom) }
     };
     vec![
-        ("metadata", st.config_dir.clone()),
+        ("metadata", st.logs_dir()),
         ("image", st.cache_dir.join("images")),
         ("danmu", st.cache_dir.join("danmu")),
         ("play", play_dir),
@@ -634,7 +634,7 @@ pub async fn clear_cache(state: State<'_, AppState>, kind: String) -> Result<u64
         ensure_safe_cache_dir(&dir)?;
         let before = dir_bytes(&dir);
         if kind == "metadata" {
-            for name in ["yiemby.log", "mpv.log"] {
+            for name in ["yiemby.log", "yiemby.log.1", "yiemby.log.2", "mpv.log"] {
                 let _ = std::fs::remove_file(dir.join(name));
             }
         } else if dir.is_dir() {
@@ -1080,12 +1080,21 @@ pub async fn player_cmd(
     let st = state.inner().clone();
     blocking(move || {
         match cmd.as_str() {
+            "ui_log" => {
+                // 前端关键操作落日志（0.6.4 暂停逐环定位）：只记短文本
+                let msg = value.as_str().unwrap_or("");
+                crate::util::log(&format!("[ui] {}", &msg.chars().take(200).collect::<String>()));
+            }
             "pause" => {
+                crate::util::log("[pause] 收到 pause 命令 -> mpv set pause=true");
                 mpv::set_property(&st, "pause", json!(true))?;
+                crate::util::log("[pause] mpv pause=true 已发送");
                 report_pause_change(&st, true);
             }
             "resume" => {
+                crate::util::log("[pause] 收到 resume 命令 -> mpv set pause=false");
                 mpv::set_property(&st, "pause", json!(false))?;
+                crate::util::log("[pause] mpv pause=false 已发送");
                 report_pause_change(&st, false);
             }
             "toggle" => {
@@ -1148,8 +1157,15 @@ pub async fn player_cmd(
                 if ass.len() > 8 * 1024 * 1024 {
                     return Err("弹幕 ASS 过大".into());
                 }
-                let path = st.config_dir.join("danmu.ass");
+                // 0.6.4：danmu.ass 移缓存目录 cache/danmu/ 管理，
+                // 旧位置 config 根目录残留顺手清理。
+                let dir = st.cache_dir.join("danmu");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("danmu.ass");
                 std::fs::write(&path, ass).map_err(|e| format!("写弹幕文件失败: {e}"))?;
+                let _ = std::fs::remove_file(st.config_dir.join("danmu.ass"));
+                // 二次保险：已运行 mpv 上也关 secondary ASS strip
+                let _ = mpv::set_property(&st, "secondary-sub-ass-override", json!("no"));
                 {
                     let mut p = st.player.lock().unwrap();
                     p.danmu_wanted = true;

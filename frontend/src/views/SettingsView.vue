@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api/client.js'
 import { store, navigate, toast } from '../store.js'
 import { resetAccent } from '../utils/color.js'
@@ -20,6 +20,17 @@ const saving = ref(false)
 const duckBusy = ref(false)
 const updateBusy = ref(false)
 const updateMsg = ref('')
+const updateProgress = ref(null) // {stage, transferred, total, percent}
+const updateFailed = ref(false)
+let unlistenUpdate = null
+onMounted(async () => {
+  unlistenUpdate = await api.on('update-progress', ({ payload }) => {
+    if (payload) { updateProgress.value = payload; updateMsg.value = payload.stage || '' }
+  })
+})
+onBeforeUnmount(() => { try { unlistenUpdate?.() } catch {} })
+const fmtMB = (n) => `${(n / 1048576).toFixed(1)} MB`
+async function cancelUpdate() { await api.cancelUpdate() }
 // 0.5.5 Tauri notification 插件：发现新版发系统通知（失败静默）
 async function notifyUpdate(version) {
   if (api.isMock) return
@@ -31,15 +42,20 @@ async function notifyUpdate(version) {
 }
 async function checkUpdate() {
   if (updateBusy.value) return
-  updateBusy.value = true; updateMsg.value = '正在检查…'
+  updateBusy.value = true; updateFailed.value = false
+  updateProgress.value = { stage: '正在检查更新', transferred: 0, total: 0, percent: 0 }
+  updateMsg.value = '正在检查…'
   try {
     const u = await api.checkUpdate()
-    if (!u) { updateMsg.value = '已是最新版本'; return }
-    updateMsg.value = `发现新版本 ${u.version}，正在下载安装，完成后自动重启…`
+    if (!u) { updateMsg.value = '已是最新版本'; updateProgress.value = null; return }
+    updateMsg.value = `发现新版本 ${u.version}，正在下载，完成后自动重启…`
     notifyUpdate(u.version)
     await api.installUpdate()
-  } catch (e) { updateMsg.value = e.message; toast(e.message, 'error') }
-  finally { updateBusy.value = false }
+  } catch (e) {
+    updateFailed.value = true
+    updateMsg.value = e.message
+    if (e.message !== '已取消更新') toast(e.message, 'error')
+  } finally { updateBusy.value = false }
 }
 // 0.5.5 Tauri dialog 插件：系统文件夹选择器选截图目录
 async function pickScreenshotDir() {
@@ -236,10 +252,10 @@ async function duckLogout() {
 }
 
 const CACHE_ROWS = [
-  { kind: 'metadata', field: 'metadata_bytes', label: '元数据缓存', desc: '日志等本地数据（清理只删日志）' },
+  { kind: 'metadata', field: 'metadata_bytes', label: '日志文件', desc: '运行日志（清理只删日志，不动设置）' },
   { kind: 'image', field: 'image_bytes', label: '图片缓存', desc: '海报/背景图缓存' },
   { kind: 'danmu', field: 'danmu_bytes', label: '弹幕缓存', desc: '弹幕数据缓存' },
-  { kind: 'play', field: 'play_bytes', label: '播放缓存', desc: 'mpv 磁盘缓存' },
+  { kind: 'play', field: 'play_bytes', label: '播放缓存', desc: '播放时预读的影片数据' },
   { kind: 'screenshot', field: 'screenshot_bytes', label: '截图文件', desc: '播放截图（清理会删截图）' },
 ]
 function toggleIgnoreSsl(next) {
@@ -334,7 +350,7 @@ onMounted(() => { resetAccent(); load() })
 
       <section id="set-network" class="setting-block glass">
         <h3>网络设置</h3>
-        <p>全局代理：Emby 接口、图片、弹幕、DuckLog、TMDB、播放流与热更新全部走代理，无直连例外。默认系统代理；保存后即时生效，图片经本地图片代理同步走代理。</p>
+        <p>开启后所有网络请求都走代理：服务器、图片、弹幕、观看记录与播放流，没有例外。默认使用系统代理，保存后立即生效。</p>
         <div class="setting-row">
           <div class="sr-info"><b>代理模式</b><small>直连 / 跟随系统代理 / 自定义地址</small></div>
           <UiSelect v-model="form.proxy_mode" :options="[{value:'direct',label:'直连'},{value:'system',label:'系统代理'},{value:'custom',label:'自定义'}]" aria-label="代理模式" />
@@ -353,7 +369,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
         <p v-if="form.ignore_ssl" class="ssl-warn">⚠ 已忽略证书校验：连接不再验证服务器身份，请勿在不可信网络下使用。</p>
         <div class="setting-row">
-          <div class="sr-info"><b>TMDB API Key</b><small>首页 hero 显示 TMDB 热门；留空使用内置默认，填自己的 Key 则覆盖默认</small></div>
+          <div class="sr-info"><b>TMDB API Key</b><small>首页大图显示 TMDB 热门；留空使用内置默认，填自己的 Key 则覆盖默认</small></div>
           <UiInput v-model="form.tmdb_api_key" class="max-w-72" type="password" placeholder="留空使用内置默认" autocomplete="off" spellcheck="false" aria-label="TMDB API Key" />
         </div>
       </section>
@@ -486,7 +502,7 @@ onMounted(() => { resetAccent(); load() })
           <UiButton variant="ghost" size="sm" @click="clearCacheKind(c.kind, c.label)">清理</UiButton>
         </div>
         <div class="setting-row">
-          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>本地图片代理自管磁盘缓存：超上限淘汰最旧，超更新间隔重新拉取</small></div>
+          <div class="sr-info"><b>图片缓存上限 / 更新间隔</b><small>海报等图片保存在本地：超过上限自动删最旧的，超过更新间隔重新下载</small></div>
           <UiInput v-model.number="form.image_cache_mb" class="w-28" type="number" aria-label="图片缓存上限 MB" min="64" max="8192" />
           <UiInput v-model.number="form.image_cache_refresh_days" class="w-28" type="number" aria-label="图片缓存更新间隔天" min="1" max="90" />
         </div>
@@ -495,7 +511,7 @@ onMounted(() => { resetAccent(); load() })
           <UiSwitch v-model="form.play_cache_keep" aria-label="保留播放缓存" />
         </div>
         <div class="setting-row">
-          <div class="sr-info"><b>播放缓存上限</b><small>mpv 前向缓存，当前 {{ form.cache_mb }} MB</small></div>
+          <div class="sr-info"><b>播放缓存上限</b><small>提前下载的影片数据量，当前 {{ form.cache_mb }} MB</small></div>
           <UiSlider v-model="form.cache_mb" :min="0" :max="2048" :step="64" aria-label="播放缓存上限 MB" class="max-w-56 flex-1" />
           <span class="sr-val">{{ form.cache_mb }} MB</span>
         </div>
@@ -508,11 +524,21 @@ onMounted(() => { resetAccent(); load() })
       <section id="set-about" class="setting-block glass">
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
-        <div style="display:flex;align-items:center;gap:14px">
+        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
           <UiButton variant="secondary" :disabled="updateBusy" @click="checkUpdate">
-            {{ updateBusy ? '处理中…' : '检查更新' }}
+            {{ updateBusy ? '处理中…' : (updateFailed ? '重试更新' : '检查更新') }}
           </UiButton>
+          <UiButton v-if="updateBusy" variant="secondary" @click="cancelUpdate">取消更新</UiButton>
           <span v-if="updateMsg" style="color:var(--muted);font-size:13px">{{ updateMsg }}</span>
+        </div>
+        <div v-if="updateProgress && (updateBusy || updateFailed)" style="margin-top:12px;max-width:520px">
+          <div style="height:8px;border-radius:99px;background:var(--surface-2);overflow:hidden">
+            <div :style="{ width: Math.min(100, updateProgress.percent || 0) + '%', height: '100%', background: 'var(--accent, #7d5f24)', transition: 'width .25s' }" />
+          </div>
+          <div style="color:var(--muted);font-size:12.5px;margin-top:6px">
+            {{ updateProgress.stage }}
+            <template v-if="updateProgress.total"> · {{ fmtMB(updateProgress.transferred) }} / {{ fmtMB(updateProgress.total) }} · {{ (updateProgress.percent || 0).toFixed(1) }}%</template>
+          </div>
         </div>
       </section>
 

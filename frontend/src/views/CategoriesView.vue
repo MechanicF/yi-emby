@@ -5,12 +5,14 @@ import { api } from '../api/client.js'
 import { store, navigate, activeServer, serverDisplayName } from '../store.js'
 import { placeholderHue } from '../utils/format.js'
 import EmptyState from '../components/EmptyState.vue'
+import FallbackImg from '../components/FallbackImg.vue'
 import UiInput from '../components/ui/Input.vue'
 import UiSelect from '../components/ui/Select.vue'
 
 const sort = ref('server') // server | name | count
 const query = ref('')
 const loading = ref(false)
+const imgFailed = ref(new Set())
 const server = computed(() => activeServer())
 
 const views = computed(() => {
@@ -65,7 +67,7 @@ function open(v) {
         :title="v.name" @click="open(v)"
       >
         <span class="cat-cover">
-          <img decoding="async" v-if="v.backdrop_url || v.poster_url" :src="v.backdrop_url || v.poster_url" alt="" loading="lazy" />
+          <FallbackImg v-if="(v.backdrop_url || v.poster_url) && !imgFailed.has(v.id)" :srcs="[v.backdrop_url, v.poster_url]" alt="" @fail="imgFailed = new Set(imgFailed).add(v.id)" />
           <span class="cat-name">{{ v.name }}</span>
         </span>
         <span class="cat-meta">

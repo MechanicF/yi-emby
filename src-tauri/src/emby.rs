@@ -564,7 +564,9 @@ impl EmbyClient {
                 CastDto {
                     name: s(p, "Name").unwrap_or_default(),
                     role: s(p, "Role").or_else(|| s(p, "Type")),
-                    poster_url: if person_id.is_empty() {
+                    // 无 PrimaryImageTag 的演职员不拼无 tag URL（双服实测全 404），
+                    // 回 None 让前端渲染首字占位头像。
+                    poster_url: if person_id.is_empty() || tag.is_none() {
                         None
                     } else {
                         Some(self.image_url(&person_id, "Primary", 200, tag.as_deref()))
@@ -1394,23 +1396,23 @@ impl EmbyClient {
     /// 列表/海报墙瘦身 Fields：用不到 MediaSources/MediaStreams，
     /// 带上它们在大库服务器上响应巨大且慢（真机首页转圈元凶之一）。
     const FIELDS: &'static str =
-        "Overview,Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount";
+        "Overview,Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId,SeriesPrimaryImageTag,SeriesId";
     const HOME_FIELDS: &'static str = Self::FIELDS;
     /// Latest（最新入库海报行）Fields：在 HOME_FIELDS 基础上去掉 Overview
     /// （每条一段简介 ×36 是响应体积大头，海报行用不上）。
     const LATEST_FIELDS: &'static str =
-        "Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount";
+        "Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId,SeriesPrimaryImageTag,SeriesId";
     /// 媒体库（Views）Fields：尽量带 ChildCount（库内条目数）/
     /// CollectionType（库类型）/ UserData。个别服务器不认 Fields 参数时
     /// views() 会降级重试不带 Fields 的请求（见 views 注释），不拖死首页。
     const VIEWS_FIELDS: &'static str =
-        "ChildCount,CollectionType,PrimaryImageAspectRatio,UserData";
+        "ChildCount,CollectionType,PrimaryImageAspectRatio,UserData,ImageTags,BackdropImageTags";
     /// 详情页 Fields：要演职员与媒体版本，但 MediaStreams 已嵌在
     /// MediaSources 里，单独再要一份纯属翻倍响应。
     /// 0.2.0 只新增 Chapters,Trickplay（章节条 + 进度条缩略图），
     /// 慢服务器上字段别再加别的。
     const DETAIL_FIELDS: &'static str =
-        "Overview,Genres,ProviderIds,People,MediaSources,UserData,PrimaryImageAspectRatio,Chapters,Trickplay";
+        "Overview,Genres,ProviderIds,People,MediaSources,UserData,PrimaryImageAspectRatio,Chapters,Trickplay,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId,SeriesPrimaryImageTag,SeriesId";
     /// 播放前 Fields：只需类型/季集号（基础字段）+ Genres（is_anime）
     /// + ProviderIds（DuckLog tmdb）+ UserData；媒体源由 PlaybackInfo 给，
     /// People/Overview/MediaSources 全不要，慢服务器上快一个量级。

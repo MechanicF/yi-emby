@@ -30,19 +30,31 @@ const imgCandidates = computed(() => {
     : [props.item.poster_url, props.item.backdrop_url]
   return [...new Set(pair.filter(Boolean))]
 })
-const img = computed(() => imgCandidates.value[imgStage.value] || '')
+const imgRetry = ref(0)
+const img = computed(() => {
+  const u = imgCandidates.value[imgStage.value] || ''
+  // 失败重试一次带 r 参数绕开浏览器对 502 的缓存，imgproxy 侧自愈重拉
+  return u && imgRetry.value ? `${u}${u.includes('?') ? '&' : '?'}r=${imgRetry.value}` : u
+})
 const showImg = computed(() => !!img.value && !imgFailed.value)
 // 切服后同 id 不同服/同卡换图都必须重置（0.6.3）：只看 id 时
 // imgFailed/imgStage 残留会让新服图片整卡空白。
 watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.item.backdrop_url],
-  () => { imgStage.value = 0; imgFailed.value = false; imgLoaded.value = imageCached(img.value) })
+  () => { imgStage.value = 0; imgRetry.value = 0; imgFailed.value = false; imgLoaded.value = imageCached(img.value) })
 watch(img, (u) => { imgLoaded.value = imageCached(u) }, { immediate: true })
+let retryTimer = null
 function onImgError() {
+  if (!imgRetry.value) {
+    // 先原地重试一次（坏缓存自愈/代理瞬断），800ms 后再请求
+    retryTimer = setTimeout(() => { imgRetry.value = 1 }, 800)
+    return
+  }
   if (imgStage.value < imgCandidates.value.length - 1) {
     imgStage.value += 1
+    imgRetry.value = 0
     imgLoaded.value = imageCached(img.value)
   } else {
-    imgFailed.value = true
+    imgFailed.value = true // 占位（片名渐变卡）可见，不留空白/裂图
   }
 }
 function onImgRef(el) {

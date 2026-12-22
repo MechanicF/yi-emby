@@ -86,6 +86,7 @@ export const api = {
   setCaptionColor: (mode) => call('set_caption_color', { mode }).catch(() => {}),
   checkUpdate: () => call('check_update'),
   installUpdate: () => call('install_update'),
+  cancelUpdate: () => call('cancel_update').catch(() => {}),
   testProxy: (proxyUrl) => call('test_proxy', { proxyUrl: proxyUrl || null }),
   ducklogLogin: () => call('ducklog_login'),
   ducklogLogout: () => call('ducklog_logout'),

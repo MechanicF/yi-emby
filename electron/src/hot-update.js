@@ -29,6 +29,7 @@ function verifyManifest(m) {
   if (!m || typeof m.version !== 'string' || !Array.isArray(m.files) || !m.signature) return false
   for (const f of m.files) {
     if (!f.path || !f.url || !/^[0-9a-f]{64}$/.test(f.sha256 || '')) return false
+    if (!Number.isFinite(f.size) || f.size <= 0) return false // DS P2：进度真实性靠 size
     // 只允许替换 resources 下文件，防清单被篡改写任意路径
     if (f.path.includes('..') || path.isAbsolute(f.path)) return false
   }
@@ -57,24 +58,56 @@ async function checkDeltaUpdate(app) {
 
 // 下载增量并启动 helper 替换；成功返回 true（随后应 quit），
 // 任何失败抛错由调用方回退全量安装包。
-async function installDeltaUpdate(app, manifest) {
+async function installDeltaUpdate(app, manifest, onProgress, signal) {
   const resources = process.resourcesPath
   const stage = path.join(app.getPath('userData'), 'update-stage')
   fs.rmSync(stage, { recursive: true, force: true })
   fs.mkdirSync(stage, { recursive: true })
   const plan = []
-  for (const f of manifest.files) {
+  const todo = manifest.files.filter((f) => {
     const target = path.join(resources, f.path)
-    if (fs.existsSync(target) && sha256File(target) === f.sha256) continue // 未变不下
+    return !(fs.existsSync(target) && sha256File(target) === f.sha256)
+  })
+  const total = todo.reduce((n, f) => n + (f.size || 0), 0)
+  let transferred = 0
+  const emit = (stageText) => onProgress?.({
+    stage: stageText, transferred, total,
+    percent: total ? Math.min(100, (transferred / total) * 100) : 0,
+  })
+  for (const f of todo) {
+    if (signal?.aborted) throw new Error('已取消更新')
+    const target = path.join(resources, f.path)
     const staged = path.join(stage, f.path)
     fs.mkdirSync(path.dirname(staged), { recursive: true })
-    const res = await fetch(f.url, { redirect: 'follow' })
+    emit(`正在下载 ${f.path}`)
+    const res = await fetch(f.url, { redirect: 'follow', signal })
     if (!res.ok) throw new Error(`下载 ${f.path} 失败 ${res.status}`)
-    fs.writeFileSync(staged, Buffer.from(await res.arrayBuffer()))
+    // 流式落盘报真实字节进度（此前 arrayBuffer 一把梭、无进度）
+    const out = fs.createWriteStream(staged)
+    try {
+      for await (const chunk of res.body) {
+        if (signal?.aborted) throw new Error('已取消更新')
+        transferred += chunk.length
+        if (!out.write(chunk)) {
+          // DS P2：drain 等待也要响应取消，否则取消后永久挂起
+          await new Promise((resolve, reject) => {
+            const onAbort = () => reject(new Error('已取消更新'))
+            signal?.addEventListener('abort', onAbort, { once: true })
+            out.once('drain', () => { signal?.removeEventListener('abort', onAbort); resolve() })
+          })
+        }
+        emit(`正在下载 ${f.path}`)
+      }
+    } finally {
+      // DS P2：等 finish 落盘再校验 sha256，防读到半截文件
+      await new Promise((resolve) => { out.once('finish', resolve); out.once('error', resolve); out.end() })
+    }
+    emit(`正在校验 ${f.path}`)
     if (sha256File(staged) !== f.sha256) throw new Error(`${f.path} 校验失败`)
     plan.push({ target, staged, sha256: f.sha256 })
   }
-  if (!plan.length) throw new Error('无增量文件')
+  emit('正在准备重启替换')
+  if (!plan.length) return false // DS P3：无差异=已最新，不回退全量
   const planPath = path.join(stage, 'plan.json')
   fs.writeFileSync(planPath, JSON.stringify({
     pid: process.pid, exe: process.execPath, files: plan,

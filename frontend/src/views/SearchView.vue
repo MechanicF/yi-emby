@@ -80,7 +80,7 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
 
 <template>
   <div class="page">
-    <div class="kicker">— 聚合搜索</div>
+    <div class="kicker">— 搜索全部服务器</div>
     <h1 style="margin-bottom:20px">想看什么？</h1>
     <form class="search-box glass" @submit.prevent="submitNow">
       <span class="ico">⌕</span>

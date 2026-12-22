@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
@@ -19,9 +19,18 @@ static CAP_MB: AtomicI64 = AtomicI64::new(512);
 static REFRESH_DAYS: AtomicI64 = AtomicI64::new(7);
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+pub fn normalize_limits(cap_mb: i64, refresh_days: i64) -> (i64, i64) {
+    // 旧配置缺字段时 serde default 给 0（真机日志上限 0MB/0天）：
+    // 0 不是用户意图，回退默认 512MB/7天，绝不按 0 执行。
+    let cap = if cap_mb <= 0 { 512 } else { cap_mb.clamp(64, 8192) };
+    let days = if refresh_days <= 0 { 7 } else { refresh_days.clamp(1, 90) };
+    (cap, days)
+}
+
 pub fn set_limits(cap_mb: i64, refresh_days: i64) {
-    CAP_MB.store(cap_mb.clamp(64, 8192), Ordering::Relaxed);
-    REFRESH_DAYS.store(refresh_days.clamp(1, 90), Ordering::Relaxed);
+    let (cap_mb, refresh_days) = normalize_limits(cap_mb, refresh_days);
+    CAP_MB.store(cap_mb, Ordering::Relaxed);
+    REFRESH_DAYS.store(refresh_days, Ordering::Relaxed);
     if let Some(dir) = DIR.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         evict(&dir);
     }
@@ -37,6 +46,7 @@ pub fn rewrite(url: &str) -> String {
 }
 
 pub fn start(dir: PathBuf, cap_mb: i64, refresh_days: i64) {
+    let (cap_mb, refresh_days) = normalize_limits(cap_mb, refresh_days);
     set_limits(cap_mb, refresh_days);
     let _ = std::fs::create_dir_all(&dir);
     *DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
@@ -166,10 +176,28 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
         return;
     };
     let file = cache_file(dir, &url);
+    // 坏缓存自愈（0.6.4）：旧版本可能把网关 HTML/截断图/0 字节写进
+    // 缓存且 mtime 很新——此前 fresh() 命中后 is_image 过滤成 None
+    // 直接 502，7 天内永不重试，整排空白。现：坏文件立即删+重拉。
+    if let Ok(existing) = std::fs::read(&file) {
+        if !is_complete_image(&existing) {
+            crate::util::log(&format!(
+                "[imgproxy] 坏缓存自愈 删除 {} 字节非完整图片并重拉 {}",
+                existing.len(),
+                crate::util::redact_url(&url)
+            ));
+            let _ = std::fs::remove_file(&file);
+        }
+    }
     // 0.6.3：命中不再整文件重写刷 mtime——并发读/写截断竞态会
     // 给浏览器 0 字节/半截图，切服批量加载时整排空白。
-    let data: Option<Vec<u8>> = if fresh(&file) {
-        std::fs::read(&file).ok().filter(|b| is_image(b))
+    // DS P2：fresh 命中但并发 rename/remove 导致读失败/半截时，
+    // 不直接 502，落到网络重拉。
+    let cached_fresh = if fresh(&file) {
+        std::fs::read(&file).ok().filter(|b| is_complete_image(b))
+    } else { None };
+    let data: Option<Vec<u8>> = if cached_fresh.is_some() {
+        cached_fresh
     } else {
         match fetch(&url) {
             Some(bytes) => {
@@ -186,8 +214,8 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
                 }
                 Some(bytes)
             }
-            // 拉取失败回退旧缓存（过期也比裂图强）
-            None => std::fs::read(&file).ok().filter(|b| !b.is_empty()),
+            // 拉取失败回退旧缓存（过期完整图也比裂图强；坏图绝不回）
+            None => std::fs::read(&file).ok().filter(|b| is_complete_image(b)),
         }
     };
     match data {
@@ -201,7 +229,8 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
             let _ = stream.write_all(&bytes);
         }
         None => {
-            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            crate::util::log(&format!("[imgproxy] 502 无可用图片 {}", crate::util::redact_url(&url)));
+            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
         }
     }
 }
@@ -210,7 +239,90 @@ fn is_image(b: &[u8]) -> bool {
     sniff(b) != "application/octet-stream"
 }
 
-fn fetch(url: &str) -> Option<Vec<u8>> {
+/// 完整性校验：截断的 JPEG/PNG/WebP/GIF 不算可用图（坏缓存自愈靠它）。
+fn is_complete_image(b: &[u8]) -> bool {
+    if b.len() < 16 || !is_image(b) {
+        return false;
+    }
+    match sniff(b) {
+        "image/jpeg" => b.ends_with(&[0xFF, 0xD9]),
+        "image/png" => b.windows(4).any(|w| w == b"IEND"),
+        "image/webp" => {
+            b.len() >= 12
+                && u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize + 8 <= b.len()
+        }
+        "image/gif" => b.last() == Some(&0x3B),
+        // DS P2：BMP 头声明文件大小须与实际一致（截断即坏）
+        "image/bmp" => b.len() >= 6
+            && u32::from_le_bytes([b[2], b[3], b[4], b[5]]) as usize <= b.len()
+            && u32::from_le_bytes([b[2], b[3], b[4], b[5]]) > 0,
+        // AVIF：顶层 box 链须完整走完（任一 box 声明超界=截断）
+        "image/avif" => {
+            let mut off = 0usize;
+            let mut ok = b.len() >= 8;
+            while ok && off + 8 <= b.len() {
+                let size = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
+                if size < 8 || off + size > b.len() { ok = false; break; }
+                off += size;
+            }
+            ok && off == b.len()
+        }
+        _ => true,
+    }
+}
+
+/// 从图片 URL query 提取 api_key（Emby token），给上游补鉴权头：
+/// 部分服/反代只认 X-Emby-Token 头、忽略或剥离 query api_key，
+/// 只带 query 时图片 401/403 而 API（带头）正常。
+fn api_key_of(url: &str) -> Option<String> {
+    let q = url.split_once('?')?.1;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("api_key") && !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+// 并发限流：首页一次几十张图，无限线程+每图新建 Agent 会把本地
+// 代理（flclash 等）连接打爆，表现为整排超时。限 8 并发 + Agent 复用。
+static FETCH_SEM: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+struct FetchPermit;
+impl FetchPermit {
+    fn acquire() -> Self {
+        let (lock, cvar) = &FETCH_SEM;
+        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= 8 {
+            n = cvar.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        FetchPermit
+    }
+}
+impl Drop for FetchPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &FETCH_SEM;
+        let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
+static AGENT_CACHE: Mutex<Option<(String, ureq::Agent)>> = Mutex::new(None);
+fn shared_agent() -> ureq::Agent {
+    let key = format!(
+        "{}|{}",
+        crate::util::current_proxy().unwrap_or_default(),
+        crate::util::ignore_ssl()
+    );
+    let mut slot = AGENT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, agent)) = slot.as_ref() {
+        if *k == key {
+            return agent.clone();
+        }
+    }
     let agent = crate::util::with_current_proxy(
         ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(8))
@@ -218,15 +330,94 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
             .timeout(Duration::from_secs(30)),
     )
     .build();
-    let resp = agent.get(url).set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36").call().ok()?;
-    let mut bytes = Vec::new();
-    resp.into_reader().take(32 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
-    // 网关拦截页等非图片响应不落缓存、不回给浏览器（否则裂图被缓存 7 天）
-    if bytes.is_empty() || !is_image(&bytes) {
-        None
-    } else {
-        Some(bytes)
+    *slot = Some((key, agent.clone()));
+    agent
+}
+
+fn fetch_once(url: &str) -> Result<Vec<u8>, String> {
+    let agent = shared_agent();
+    let mut req = agent
+        .get(url)
+        .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .set("Accept", "image/avif,image/webp,image/png,image/jpeg,*/*;q=0.8");
+    if let Some(token) = api_key_of(url) {
+        req = req
+            .set("X-Emby-Token", &token)
+            .set(
+                "X-Emby-Authorization",
+                &format!(
+                    "MediaBrowser Client=\"YiEmby\", Device=\"Windows PC\", DeviceId=\"yiemby-imgproxy\", Version=\"{}\", Token=\"{token}\"",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            );
     }
+    let started = std::time::Instant::now();
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let ctype = r.header("Content-Type").unwrap_or("").to_string();
+            return Err(format!(
+                "HTTP {code} content-type={ctype} {}ms",
+                started.elapsed().as_millis()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "传输错误 {}ms: {}",
+                started.elapsed().as_millis(),
+                crate::util::redact_text(&e.to_string())
+            ));
+        }
+    };
+    let status = resp.status();
+    let ctype = resp.header("Content-Type").unwrap_or("").to_string();
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(32 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读响应失败: {e}"))?;
+    if !is_complete_image(&bytes) {
+        return Err(format!(
+            "HTTP {status} 非完整图片 content-type={ctype} {}字节 {}ms",
+            bytes.len(),
+            started.elapsed().as_millis()
+        ));
+    }
+    crate::util::log(&format!(
+        "[imgproxy] 拉取成功 HTTP {status} {} {}字节 {}ms 代理={} {}",
+        sniff(&bytes),
+        bytes.len(),
+        started.elapsed().as_millis(),
+        crate::util::current_proxy()
+            .map(|p| crate::util::redact_userinfo(&p))
+            .unwrap_or_else(|| "直连".into()),
+        crate::util::redact_url(url)
+    ));
+    Ok(bytes)
+}
+
+fn fetch(url: &str) -> Option<Vec<u8>> {
+    let _permit = FetchPermit::acquire();
+    // 失败重试一次（代理瞬断/网关 5xx 常见），两次都记日志——
+    // 此前失败零记录，真机日志里图片请求完全缺失、无从定位。
+    for attempt in 1..=2 {
+        match fetch_once(url) {
+            Ok(bytes) => return Some(bytes),
+            Err(e) => {
+                crate::util::log(&format!(
+                    "[imgproxy] 拉取失败(第{attempt}次) {e} 代理={} {}",
+                    crate::util::current_proxy()
+                        .map(|p| crate::util::redact_userinfo(&p))
+                        .unwrap_or_else(|| "直连".into()),
+                    crate::util::redact_url(url)
+                ));
+                if attempt == 1 {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn sniff(b: &[u8]) -> &'static str {
@@ -234,10 +425,14 @@ fn sniff(b: &[u8]) -> &'static str {
         "image/jpeg"
     } else if b.starts_with(b"\x89PNG") {
         "image/png"
-    } else if b.starts_with(b"RIFF") {
+    } else if b.starts_with(b"RIFF") && b.len() >= 12 && &b[8..12] == b"WEBP" {
         "image/webp"
     } else if b.starts_with(b"GIF") {
         "image/gif"
+    } else if b.starts_with(b"BM") {
+        "image/bmp"
+    } else if b.len() >= 12 && &b[4..8] == b"ftyp" && (&b[8..12] == b"avif" || &b[8..12] == b"avis") {
+        "image/avif"
     } else {
         "application/octet-stream"
     }
@@ -252,6 +447,33 @@ mod tests {
         let url = "https://example.com/Items/1/Images/Primary?api_key=abc&tag=x/y+z";
         let enc = crate::util::base64url(url.as_bytes());
         assert_eq!(String::from_utf8(b64url_decode(&enc).unwrap()).unwrap(), url);
+    }
+
+    #[test]
+    fn normalize_limits_zero_falls_back() {
+        assert_eq!(normalize_limits(0, 0), (512, 7));
+        assert_eq!(normalize_limits(-1, -5), (512, 7));
+        assert_eq!(normalize_limits(1024, 14), (1024, 14));
+        assert_eq!(normalize_limits(10, 999), (64, 90));
+    }
+
+    #[test]
+    fn api_key_extraction() {
+        assert_eq!(
+            api_key_of("https://h/emby/Items/1/Images/Primary?maxWidth=360&api_key=tok123&tag=x").as_deref(),
+            Some("tok123")
+        );
+        assert_eq!(api_key_of("https://image.tmdb.org/t/p/w500/a.jpg"), None);
+    }
+
+    #[test]
+    fn complete_image_validation() {
+        assert!(!is_complete_image(b"<html>403</html>"));
+        assert!(!is_complete_image(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3])); // 截断 JPEG
+        let mut jpg = vec![0xFF, 0xD8];
+        jpg.extend_from_slice(&[0u8; 32]);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(is_complete_image(&jpg));
     }
 
     #[test]

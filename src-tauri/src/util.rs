@@ -26,12 +26,51 @@ pub fn log(msg: &str) {
     eprintln!("[yiemby] {msg}");
     let Some(path) = LOG_PATH.get() else { return };
     let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        let _ = std::fs::remove_file(path);
-    }
+    rotate_if_needed(path);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{}] {}", now_unix(), msg);
     }
+}
+
+/// 日志轮转封顶（0.6.4）：单文件 1MB，保留 yiemby.log + .1 + .2，
+/// 总量 ≤3MB。旧版超限整文件删除，排障证据全丢；轮转保留近两代。
+pub fn rotate_if_needed(path: &std::path::Path) {
+    if std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        let p1 = path.with_extension("log.1");
+        let p2 = path.with_extension("log.2");
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::rename(&p1, &p2);
+        let _ = std::fs::rename(path, &p1);
+    }
+}
+
+/// 数据目录整理（0.6.4）：config 根目录只留 config.json，日志迁
+/// logs/ 子目录。旧位置日志合并进新位置（尾部 1MB）后删除旧文件，
+/// 迁移兼容：老用户升级不丢排障日志，config/tokens 原地不动。
+pub fn migrate_logs(config_dir: &std::path::Path) -> std::path::PathBuf {
+    let logs = config_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    for name in ["yiemby.log", "yiemby.log.1", "yiemby.log.2", "mpv.log"] {
+        let old = config_dir.join(name);
+        let new = logs.join(name);
+        if !old.is_file() { continue; }
+        if !new.exists() {
+            if std::fs::rename(&old, &new).is_err() {
+                let _ = std::fs::copy(&old, &new);
+                let _ = std::fs::remove_file(&old);
+            }
+        } else if let Ok(data) = std::fs::read(&old) {
+            let tail = &data[data.len().saturating_sub(1_000_000)..];
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&new) {
+                use std::io::Write as _;
+                let _ = f.write_all(tail);
+            }
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+    // 旧位置 danmu.ass 一并清理（新位置 cache/danmu/）
+    let _ = std::fs::remove_file(config_dir.join("danmu.ass"));
+    logs
 }
 
 pub fn now_unix() -> i64 {
@@ -489,6 +528,34 @@ mod tests {
         assert!(!r.contains("SECRET"));
         assert!(r.contains("api_key=***"));
         assert!(r.contains("Static=true"));
+    }
+
+    #[test]
+    fn log_rotation_and_migration() {
+        let dir = std::env::temp_dir().join(format!("yiemby-util-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 迁移：旧位置日志进 logs/，旧 danmu.ass 清理，config 不动
+        std::fs::write(dir.join("yiemby.log"), "old-log\n").unwrap();
+        std::fs::write(dir.join("mpv.log"), "old-mpv\n").unwrap();
+        std::fs::write(dir.join("danmu.ass"), "x").unwrap();
+        std::fs::write(dir.join("config.json"), "{}").unwrap();
+        let logs = migrate_logs(&dir);
+        assert_eq!(std::fs::read_to_string(logs.join("yiemby.log")).unwrap(), "old-log\n");
+        assert!(logs.join("mpv.log").is_file());
+        assert!(!dir.join("yiemby.log").exists());
+        assert!(!dir.join("danmu.ass").exists());
+        assert!(dir.join("config.json").is_file());
+        // 轮转：超 1MB 滚 .1，再超滚 .2，总量封顶三代
+        let big = vec![b'x'; 1_000_001];
+        std::fs::write(logs.join("yiemby.log"), &big).unwrap();
+        rotate_if_needed(&logs.join("yiemby.log"));
+        assert!(!logs.join("yiemby.log").exists());
+        assert!(logs.join("yiemby.log.1").is_file());
+        std::fs::write(logs.join("yiemby.log"), &big).unwrap();
+        rotate_if_needed(&logs.join("yiemby.log"));
+        assert!(logs.join("yiemby.log.2").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

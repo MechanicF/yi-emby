@@ -169,6 +169,12 @@ let resizeObserver = null
 let disposed = false
 let leaving = false
 
+// 切桌面/最小化/Alt-Tab 回来控制条消失（0.6.4）：失焦时隐藏计时
+// 照常跑完，回来后 mousemove 被 mpv 子窗吞掉无法唤出。焦点/可见性
+// 恢复一律重置可见+隐藏计时；失焦暂停计时。
+function onFocusRestore() { if (!disposed && !leaving) { pokeUi(); reportRectBurst() } }
+function onBlurPause() { clearTimeout(hideTimer) }
+function onVisibility() { if (document.hidden) onBlurPause(); else onFocusRestore() }
 function pokeUi() {
   showUi.value = true
   clearTimeout(hideTimer)
@@ -348,7 +354,12 @@ async function flushCmdQueue() {
   }
 }
 
-const togglePause = () => { paused.value = !paused.value; cmd(paused.value ? 'pause' : 'resume'); pokeUi() }
+const togglePause = () => {
+  paused.value = !paused.value
+  // 逐环日志（0.6.4）：前端意图 -> sidecar -> mpv -> 状态事件回同步
+  api.playerCmd('ui_log', `togglePause -> ${paused.value ? 'pause' : 'resume'} starting=${starting.value}`).catch(() => {})
+  cmd(paused.value ? 'pause' : 'resume'); pokeUi()
+}
 const seekBy = (s) => {
   position.value = Math.max(0, Math.min(position.value + s, duration.value || position.value + s))
   resetDanmuClock(position.value)
@@ -464,8 +475,11 @@ async function exit() {
 
 function onKey(e) {
   if (e.target?.matches?.('input, select, textarea')) return
-  // 焦点在按钮上时空格走原生激活，避免与全局空格暂停双触发
-  if (e.key === ' ' && e.target?.closest?.('button')) return
+  if (e.repeat) return
+  // 0.6.4：空格一律暂停/播放。旧版焦点在按钮上时让原生激活，
+  // 焦点在弹幕/音轨等按钮上空格就重开菜单，看着像暂停失灵；
+  // preventDefault 同时挡掉按钮的空格激活，杜绝双触发。
+  if (e.key === ' ') { e.preventDefault(); togglePause(); return }
   const k = e.key
   if (k === ' ' || k === 'k') { e.preventDefault(); togglePause() }
   else if (k === 'ArrowRight') { e.preventDefault(); seekBy(e.shiftKey ? 30 : 10) }
@@ -572,6 +586,7 @@ const danmuCount = ref(0)
 const danmuSource = ref('')
 const danmuLayerEl = ref(null)
 let danmuList = [] // 已排序 [{time_sec,text,color,mode}]，非响应式
+let assCache = { key: '', ass: '' } // 同集 ASS 缓存（0.6.4）
 let danmuClock = position.value // 媒体时钟（秒），rAF 推进、player-state 校准
 let danmuSeq = 0
 let danmuNoticeShown = false
@@ -625,7 +640,23 @@ function buildDanmaku() {
     // ASS 注入 mpv secondary-sid（0.6.2）：DOM 弹幕被 mpv 原生子窗
     // 盖住看不见，画面内渲染才真生效；设置变化重生成重注入。
     if (danmuOn.value) {
-      cmd('danmu_ass', buildDanmuAss(danmuList, danmuSettings.value))
+      // 同集缓存复用（0.6.4）：ASS 只在弹幕加载完成/设置变化/开关/
+      // 重新匹配时生成；seek/暂停/恢复不重生成。key=集+设置+条数+
+      // 首尾时间，同 key 直接复用上次 ASS 文本重新注入（切回同集）。
+      const s = danmuSettings.value
+      const key = [current.value?.server_id || '', current.value?.id || '', danmuList.length,
+        danmuList[0]?.time_sec ?? '', danmuList[danmuList.length - 1]?.time_sec ?? '',
+        // 内容指纹（DS P1）：首/中/尾文本，同集换源不误命中
+        danmuList[0]?.text || '', danmuList[danmuList.length >> 1]?.text || '', danmuList[danmuList.length - 1]?.text || '',
+        s.opacity, s.fontSize, s.speed, s.style, s.font, s.color, s.forceOverride, s.lineHeight].join('|')
+      if (assCache.key === key && assCache.ass) {
+        api.playerCmd('ui_log', `danmu ASS 缓存复用 key=${key.slice(0, 60)}`).catch(() => {})
+        cmd('danmu_ass', assCache.ass)
+      } else {
+        const ass = buildDanmuAss(danmuList, s)
+        assCache = { key, ass }
+        cmd('danmu_ass', ass)
+      }
     }
     return
   }
@@ -883,6 +914,9 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   document.addEventListener('pointerdown', onDocPointerDown)
   window.addEventListener('resize', onWindowResize)
+  window.addEventListener('focus', onFocusRestore)
+  window.addEventListener('blur', onBlurPause)
+  document.addEventListener('visibilitychange', onVisibility)
   document.addEventListener('fullscreenchange', reportRectBurst)
   if (videoArea.value && 'ResizeObserver' in window) {
     resizeObserver = new ResizeObserver(() => {
@@ -921,6 +955,11 @@ onMounted(async () => {
       armBlackWatchdog(current.value, Math.round(position.value * 10_000_000), null, playSeq)
     }
   }))
+  unlisteners.push(await api.on('window-state', ({ payload }) => {
+    if (disposed) return
+    if (payload?.focused && !payload?.minimized) onFocusRestore()
+    else if (payload && (payload.focused === false || payload.minimized)) onBlurPause()
+  }))
   unlisteners.push(await api.on('media-key', ({ payload }) => { if (disposed) return; if (payload?.action === 'toggle') togglePause(); else if (payload?.action === 'next' && nextItem.value) playNext() }))
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
   unlisteners.push(await api.on('player-escape', () => { if (disposed) return; if (openMenu.value) openMenu.value = null; else exit() }))
@@ -953,6 +992,9 @@ onBeforeUnmount(() => {
   destroyDanmaku()
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('focus', onFocusRestore)
+  window.removeEventListener('blur', onBlurPause)
+  document.removeEventListener('visibilitychange', onVisibility)
   document.removeEventListener('fullscreenchange', reportRectBurst)
   resizeObserver?.disconnect()
   unlisteners.forEach((fn) => { try { fn() } catch { /* noop */ } })

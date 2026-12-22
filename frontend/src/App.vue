@@ -66,6 +66,10 @@ function setupReveal() {
   document.documentElement.classList.add('motion-js')
   const root = document.querySelector('.main')
   if (!root) return // DS P1：booting 期 .main 不存在，root=null 会抛错卡启动
+  // 0.6.4 验收实锤：播放页 v-else 销毁 .shell/.main，返回后是新 root，
+  // 旧 observer/scan 盯着脱离文档的旧节点，reveal 整段空白。
+  // setupReveal 改可重入：断旧观察者、绑新 root，路由离开播放页重跑。
+  revealIO?.disconnect(); revealMO?.disconnect()
   revealIO = new IntersectionObserver((entries) => {
     for (const e of entries) {
       if (e.isIntersecting) { e.target.classList.add('in'); revealIO.unobserve(e.target) }
@@ -81,9 +85,25 @@ function setupReveal() {
       })
   }, 16)
   scan()
+  // 兜底（0.6.4 返回首页空白）：IO/MO 漏扫时 900ms 后视口内 reveal
+  // 强制显形，绝不整段空白等滚动。
+  const failsafe = () => {
+    root.querySelectorAll('.reveal:not(.in)').forEach((el) => {
+      const r = el.getBoundingClientRect()
+      const rr = root.getBoundingClientRect()
+      if (r.top < rr.bottom + 400 && r.bottom > rr.top - 400) el.classList.add('in')
+    })
+  }
+  setTimeout(failsafe, 900)
   revealMO = new MutationObserver(scan)
   revealMO.observe(root, { childList: true, subtree: true })
 }
+
+// 路由变化重绑 reveal（播放返回首页 .main 已重挂，必须换新 root）
+watch(() => store.route?.name, (name) => {
+  if (name === 'player') return
+  nextTick(() => { setupReveal(); setTimeout(setupReveal, 400) })
+})
 
 onMounted(async () => {
   applyTheme('light')

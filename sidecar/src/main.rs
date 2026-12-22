@@ -161,7 +161,8 @@ fn main() {
     }
     let _ = std::fs::create_dir_all(&config_dir);
     let _ = std::fs::create_dir_all(&cache_dir);
-    util::set_log_path(config_dir.join("yiemby.log"));
+    let logs_dir = util::migrate_logs(&config_dir);
+    util::set_log_path(logs_dir.join("yiemby.log"));
     util::log(&format!("壹Emby sidecar {} 启动 (Electron)", env!("CARGO_PKG_VERSION")));
     let config_path = config_dir.join("config.json");
     let (cfg, dirty) = config::Config::load(&config_path);

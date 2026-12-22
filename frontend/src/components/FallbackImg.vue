@@ -2,7 +2,7 @@
 // 图片兜底链（0.6.2）：srcs 依次尝试，error 自动切下一档，
 // 全部失败 emit fail 由父级渲染占位。分集封面/继续观看同根因：
 // 无 tag 的 Primary URL 经图片代理 404，旧版无 @error 直接裂图。
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 
 const props = defineProps({
   srcs: { type: Array, default: () => [] },
@@ -10,12 +10,23 @@ const props = defineProps({
 })
 const emit = defineEmits(['fail', 'load'])
 const stage = ref(0)
+const retry = ref(0)
 const candidates = computed(() => [...new Set((props.srcs || []).filter(Boolean))])
-const src = computed(() => candidates.value[stage.value] || '')
-watch(candidates, () => { stage.value = 0 })
+const src = computed(() => {
+  const u = candidates.value[stage.value] || ''
+  return u && retry.value ? `${u}${u.includes('?') ? '&' : '?'}r=${retry.value}` : u
+})
+// DS P2：父级内联数组每次渲染新引用，按内容比较才重置，
+// 否则 stage 永远推不到下一候选、第一候选无限重试。
+watch(candidates, (next, prev) => {
+  if (JSON.stringify(next) !== JSON.stringify(prev)) { stage.value = 0; retry.value = 0 }
+})
+let retryTimer = null
+onBeforeUnmount(() => clearTimeout(retryTimer))
 function onError() {
-  if (stage.value < candidates.value.length - 1) stage.value += 1
-  else emit('fail')
+  if (!retry.value) { retryTimer = setTimeout(() => { retry.value = 1 }, 800); return }
+  if (stage.value < candidates.value.length - 1) { stage.value += 1; retry.value = 0 }
+  else emit('fail') // 父级渲染占位
 }
 </script>
 

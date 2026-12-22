@@ -294,8 +294,8 @@ impl Default for StoredSettings {
             danmu_color: String::new(),
             danmu_force_override: false,
             danmu_line_height: 0.0,
-            image_cache_mb: 0,
-            image_cache_refresh_days: 0,
+            image_cache_mb: 512,
+            image_cache_refresh_days: 7,
             play_cache_keep: false,
             play_cache_dir: String::new(),
             tmdb_api_key: String::new(),
@@ -353,6 +353,16 @@ impl Config {
             Err(_) => Config::default(),
         };
         let mut dirty = false;
+        // 旧配置缺图片缓存字段时 serde default 给 0（真机日志上限 0MB）：
+        // 加载即规范化回默认并落盘，启动 imgproxy 不再拿到 0。
+        if cfg.settings.image_cache_mb <= 0 {
+            cfg.settings.image_cache_mb = 512;
+            dirty = true;
+        }
+        if cfg.settings.image_cache_refresh_days <= 0 {
+            cfg.settings.image_cache_refresh_days = 7;
+            dirty = true;
+        }
         if cfg.device_id.trim().is_empty() {
             cfg.device_id = format!("nep-emby-{}", util::random_hex(16));
             dirty = true;

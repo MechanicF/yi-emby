@@ -84,7 +84,7 @@ const serverMenuItems = computed(() => [
     badge: switchingId.value === srv.id ? '…' : '',
     disabled: switchingId.value === srv.id,
   })),
-  ...(api.isMock ? [{ key: 'mock-note', label: '演示模式（mock 数据）', disabled: true }] : []),
+  ...(api.isMock ? [{ key: 'mock-note', label: '演示模式', disabled: true }] : []),
   { key: 'sep', separator: true },
   { key: 'manage', label: '管理服务器…' },
 ])

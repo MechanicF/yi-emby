@@ -105,6 +105,8 @@ function windowStatePayload(win) {
     maximized: win.isMaximized(),
     fullscreen: win.isFullScreen(),
     focused: win.isFocused(),
+    minimized: win.isMinimized(),
+    visible: win.isVisible(),
     bounds: win.getBounds(),
     scaleFactor: screen.getDisplayMatching(win.getBounds()).scaleFactor,
   }
@@ -165,6 +167,8 @@ function createSidecar(win) {
 
 crashReporter.start({ uploadToServer: false, compress: true })
 let powerBlockerId = null
+let updateAbort = null
+let updateCancelToken = null
 function createWindow() {
   const state = loadWindowState(app.getPath('userData'), screen)
   const win = new BrowserWindow({
@@ -196,7 +200,7 @@ function createWindow() {
   win.once('ready-to-show', () => win.show())
 
   const pushState = () => sendEvent('window-state', windowStatePayload(win))
-  for (const evt of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur', 'resize']) {
+  for (const evt of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur', 'resize', 'minimize', 'restore', 'show', 'hide']) {
     win.on(evt, pushState)
   }
   win.on('closed', () => {
@@ -248,6 +252,11 @@ function registerIpc() {
     }
     if (!sidecar) throw new Error('sidecar not initialised')
     // 热更新走 electron-updater（GitHub Releases），不进 sidecar
+    if (cmd === 'cancel_update') {
+      updateAbort?.abort()
+      updateCancelToken?.cancel()
+      return null
+    }
     if (cmd === 'check_update' || cmd === 'install_update') {
       // 0.6.2：先签名清单增量（文件替换），失败回退全量安装包
       const hot = require('./hot-update')
@@ -262,18 +271,50 @@ function registerIpc() {
         return v && v !== app.getVersion() ? { version: v, notes: null } : null
       }
       if (manifest) {
+        updateAbort = new AbortController()
         try {
-          await hot.installDeltaUpdate(app, manifest)
+          sendEvent('update-progress', { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
+          const deltaDone = await hot.installDeltaUpdate(app, manifest,
+            (pr) => sendEvent('update-progress', pr), updateAbort.signal)
+          if (!deltaDone) throw new Error('已是最新版本')
+          sendEvent('update-progress', { stage: '下载完成，正在重启', transferred: 0, total: 0, percent: 100 })
           setTimeout(() => app.quit(), 300)
           return null
-        } catch { /* 增量失败回退全量 */ }
+        } catch (e) {
+          if (updateAbort.signal.aborted) {
+            sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
+            throw new Error('已取消更新')
+          }
+          /* 增量失败回退全量 */
+        } finally { updateAbort = null }
       }
-      const { autoUpdater } = require('electron-updater')
-      autoUpdater.autoDownload = true
+      const { autoUpdater, CancellationToken } = require('electron-updater')
+      // DS P2：关 autoDownload，token 先建再下载，取消全程有效
+      autoUpdater.autoDownload = false
+      updateCancelToken = new CancellationToken()
+      sendEvent('update-progress', { stage: '正在检查全量更新包', transferred: 0, total: 0, percent: 0 })
       const r = await autoUpdater.checkForUpdates()
       const v = r?.updateInfo?.version
       if (!v || v === app.getVersion()) throw new Error('已是最新版本')
-      await autoUpdater.downloadUpdate()
+      const onProgress = (pr) => sendEvent('update-progress', {
+        stage: '正在下载全量更新包',
+        transferred: pr.transferred || 0, total: pr.total || 0,
+        percent: pr.percent || 0, bytesPerSecond: pr.bytesPerSecond || 0,
+      })
+      autoUpdater.on('download-progress', onProgress)
+      try {
+        await autoUpdater.downloadUpdate(updateCancelToken)
+      } catch (e) {
+        if (updateCancelToken.cancelled) {
+          sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
+          throw new Error('已取消更新')
+        }
+        throw e
+      } finally {
+        autoUpdater.removeListener('download-progress', onProgress)
+        updateCancelToken = null
+      }
+      sendEvent('update-progress', { stage: '下载完成，正在重启安装', transferred: 0, total: 0, percent: 100 })
       autoUpdater.quitAndInstall()
       return null
     }

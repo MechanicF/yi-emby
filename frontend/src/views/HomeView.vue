@@ -11,6 +11,7 @@ import RowSection from '../components/RowSection.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Badges from '../components/Badges.vue'
+import FallbackImg from '../components/FallbackImg.vue'
 
 const props = defineProps({
   scrollTo: { type: String, default: '' },
@@ -28,6 +29,8 @@ const SECTION_DEFS = [
 const DEFAULT_LAYOUT = SECTION_DEFS.map((s) => ({ id: s.id, visible: true }))
 
 const loading = ref(true)
+const imgFailedKeys = ref(new Set())
+const heroImgFailed = ref(new Set())
 const error = ref('')
 const home = ref({ views: [], resume: [], latest: [], favorites: [], upcoming: [], warnings: [] })
 const rootEl = ref(null)
@@ -513,11 +516,11 @@ const isEmpty = computed(() =>
             v-for="(it, i) in heroItems" :key="`${it.server_id || ''}-${it.id}`" class="bg"
             :class="{ on: i === heroIdx }"
             :src="it.backdrop_url || it.poster_url || ''" :alt="it.name"
-            @error="$event.target.style.display = 'none'"
+            @error="heroImgFailed = new Set(heroImgFailed).add(it.id); $event.target.style.display = 'none'"
           />
         </div>
         <div class="shade" />
-        <div v-if="!hero.backdrop_url && !hero.poster_url" class="hero-watermark" aria-hidden="true">{{ hero.name }}</div>
+        <div v-if="(!hero.backdrop_url && !hero.poster_url) || heroImgFailed.has(hero.id)" class="hero-watermark" aria-hidden="true">{{ hero.name }}</div>
         <div :key="hero.id" class="inner hero-inner-anim">
           <div class="kicker">{{ hero.is_tmdb ? 'TMDB 热门' : (hero.progress_pct != null ? '继续观看' : '为你推荐') }}</div>
           <h1>{{ displayTitle(hero) }}</h1>
@@ -543,8 +546,9 @@ const isEmpty = computed(() =>
             :title="s.item.name" :aria-label="`切换到 ${s.item.name}`"
             @click.stop="heroGo(s.idx)"
           >
-            <img decoding="async" v-if="s.item.poster_url || s.item.backdrop_url"
-              :src="s.item.poster_url || s.item.backdrop_url" :alt="s.item.name" loading="lazy" />
+            <FallbackImg v-if="(s.item.poster_url || s.item.backdrop_url) && !imgFailedKeys.has('sliver-'+s.item.id)"
+              :srcs="[s.item.poster_url, s.item.backdrop_url]" :alt="s.item.name"
+              @fail="imgFailedKeys = new Set(imgFailedKeys).add('sliver-'+s.item.id)" />
             <span v-else class="sliver-ph" :style="{ '--ph-hue': placeholderHue(s.item.name) }">{{ s.item.name }}</span>
           </button>
         </div>
@@ -626,10 +630,11 @@ const isEmpty = computed(() =>
                 @keydown.enter.prevent="openItem(card.item)"
                 @keydown.space.prevent="openItem(card.item)"
               >
-                <img decoding="async"
-                  v-if="card.item.backdrop_url || card.item.poster_url"
-                  :src="card.item.backdrop_url || card.item.poster_url"
-                  :alt="card.item.name" loading="lazy"
+                <FallbackImg
+                  v-if="(card.item.backdrop_url || card.item.poster_url) && !imgFailedKeys.has('bento-'+card.item.id)"
+                  :srcs="[card.item.backdrop_url, card.item.poster_url]"
+                  :alt="card.item.name"
+                  @fail="imgFailedKeys = new Set(imgFailedKeys).add('bento-'+card.item.id)"
                 />
                 <div
                   v-else class="poster-empty"
@@ -671,7 +676,7 @@ const isEmpty = computed(() =>
               @keydown.space.prevent="openItem(v)"
             >
               <div class="poster">
-                <img decoding="async" v-if="v.backdrop_url || v.poster_url" :src="v.backdrop_url || v.poster_url" :alt="v.name" loading="lazy" />
+                <FallbackImg v-if="(v.backdrop_url || v.poster_url) && !imgFailedKeys.has('lib-'+v.id)" :srcs="[v.backdrop_url, v.poster_url]" :alt="v.name" @fail="imgFailedKeys = new Set(imgFailedKeys).add('lib-'+v.id)" />
                 <div
                   v-else class="poster-ph poster-empty"
                   :style="{ '--ph-hue': placeholderHue(v.name) }"

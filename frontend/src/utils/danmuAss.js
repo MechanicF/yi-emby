@@ -41,7 +41,9 @@ function textWidth(text, fontSize) {
 export function buildDanmuAss(comments, settings) {
   const fontSize = Math.round((settings.fontSize || 22) * 1.7)
   const lineH = Math.round(fontSize * (settings.lineHeight || 1.3))
-  const lanes = Math.max(4, Math.min(18, Math.floor((H * 0.85) / lineH)))
+  // 0.6.4 密度收敛：车道上限 18->12、覆盖高度 85%->60%，
+  // 高密度集不再糊满屏；字号 22*1.7=37px@1080 与主流弹幕占比一致，维持。
+  const lanes = Math.max(4, Math.min(12, Math.floor((H * 0.6) / lineH)))
   const speed = settings.speed || 1
   const laneFree = new Array(lanes).fill(0) // 滚动车道可进时间
   const topFree = new Array(Math.min(6, lanes)).fill(0)

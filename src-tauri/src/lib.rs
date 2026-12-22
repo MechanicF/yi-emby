@@ -105,7 +105,8 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&config_dir);
             let _ = std::fs::create_dir_all(&cache_dir);
             // 文件日志：app 数据目录 yiemby.log（真机排障用，脱敏见 util）
-            util::set_log_path(config_dir.join("yiemby.log"));
+            let logs_dir = util::migrate_logs(&config_dir);
+            util::set_log_path(logs_dir.join("yiemby.log"));
             util::log(&format!("壹Emby {} 启动", env!("CARGO_PKG_VERSION")));
             let resource_dir = app.path().resource_dir().ok();
 

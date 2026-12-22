@@ -35,6 +35,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 日志目录（0.6.4 数据目录整理）：config 根只留 config.json，
+    /// yiemby.log/mpv.log 在 logs/；缓存另在 cache_dir（LOCALAPPDATA）。
+    pub fn logs_dir(&self) -> PathBuf { self.config_dir.join("logs") }
+
     pub fn save_config(&self) {
         let cfg = self.config.lock().unwrap();
         if let Err(e) = cfg.save(&self.config_path) {

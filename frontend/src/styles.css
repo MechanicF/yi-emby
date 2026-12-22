@@ -477,7 +477,7 @@ input[type="range"] { accent-color: var(--accent); min-height: 28px; }
 .duck-avatar.off { background: var(--surface-2); color: var(--faint); border-color: var(--border); }
 
 /* ---------- 行 / 海报卡 ---------- */
-.row-section { margin-top: 40px; content-visibility: auto; contain-intrinsic-size: auto 340px; }
+.row-section { margin-top: 40px; } /* 0.6.4 去 content-visibility：返回首页时 Electron 偶发整段不渲染空白 */
 .row-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 16px; }
 .row-head h2 { font-family: var(--serif); font-size: 22px; font-weight: 600; letter-spacing: 0.2px; }
 .row-sub { color: var(--faint); font-size: 12.5px; }
@@ -2218,3 +2218,57 @@ html.motion-js .reveal.in { opacity: 1; transform: none; }
 .a4k-group small { font-size: 11px; font-weight: 400; color: var(--faint); line-height: 1.35; }
 .a4k-notes { font-size: 11.5px; line-height: 1.65; color: var(--faint); margin-top: 2px; }
 .menu-strip .a4k-notes { color: rgba(255,255,255,.5); }
+
+/* ============================================================
+   0.6.4 动效感知拉满（红线内）：只动 transform+opacity，
+   不触发布局、不改 mpv rect、不藏内容；reduced-motion 全关。
+   此前幅度太小（转场 26px/卡片 14px）真机感知弱，现加大
+   位移+错峰间隔+hover 浮起，让每步操作都有明确反馈。
+   ============================================================ */
+.page-anim { animation-duration: .46s; }
+@keyframes page-in-fwd { from { opacity: 0; transform: translateX(48px) scale(.994); } }
+@keyframes page-in-back { from { opacity: 0; transform: translateX(-48px) scale(.994); } }
+.poster-card {
+  animation-duration: .55s;
+  animation-delay: calc(min(var(--i, 0), 14) * 48ms);
+}
+@keyframes card-in { from { opacity: 0; transform: translateY(24px) scale(.97); } }
+html.motion-js .reveal {
+  transform: translateY(30px);
+  transition: opacity .65s var(--ease-out), transform .65s var(--ease-out);
+}
+.poster-card:hover .poster, .poster-card:focus-visible .poster {
+  transform: translateY(-9px) scale(1.015);
+  box-shadow: 0 24px 44px rgba(20,16,8,.34), 0 4px 12px rgba(20,16,8,.18);
+}
+.poster-card:hover .poster img.loaded { transform: scale(1.11); }
+.ep-card { animation-duration: .55s; animation-delay: calc(min(var(--i, 0), 12) * 48ms); }
+.ep-card:hover { transform: translateY(-7px); }
+.cast { animation: card-in .5s var(--ease-out) backwards; animation-delay: calc(min(var(--i, 0), 14) * 40ms); }
+.cast:hover { transform: translateY(-7px) scale(1.03); }
+.hero-inner-anim > * { animation-duration: .75s; }
+@keyframes hero-rise { from { opacity: 0; transform: translateY(30px); } }
+.hero-imgs img.bg { transition: opacity .8s ease; }
+.hero-imgs img.bg.on { animation-duration: 8s; }
+@keyframes hero-kenburns { from { transform: scale(1.09); } to { transform: scale(1.01); } }
+.detail-band > * { animation-duration: .65s; }
+.detail-poster { animation: poster-in .7s var(--ease-spring) backwards; }
+@keyframes poster-in { from { opacity: 0; transform: translateY(26px) scale(.96) rotate(-1deg); } }
+.p-top { transform: translateY(-18px); }
+.p-bottom { transform: translateY(22px); }
+.p-top, .p-bottom { transition: opacity .3s ease, transform .45s var(--ease-spring); }
+.menu-strip.popover { animation-duration: .38s; }
+@keyframes menu-pop { from { opacity: 0; transform: translateY(16px) scale(.93); } }
+.btn:hover:not(:disabled) { transform: translateY(-2px); }
+.btn:active:not(:disabled) { transform: translateY(0) scale(.95); }
+.topnav-item:active, .top-action:active, .server-pill:active { transform: scale(.93); }
+.row-arrows button:hover { transform: scale(1.22); }
+.cat-card { animation: card-in .55s var(--ease-out) backwards; animation-delay: calc(min(var(--i, 0), 14) * 45ms); transition: transform .3s var(--ease-out), box-shadow .3s var(--ease-out); }
+.cat-card:hover { transform: translateY(-7px); box-shadow: 0 20px 38px rgba(20,16,8,.26); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
