@@ -160,11 +160,8 @@ pub fn finalize_session(
     final_position_sec: Option<f64>,
     emit_ended: bool,
 ) -> bool {
-    // 自然播完 kill mpv 同样会发 WM_CLOSE，武装拦截防整应用退出
-    *state.suppress_close_until.lock().unwrap() =
-        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     // 1) 锁内摘出会话与进程句柄，标记已上报，避免重复
-    let (session, position_sec, child, job) = {
+    let (session, position_sec, child, job, mpv_hwnd) = {
         let mut player = state.player.lock().unwrap();
         let Some(session) = player.session.clone() else {
             return false;
@@ -183,9 +180,9 @@ pub fn finalize_session(
         let position = final_position_sec.unwrap_or(player.state.position_sec);
         let child = player.child.take();
         let job = player.job_handle.take();
+        let mpv_hwnd = player.mpv_hwnd.take();
         player.ipc_writer = None;
-        player.mpv_hwnd = None;
-        (session, position, child, job)
+        (session, position, child, job, mpv_hwnd)
     };
 
     // 2) 先发 ended 事件，前端可立即决定下一集（上报在后台不阻塞）
@@ -195,31 +192,38 @@ pub fn finalize_session(
         }
     }
 
-    // 3) 网络上报（不持锁）
-    let client = EmbyClient::from_server(&session.server, &state.device_id());
-    client.report_stopped(
-        &session.item_id,
-        session.media_source_id.as_deref(),
-        session.play_session_id.as_deref(),
-        (position_sec * 10_000_000.0) as i64,
-    );
-    ducklog::scrobble(
-        &state.config,
-        &state.config_path,
-        "stop",
-        session.is_episode,
-        session.tmdb_id,
-        session.season_number,
-        session.episode_number,
-        progress_pct(position_sec, session.duration_sec),
-    );
+    // 自然播完 kill mpv 同样会发 WM_CLOSE，确信要销毁时才武装拦截
+    // （DS P2：无条件武装会吞掉用户真关窗 2 秒）
+    *state.suppress_close_until.lock().unwrap() =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    // 3) 先强制销毁 mpv 子窗+进程（0.6.2）：旧顺序先网络上报再 kill，
+    // 慢服务器上报期间 mpv 窗口残留盖住首页、sidecar 串行 dispatch
+    // 被堵死（真机日志：Quit 后 Progress 洪水、Stopped 迟到）。
+    destroy_mpv(child, job, mpv_hwnd);
 
-    // 4) 退出 mpv 进程（已摘出 writer，无法再发 quit，直接 kill + wait 回收）
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
+    // 4) 网络上报挪后台线程，不阻塞停播返回
+    {
+        let server = session.server.clone();
+        let device_id = state.device_id();
+        let config = state.config.clone();
+        let config_path = state.config_path.clone();
+        let (item_id, msid, psid) = (
+            session.item_id.clone(),
+            session.media_source_id.clone(),
+            session.play_session_id.clone(),
+        );
+        let (is_ep, tmdb, sn, en, dur) = (
+            session.is_episode, session.tmdb_id,
+            session.season_number, session.episode_number, session.duration_sec,
+        );
+        std::thread::spawn(move || {
+            let client = EmbyClient::from_server(&server, &device_id);
+            client.report_stopped(&item_id, msid.as_deref(), psid.as_deref(),
+                (position_sec * 10_000_000.0) as i64);
+            ducklog::scrobble(&config, &config_path, "stop", is_ep, tmdb, sn, en,
+                progress_pct(position_sec, dur));
+        });
     }
-    close_job_handle(job);
 
     // 5) 清会话（若期间已开始新播放，generation 不同则不动）
     {
@@ -239,6 +243,47 @@ pub fn finalize_session(
         }
     }
     true
+}
+
+
+/// 强制销毁 mpv：先隐藏子窗（残留画面立即消失）→ kill 进程 →
+/// 限时 wait 验证退出 → 未退则关 Job（KILL_ON_JOB_CLOSE）再 wait。
+/// 全程有日志，返回后保证子窗不可见、进程已回收或已下杀令。
+fn destroy_mpv(child: Option<std::process::Child>, job: Option<isize>, mpv_hwnd: Option<isize>) {
+    #[cfg(windows)]
+    if let Some(hwnd) = mpv_hwnd {
+        win::hide_window(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = mpv_hwnd;
+    if let Some(mut child) = child {
+        let pid = child.id();
+        let _ = child.kill();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    crate::util::log(&format!("[mpv] 进程已销毁 pid={pid} status={status}"));
+                    break;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Ok(None) => {
+                    crate::util::log(&format!("[mpv] kill 后 2s 未退出 pid={pid}，关 Job 强杀"));
+                    close_job_handle(job);
+                    let _ = child.wait();
+                    crate::util::log(&format!("[mpv] Job 强杀后已回收 pid={pid}"));
+                    return;
+                }
+                Err(e) => {
+                    crate::util::log(&format!("[mpv] wait 失败 pid={pid}: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    close_job_handle(job);
 }
 
 /// 关闭 Job 句柄（子进程已退出后调用；提前关会杀掉 mpv+thumbfast）。
@@ -269,24 +314,22 @@ pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
     };
     let Some(generation) = generation else {
         // 没有会话也可能残留子进程，清掉（不武装关窗拦截，避免吞真关窗）
-        let (child, job) = {
+        let (child, job, mpv_hwnd) = {
             let mut player = state.player.lock().unwrap();
-            (player.child.take(), player.job_handle.take())
+            (player.child.take(), player.job_handle.take(), player.mpv_hwnd.take())
         };
-        if let Some(mut child) = child {
+        if child.is_some() {
             *state.suppress_close_until.lock().unwrap() =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-            let _ = child.kill();
-            let _ = child.wait();
         }
-        close_job_handle(job);
+        destroy_mpv(child, job, mpv_hwnd);
         return;
     };
     // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
     *state.suppress_close_until.lock().unwrap() =
         Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
     let _ = send_command(state, json!(["quit"]));
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // 不 sleep 等优雅退出：finalize 立即隐藏子窗+kill+验证回收
     finalize_session(state, app, Some(generation), None, false);
 }
 
@@ -847,8 +890,8 @@ pub fn start(
     if req.main_hwnd == 0 {
         util::log("[mpv] 主窗口 HWND 为 0，跳过嵌入尝试，直接独立窗口");
     }
-    let thumbfast = find_thumbfast(state.resource_dir.as_deref());
-    util::log(&format!("[mpv] thumbfast 脚本: {}", thumbfast.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "未找到，时轴预览退回 Trickplay".into())));
+    // 0.6.2：进度条缩略图预览已移除，不再加载 thumbfast 脚本
+    let thumbfast: Option<std::path::PathBuf> = None;
     let plan = launch_plan(req.main_hwnd);
     let mut last_exit_code: Option<i32> = None;
     let mut last_reason = String::new();
@@ -1064,6 +1107,7 @@ pub fn start(
             // 靠 250ms 节流随 player-state 一起发，不单独刷事件
             (9, "cache-speed"),
             (10, "demuxer-cache-duration"),
+            (11, "track-list"),
         ] {
             let _ = send_command(state, json!(["observe_property", id, name]));
         }
@@ -1309,6 +1353,29 @@ fn ipc_reader_loop(
                         "sid" => {
                             player.state.subtitle_track = parse_track_id(&data);
                             important = true;
+                        }
+                        "track-list" => {
+                            // 弹幕 ASS 轨注入后在此认领：外挂字幕轨
+                            // title=yiemby-danmu -> secondary-sid（画面内渲染，
+                            // DOM 弹幕被 mpv 子窗盖住的根治，0.6.2）
+                            if let Some(tracks) = data.as_array() {
+                                let found = tracks.iter().find(|t| {
+                                    t.get("type").and_then(|x| x.as_str()) == Some("sub")
+                                        && t.get("title").and_then(|x| x.as_str()) == Some("yiemby-danmu")
+                                }).and_then(|t| t.get("id")).and_then(|x| x.as_i64());
+                                if let Some(id) = found {
+                                    if player.danmu_track_id != Some(id) {
+                                        player.danmu_track_id = Some(id);
+                                        crate::util::log(&format!("[danmu] ASS 轨已认领 id={id}"));
+                                    }
+                                    if player.danmu_wanted {
+                                        drop(player);
+                                        let _ = set_property(state, "secondary-sid", json!(id));
+                                        // 重新取锁恢复后续统一处理
+                                        player = state.player.lock().unwrap();
+                                    }
+                                }
+                            }
                         }
                         "paused-for-cache" => {
                             if let Some(b) = data.as_bool() {
@@ -1623,6 +1690,8 @@ mod win {
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn GetDpiForWindow(hwnd: Hwnd) -> u32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     }
     const HWND_TOP: Hwnd = std::ptr::null_mut();
@@ -1744,6 +1813,15 @@ mod win {
     }
     pub fn close_job(job: isize) {
         unsafe { CloseHandle(job as Hwnd); }
+    }
+
+    /// 隐藏 mpv 子窗并投递 WM_CLOSE：跨进程 ShowWindow 有效，
+    /// 残留画面先消失，进程随后由 kill/Job 回收。
+    pub fn hide_window(hwnd: isize) {
+        unsafe {
+            let _ = ShowWindow(hwnd as Hwnd, 0); // SW_HIDE
+            let _ = PostMessageW(hwnd as Hwnd, 0x0010, 0, 0); // WM_CLOSE
+        }
     }
 
     pub fn apply_rect(mpv_hwnd: isize, main_hwnd: Option<isize>, rect: VideoRect, scale_factor: f64) {

@@ -1127,6 +1127,34 @@ pub async fn player_cmd(
                     mpv::set_property(&st, "secondary-sid", json!(index))?;
                 }
             }
+            "danmu_ass" => {
+                // 弹幕 ASS 注入（0.6.2）：前端生成 ASS 全文，写临时文件
+                // sub-add 为外挂轨，track-list 认领后设 secondary-sid。
+                let ass = value.as_str().ok_or("danmu_ass 需要 ASS 文本")?;
+                if ass.len() > 8 * 1024 * 1024 {
+                    return Err("弹幕 ASS 过大".into());
+                }
+                let path = st.config_dir.join("danmu.ass");
+                std::fs::write(&path, ass).map_err(|e| format!("写弹幕文件失败: {e}"))?;
+                {
+                    let mut p = st.player.lock().unwrap();
+                    p.danmu_wanted = true;
+                    p.danmu_track_id = None;
+                }
+                mpv::send_command(&st, json!(["sub-add", path.to_string_lossy(), "auto", "yiemby-danmu"]))?;
+                crate::util::log(&format!("[danmu] ASS 已注入 {} 字节", ass.len()));
+            }
+            "danmu_clear" => {
+                let track_id = {
+                    let mut p = st.player.lock().unwrap();
+                    p.danmu_wanted = false;
+                    p.danmu_track_id.take()
+                };
+                let _ = mpv::set_property(&st, "secondary-sid", json!("no"));
+                if let Some(id) = track_id {
+                    let _ = mpv::send_command(&st, json!(["sub-remove", id]));
+                }
+            }
             "anime4k" | "anime4k_restore" | "anime4k_enhance" => {
                 // 播放中热切换模式/Restore/增强：重算链 IPC set glsl-shaders；
                 // 手动选择记住（写 settings 默认，下次播放/详情预选沿用）。
@@ -1463,7 +1491,7 @@ pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认内置地址，
+// 弹幕（0.4.0）：弹弹play 兼容 API（settings.danmu_api_url，默认 dm.1e.lol，
 // 已探活无 token）。匹配与解析都是纯逻辑可单测；网络走 spawn_blocking，
 // 超时 15s，错误给人话、细节脱敏进日志。
 // danmu_enabled 开关由前端决定调不调命令，后端不拦截。
@@ -1631,7 +1659,7 @@ fn title_match_score(query: &str, candidate: &str) -> f64 {
     60.0 * (2.0 * hits as f64 / (qb.len() + cb.len()) as f64)
 }
 
-/// 从集标题里抠集号（纯逻辑，可单测）。弹幕服务实测标题形态：
+/// 从集标题里抠集号（纯逻辑，可单测）。dm.1e.lol 实测标题形态：
 /// 「【bilibili1】 第1话 冒险的结束」「【qq】 第1季[普通话版] 第12话」
 /// 「【migu】 《葬送的芙莉莲》01冒险的结束」「【qq】 铃芽之旅（原声版）」。
 /// 优先级：第N话/集/回（取最后一个）> EPn > 最后一个 <=999 的数字串
@@ -2014,7 +2042,7 @@ mod danmu_tests {
         assert_eq!(episode_number_from_title("EP03 开始"), Some(3));
         assert_eq!(episode_number_from_title("剧场版"), None);
         assert_eq!(episode_number_from_title(""), None);
-        // 弹幕服务实测标题形态（2026-12-22 探活）
+        // dm.1e.lol 实测标题形态（2026-12-22 探活）
         assert_eq!(
             episode_number_from_title("【bilibili1】 第1话 冒险的结束"),
             Some(1)

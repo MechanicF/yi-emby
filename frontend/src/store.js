@@ -24,6 +24,8 @@ export const store = reactive({
   // Shared-element (poster FLIP) payload captured at click time:
   // { itemId, src, rect:{x,y,width,height}, t }
   shared: null,
+  // 详情页缓存（0.6.2）：播放退出回详情秒回，保留季/滚动，进度后台刷新
+  detailCache: {},
 })
 
 // Toast = shadcn-vue Sonner（vue-sonner）；同文案去重合并计数（×N），

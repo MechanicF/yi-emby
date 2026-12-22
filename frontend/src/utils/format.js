@@ -257,20 +257,21 @@ export function remainingLabel(item) {
 }
 
 // 官方 v4 预设：模式 A/B/C、二级 A+A/B+B/C+A × Fast/HQ（0.5.5）
+// 界面全中文（0.6.2）：字母仅作小字辅助，内部 id 不变
 export const ANIME4K_OPTIONS = [
   { v: 'off', label: '关闭', desc: '原始画面' },
-  { v: 'a-fast', label: 'A · Fast', desc: '多数动画，性能优先' },
-  { v: 'a-hq', label: 'A · HQ', desc: '多数动画，画质优先' },
-  { v: 'b-fast', label: 'B · Fast', desc: '720p/柔和线条' },
-  { v: 'b-hq', label: 'B · HQ', desc: '720p/柔和线条，高画质' },
-  { v: 'c-fast', label: 'C · Fast', desc: '低清降噪超分' },
-  { v: 'c-hq', label: 'C · HQ', desc: '低清降噪超分，高画质' },
-  { v: 'aa-fast', label: 'A+A · Fast', desc: '双段修复，感知最强' },
-  { v: 'aa-hq', label: 'A+A · HQ', desc: '双段修复，极吃 GPU' },
-  { v: 'bb-fast', label: 'B+B · Fast', desc: '双段柔和修复' },
-  { v: 'bb-hq', label: 'B+B · HQ', desc: '双段柔和修复，极吃 GPU' },
-  { v: 'ca-fast', label: 'C+A · Fast', desc: '降噪+修复' },
-  { v: 'ca-hq', label: 'C+A · HQ', desc: '降噪+修复，高画质' },
+  { v: 'a-fast', label: '通用修复 · 快速', desc: '多数动画，性能优先（A）' },
+  { v: 'a-hq', label: '通用修复 · 高质量', desc: '多数动画，画质优先（A）' },
+  { v: 'b-fast', label: '柔和修复 · 快速', desc: '720p / 柔和线条（B）' },
+  { v: 'b-hq', label: '柔和修复 · 高质量', desc: '720p / 柔和线条，高画质（B）' },
+  { v: 'c-fast', label: '降噪超分 · 快速', desc: '低清先降噪再超分（C）' },
+  { v: 'c-hq', label: '降噪超分 · 高质量', desc: '低清降噪超分，高画质（C）' },
+  { v: 'aa-fast', label: '双段强修复 · 快速', desc: '连跑两遍，感知最强（A+A）' },
+  { v: 'aa-hq', label: '双段强修复 · 高质量', desc: '连跑两遍，极吃显卡（A+A）' },
+  { v: 'bb-fast', label: '双段柔和 · 快速', desc: '双段柔和修复（B+B）' },
+  { v: 'bb-hq', label: '双段柔和 · 高质量', desc: '双段柔和修复，极吃显卡（B+B）' },
+  { v: 'ca-fast', label: '降噪修复 · 快速', desc: '先降噪再修复（C+A）' },
+  { v: 'ca-hq', label: '降噪修复 · 高质量', desc: '降噪 + 修复，高画质（C+A）' },
 ]
 export const normalizeAnime4k = (v) =>
   v === 'fast' ? 'a-fast' : v === 'hq' ? 'a-hq' : v

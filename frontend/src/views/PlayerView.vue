@@ -4,10 +4,12 @@ import { api } from '../api/client.js'
 import { goBack, toast, store } from '../store.js'
 import WindowControls from '../components/WindowControls.vue'
 import Anime4kPicker from '../components/Anime4kPicker.vue'
+import FallbackImg from '../components/FallbackImg.vue'
+import { buildDanmuAss } from '../utils/danmuAss.js'
 import Danmaku from 'danmaku/dist/esm/danmaku.dom.js'
 import {
   fmtClock, episodeShort, epTitle, displayTitle,
-  trackLabel, trackShort, ANIME4K_OPTIONS, anime4kLabelOf,
+  trackLabel, trackShort, ANIME4K_OPTIONS, anime4kLabelOf, normalizeAnime4k,
   placeholderHue,
 } from '../utils/format.js'
 
@@ -54,7 +56,6 @@ const openMenu = ref(null) // speed | audio | subtitle | anime4k
 const anime4kState = ref(props.anime4k)
 const mediaSource = ref(null)
 const chapters = ref([])
-const trickplay = ref(null)
 const scrubbing = ref(null)
 const videoArea = ref(null)
 const rootEl = ref(null)
@@ -193,9 +194,8 @@ function reportRect() {
     const rect = {
       x: Math.round(r.x), y: Math.round(r.y),
       width: Math.round(r.width),
-      // 菜单 popover 向上展开时临时收高视频矩形，给浮层让出下沿
-      // （HTML 浮层进 mpv 矩形会被原生子窗口盖住 airspace）
-      height: Math.max(80, Math.round(r.height) - menuInset.value),
+      // 0.6.2：菜单走独立置顶浮层窗口覆盖视频，rect 恒定不收高
+      height: Math.round(r.height),
     }
     if (rect.width <= 0 || rect.height <= 0) return
     const key = `${rect.x},${rect.y},${rect.width},${rect.height}`
@@ -289,7 +289,6 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
   duration.value = (item.runtime_min || 0) * 60
   paused.value = false
   chapters.value = []
-  trickplay.value = null
   resetRate()
   clearDanmu(startTicks / 10_000_000)
   // 0.3.0：播放页不取色（G 只进详情氛围）
@@ -301,7 +300,6 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
     if (seq !== playSeq || disposed) return // 快速切集旧响应不覆盖新集（DS P1-2）
     applyMediaSource(res?.media_source)
     chapters.value = res?.chapters || []
-    trickplay.value = res?.trickplay || null
     if (res?.notice) toast(res.notice) // mpv 降级独立窗口等提示（后端 PlayResultDto.notice）
     // 剧集标题用剧名（副标题拼集名），避免与 res.title 重复拼接
     if (res?.title && item.type !== 'Episode') title.value = res.title
@@ -392,11 +390,11 @@ function toggleA4kOpt(kind, value) {
   if (kind === 'restore') {
     a4kRestore.value = value ?? !a4kRestore.value
     cmd('anime4k_restore', a4kRestore.value)
-    toast(`Anime4K Restore：${a4kRestore.value ? '开' : '关'}`)
+    toast(`Anime4K 线条修复：${a4kRestore.value ? '开' : '关'}`)
   } else {
     a4kEnhance.value = value ?? !a4kEnhance.value
     cmd('anime4k_enhance', a4kEnhance.value)
-    toast(`Anime4K 增强（Darken+Thin）：${a4kEnhance.value ? '开' : '关'}`)
+    toast(`Anime4K 线条增强：${a4kEnhance.value ? '开' : '关'}`)
   }
   pokeUi()
 }
@@ -497,28 +495,11 @@ function seekRatio(e) {
   const r = seekEl.value.getBoundingClientRect()
   return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))
 }
-let thumbLastSent = 0
-function sendThumb(e) {
-  // thumbfast（0.5.5）：mpv 内 overlay 渲染预览图，坐标换算到
-  // mpv 窗口物理像素；节流 80ms 防 IPC 刷屏。失败静默只剩时间气泡。
-  if (api.isMock || !videoArea.value || hoverTime.value == null) return
-  const now = performance.now()
-  if (now - thumbLastSent < 80) return
-  thumbLastSent = now
-  const vr = videoArea.value.getBoundingClientRect()
-  const dpr = window.devicePixelRatio || 1
-  const thumbW = 320; const thumbH = 180
-  const x = Math.round(Math.min(Math.max((e.clientX - vr.left) * dpr - thumbW / 2, 0),
-    Math.max(vr.width * dpr - thumbW, 0)))
-  const y = Math.round(Math.max(vr.height * dpr - thumbH - 12, 0))
-  api.playerThumb(hoverTime.value, x, y)
-}
 function onSeekMove(e) {
   const ratio = seekRatio(e)
   hoverPct.value = ratio * 100
   hoverTime.value = ratio * (duration.value || 0)
   if (dragging) scrubbing.value = hoverTime.value
-  sendThumb(e)
   pokeUi()
 }
 function onSeekDown(e) {
@@ -538,7 +519,6 @@ function onSeekUp(e) {
 }
 function onSeekLeave() {
   if (!dragging) hoverTime.value = null
-  api.playerThumb(-1, 0, 0)
 }
 // 进度条键盘 seek：←/→ 10s（Shift 30s）、↑/↓ 音量、Home/End、PgUp/PgDn 60s
 function onSeekKey(e) {
@@ -562,129 +542,6 @@ function onSeekKey(e) {
 }
 const previewVisible = computed(() =>
   hoverTime.value != null && duration.value > 0)
-// 时轴图可用性：tiles 预加载首张瓦片验活（emos 无 Trickplay 时
-// URL 404，旧版只剩黑框）；bif 解析成功才算有图。无图只显时间气泡。
-// 逐张瓦片验活：emos 等服 tile URL 可能回 200 空图/占位图，
-// 只认 naturalWidth/Height 达标的真图；未验活的 sheet 不渲染图片容器，
-// 只留时间小气泡（杜绝黑框）。
-const sheetState = ref({}) // sheetIndex -> true(真图) | false(坏图)
-watch(trickplay, () => { sheetState.value = {} })
-const currentSheet = computed(() => {
-  const tp = trickplay.value
-  if (!tp || tp.kind !== 'tiles' || hoverTime.value == null) return null
-  const perSheet = (tp.tile_width || 1) * (tp.tile_height || 1)
-  let idx = Math.floor((hoverTime.value * 1000) / (tp.interval_ms || 10_000))
-  if (tp.thumbnail_count) idx = Math.min(idx, tp.thumbnail_count - 1)
-  return Math.floor(Math.max(0, idx) / perSheet)
-})
-watch(currentSheet, (sheet) => {
-  const tp = trickplay.value
-  if (sheet == null || !tp?.tile_url_template) return
-  if (sheet in sheetState.value) return
-  const img = new Image()
-  img.onload = () => {
-    if (trickplay.value !== tp) return
-    sheetState.value = { ...sheetState.value, [sheet]: img.naturalWidth >= 40 && img.naturalHeight >= 20 }
-  }
-  img.onerror = () => {
-    if (trickplay.value !== tp) return
-    sheetState.value = { ...sheetState.value, [sheet]: false }
-  }
-  img.src = tp.tile_url_template.replaceAll('{index}', String(sheet))
-})
-const previewHasImg = computed(() =>
-  ((trickplay.value?.kind === 'tiles' && currentSheet.value != null &&
-    sheetState.value[currentSheet.value] === true && !!tilePreviewStyle.value) ||
-  (trickplay.value?.kind === 'bif' && !!bifPreviewUrl.value)))
-
-// tiles 预览：按 interval 算帧号，background-position 切格
-const tilePreviewStyle = computed(() => {
-  const tp = trickplay.value
-  if (!tp || tp.kind !== 'tiles' || hoverTime.value == null) return null
-  const cols = tp.tile_width || 1
-  const rows = tp.tile_height || 1
-  const perSheet = cols * rows
-  let idx = Math.floor((hoverTime.value * 1000) / (tp.interval_ms || 10_000))
-  if (tp.thumbnail_count) idx = Math.min(idx, tp.thumbnail_count - 1)
-  idx = Math.max(0, idx)
-  const sheet = Math.floor(idx / perSheet)
-  const inSheet = idx % perSheet
-  const col = inSheet % cols
-  const row = Math.floor(inSheet / cols)
-  const url = (tp.tile_url_template || '').replaceAll('{index}', String(sheet))
-  if (!url) return null
-  return {
-    backgroundImage: `url("${url}")`,
-    backgroundSize: `${cols * 100}% ${rows * 100}%`,
-    backgroundPosition: `${cols > 1 ? (col / (cols - 1)) * 100 : 0}% ${rows > 1 ? (row / (rows - 1)) * 100 : 0}%`,
-    aspectRatio: tp.width && tp.height ? `${tp.width} / ${tp.height}` : '16 / 9',
-  }
-})
-
-// bif 预览：fetch + 解析 BIF 索引，失败静默不显示
-const bifState = ref(null) // {entries:[{t,offset}], buffer, multiplier}
-const bifUrls = new Map()
-let bifToken = 0
-async function loadBif(tp) {
-  const token = ++bifToken
-  bifState.value = null
-  bifUrls.forEach((u) => URL.revokeObjectURL(u))
-  bifUrls.clear()
-  if (!tp?.bif_url) return
-  try {
-    const res = await fetch(tp.bif_url)
-    if (!res.ok) return
-    const buffer = await res.arrayBuffer()
-    if (token !== bifToken) return
-    const view = new DataView(buffer)
-    // BIF magic: 89 42 49 46 0d 0a 1a 0a
-    const magic = [0x89, 0x42, 0x49, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
-    for (let i = 0; i < 8; i++) if (view.getUint8(i) !== magic[i]) return
-    const count = view.getUint32(12, true)
-    const multiplier = view.getUint32(16, true) || 1000
-    if (!count || count > 100_000) return
-    const entries = []
-    for (let i = 0; i <= count; i++) {
-      const off = 64 + i * 8
-      if (off + 8 > buffer.byteLength) break
-      entries.push({ t: view.getUint32(off, true), offset: view.getUint32(off + 4, true) })
-    }
-    if (entries.length < 2) return
-    bifState.value = { entries, buffer, multiplier }
-  } catch { /* 静默：无预览 */ }
-}
-watch(trickplay, (tp) => {
-  if (tp?.kind === 'bif') loadBif(tp)
-  else { bifToken++; bifState.value = null }
-})
-const bifPreviewUrl = computed(() => {
-  const st = bifState.value
-  if (!st || hoverTime.value == null) return null
-  // timestamp * multiplier = 毫秒
-  const target = (hoverTime.value * 1000) / st.multiplier
-  let idx = 0
-  for (let i = 0; i < st.entries.length - 1; i++) {
-    if (st.entries[i].t <= target) idx = i
-    else break
-  }
-  if (bifUrls.has(idx)) return bifUrls.get(idx)
-  const start = st.entries[idx].offset
-  const end = st.entries[idx + 1]?.offset ?? st.buffer.byteLength
-  if (end <= start || start >= st.buffer.byteLength) return null
-  const url = URL.createObjectURL(
-    new Blob([st.buffer.slice(start, end)], { type: 'image/jpeg' }))
-  bifUrls.set(idx, url)
-  while (bifUrls.size > 32) {
-    const oldest = bifUrls.keys().next().value
-    URL.revokeObjectURL(bifUrls.get(oldest)); bifUrls.delete(oldest)
-  }
-  return url
-})
-const previewAspect = computed(() => {
-  const tp = trickplay.value
-  return tp?.width && tp?.height ? `${tp.width} / ${tp.height}` : '16 / 9'
-})
-
 // ---- 弹幕层 ----
 // settings: danmu_enabled / danmu_opacity / danmu_font_size / danmu_speed
 // （缺失用默认：开 / 0.85 / 22px / 1×）。opacity 兼容 0-1 与 0-100 两种写法。
@@ -762,7 +619,17 @@ function destroyDanmaku() {
 
 function buildDanmaku() {
   destroyDanmaku()
-  if (!danmuLayerEl.value || !danmuList.length) return
+  if (!danmuList.length) return
+  if (!api.isMock) {
+    // ASS 注入 mpv secondary-sid（0.6.2）：DOM 弹幕被 mpv 原生子窗
+    // 盖住看不见，画面内渲染才真生效；设置变化重生成重注入。
+    if (danmuOn.value) {
+      cmd('danmu_ass', buildDanmuAss(danmuList, danmuSettings.value))
+    }
+    return
+  }
+  // mock 无 mpv：保留 DOM 弹幕供截图 QA
+  if (!danmuLayerEl.value) return
   const { fontSize, speed: speedSetting, style: danmuStyle, font, color: danmuForceColor, forceOverride, lineHeight } = danmuSettings.value
   danmaku = new Danmaku({
     container: danmuLayerEl.value,
@@ -786,11 +653,12 @@ function buildDanmaku() {
   danmuSyncEvent()
 }
 // 字号/速度设置变化时重建（播放中改设置即时生效）
-watch(() => [danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight], () => {
+watch(() => [danmuSettings.value.opacity, danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight], () => {
   if (danmuList.length) buildDanmaku()
 })
 
 function clearDanmu(atSec = 0) {
+  if (!api.isMock) cmd('danmu_clear')
   danmuSeq++
   danmuList = []
   danmuCount.value = 0
@@ -844,11 +712,11 @@ function toggleDanmu() {
   danmuOn.value = !danmuOn.value
   if (!danmuOn.value) {
     danmaku?.hide()
+    if (!api.isMock) cmd('danmu_clear')
   } else {
     danmaku?.show()
-    if (danmuStatus.value !== 'ok' && danmuStatus.value !== 'loading') {
-      loadDanmu(current.value)
-    }
+    if (danmuStatus.value === 'ok' && danmuList.length) buildDanmaku()
+    else if (danmuStatus.value !== 'loading') loadDanmu(current.value)
   }
   danmuSyncEvent()
   // 持久化到 settings（与设置页同一字段）；失败不打扰播放
@@ -872,13 +740,84 @@ function danmuFrame(ts) {
 }
 
 const menuEl = ref(null)
-const menuInset = ref(0)
+const bottomEl = ref(null)
+// Electron 下菜单走独立置顶浮层窗口（覆盖 mpv，rect 零变化）；
+// 浏览器 mock 无原生子窗口，保留 DOM popover。
+const useOverlayMenu = typeof window !== 'undefined' && !!window.yiemby?.menu
+function menuModel(name) {
+  const sub = (tr, kind) => [tr.codec, tr.channels ? tr.channels + ' 声道' : '', tr.is_external ? '外挂' : ''].filter(Boolean).join(' · ')
+  if (name === 'speed') return { title: '播放速度', width: 420, items: [
+    ...SPEEDS.map((v) => ({ label: `${v}×`, value: ['speed', v], active: speed.value === v })),
+  ] }
+  if (name === 'audio') return { title: '音轨', width: 480, items: [
+    ...(mediaSource.value?.audio_tracks || []).map((tr) => ({
+      label: trackLabel(tr, '音轨'), sub: sub(tr), value: ['audio', tr.index], active: curAudio.value === tr.index,
+    })),
+    ...(mediaSource.value?.audio_tracks?.length ? [] : [{ label: '无可选音轨信息', value: ['close'] }]),
+  ] }
+  if (name === 'subtitle') {
+    const tracks = mediaSource.value?.subtitle_tracks || []
+    const group = (kind, cur) => [
+      { label: '关闭', value: [kind, -1], active: cur === -1, keepOpen: true },
+      ...tracks.map((tr) => ({
+        label: trackLabel(tr, '字幕'), sub: sub(tr), value: [kind, tr.index], active: cur === tr.index, keepOpen: true,
+      })),
+    ]
+    return { title: '字幕', width: 540, items: [
+      { header: true, label: '主字幕' }, ...group('subtitle', curSubtitle.value),
+      { header: true, label: '副字幕' }, ...group('secondary', curSecondary.value),
+      { label: '完成', value: ['close'] },
+    ] }
+  }
+  // anime4k
+  const cur = normalizeAnime4k(anime4kState.value)
+  const groups = [
+    ['通用修复', '多数动画通用 · A', ['a-fast', 'a-hq']],
+    ['柔和修复', '柔和线条 / 720p · B', ['b-fast', 'b-hq']],
+    ['降噪超分', '低清先降噪再超分 · C', ['c-fast', 'c-hq']],
+    ['双段强修复', '双段修复，感知最强 · A+A', ['aa-fast', 'aa-hq']],
+    ['双段柔和', '双段柔和修复 · B+B', ['bb-fast', 'bb-hq']],
+    ['降噪修复', '降噪 + 修复 · C+A', ['ca-fast', 'ca-hq']],
+  ]
+  const byV = Object.fromEntries(ANIME4K_OPTIONS.map((a) => [a.v, a]))
+  const items = [{ label: '关闭', sub: '原始画面', value: ['anime4k', 'off'], active: cur === 'off' }]
+  for (const [label, hint, vs] of groups) {
+    items.push({ header: true, label, sub: hint })
+    for (const v of vs) items.push({ label: byV[v].label, sub: byV[v].desc, value: ['anime4k', v], active: cur === v })
+  }
+  items.push(
+    { header: true, label: '选项' },
+    { label: `线条修复：${a4kRestore.value ? '开' : '关'}`, sub: 'Restore · 修复压缩糊掉的线条', value: ['a4k-restore'], active: a4kRestore.value, keepOpen: true },
+    { label: `线条增强：${a4kEnhance.value ? '开' : '关'}`, sub: 'Darken+Thin · 线条加深变细', value: ['a4k-enhance'], active: a4kEnhance.value, keepOpen: true },
+    { note: true, label: '快速 = 性能优先，高质量 = 画质优先（更吃显卡）；双段连跑两遍最强也最吃性能。1080p 只修复不放大，4K 自动关闭。' },
+  )
+  return { title: 'ANIME4K 超分', width: 560, items }
+}
+async function showOverlayMenu() {
+  if (!useOverlayMenu || !openMenu.value) return
+  const bottomH = bottomEl.value?.offsetHeight || 120
+  await window.yiemby.menu.show({
+    ...menuModel(openMenu.value),
+    anchor: { right: 22, bottom: bottomH + 10 },
+  }).catch(() => {})
+}
 watch(openMenu, async (m) => {
-  if (!m) { menuInset.value = 0; reportRectBurst(); return }
+  if (!useOverlayMenu) return
+  if (!m) { window.yiemby.menu.hide().catch(() => {}); return }
   await nextTick()
-  menuInset.value = (menuEl.value?.offsetHeight || 0) + 12
-  reportRectBurst()
+  showOverlayMenu()
 })
+function onMenuAction(payload) {
+  const [kind, v] = payload?.value || []
+  if (kind === 'speed') setSpeed(v)
+  else if (kind === 'audio') setAudio(v)
+  else if (kind === 'subtitle') { setSubtitle(v); showOverlayMenu() }
+  else if (kind === 'secondary') { setSecondary(v); showOverlayMenu() }
+  else if (kind === 'anime4k') setAnime4k(v)
+  else if (kind === 'a4k-restore') { toggleA4kOpt('restore'); showOverlayMenu() }
+  else if (kind === 'a4k-enhance') { toggleA4kOpt('enhance'); showOverlayMenu() }
+  else if (kind === 'close') { openMenu.value = null; pokeUi() }
+}
 function onDocPointerDown(e) {
   if (!openMenu.value) return
   if (e.target?.closest?.('.menu-strip, .p-chip')) return
@@ -929,6 +868,7 @@ onMounted(async () => {
     }
   }))
   unlisteners.push(await api.on('media-key', ({ payload }) => { if (disposed) return; if (payload?.action === 'toggle') togglePause(); else if (payload?.action === 'next' && nextItem.value) playNext() }))
+  unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
   unlisteners.push(await api.on('player-escape', () => { if (disposed) return; if (openMenu.value) openMenu.value = null; else exit() }))
   unlisteners.push(await api.on('player-ended', () => {
     if (disposed) return
@@ -949,6 +889,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true
+  if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
   api.setCaptionColor(store.settings?.theme === 'dark' ? 'dark' : 'light')
   document.removeEventListener('pointerdown', onDocPointerDown)
   clearTimeout(hideTimer)
@@ -956,14 +897,12 @@ onBeforeUnmount(() => {
   clearTimeout(resizeTrailTimer)
   cancelAnimationFrame(danmuRaf)
   destroyDanmaku()
-  api.playerThumb(-1, 0, 0)
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onWindowResize)
   document.removeEventListener('fullscreenchange', reportRectBurst)
   resizeObserver?.disconnect()
   unlisteners.forEach((fn) => { try { fn() } catch { /* noop */ } })
-  bifUrls.forEach((u) => URL.revokeObjectURL(u))
-  api.stopPlayer().catch(() => {})
+  if (!leaving) api.stopPlayer().catch(() => {}) // exit() 已停播不重复调
 })
 </script>
 
@@ -1049,7 +988,7 @@ onBeforeUnmount(() => {
               @click="i !== currentIndex && playAt(i)"
             >
               <span class="q-thumb">
-                <img decoding="async" v-if="ep.poster_url || ep.backdrop_url" :src="ep.poster_url || ep.backdrop_url" alt="" loading="lazy" />
+                <FallbackImg v-if="ep.poster_url || ep.backdrop_url" :srcs="[ep.poster_url, ep.backdrop_url]" alt="" />
                 <span
                   v-else class="poster-empty"
                   :style="{ '--ph-hue': placeholderHue(ep.series_name || ep.name) }"
@@ -1078,22 +1017,12 @@ onBeforeUnmount(() => {
          预览与菜单是底栏内部的绝对定位覆盖层——不能浮到视频区上方，
          HTML 浮层会被 mpv 原生子窗口盖住（airspace）；也不能展开挤压
          p-middle，否则 video rect 跳变、视频被推上去。 -->
-    <footer class="p-bottom" @click.stop>
+    <footer ref="bottomEl" class="p-bottom" @click.stop>
       <div class="preview-zone" :class="{ open: previewVisible }">
         <div
-          v-if="previewVisible" class="trick-preview"
-          :class="{ 'time-only': !previewHasImg }"
-          :style="{ left: `clamp(96px, ${hoverPct}%, calc(100% - 96px))` }"
+          v-if="previewVisible" class="trick-preview time-only"
+          :style="{ left: `clamp(48px, ${hoverPct}%, calc(100% - 48px))` }"
         >
-          <div
-            v-if="previewHasImg && trickplay.kind === 'tiles'"
-            class="trick-img" :style="tilePreviewStyle"
-          />
-          <img decoding="async"
-            v-else-if="previewHasImg && trickplay.kind === 'bif'"
-            class="trick-img" :src="bifPreviewUrl" alt=""
-            :style="{ aspectRatio: previewAspect }"
-          />
           <div class="trick-time">{{ fmtClock(hoverTime) }}</div>
         </div>
       </div>
@@ -1179,7 +1108,7 @@ onBeforeUnmount(() => {
       <!-- 菜单条：底栏内部绝对定位覆盖层（scoped style），不占布局、
            不进 mpv 矩形；覆盖控件行，故自带关闭钮（Esc 亦可关） -->
       <div
-        v-if="openMenu" ref="menuEl" class="menu-strip popover"
+        v-if="openMenu && !useOverlayMenu" ref="menuEl" class="menu-strip popover"
         :class="{ tuner: openMenu === 'speed' || openMenu === 'anime4k' }"
       >
         <template v-if="openMenu === 'anime4k'">

@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { api } from '../api/client.js'
 import { store, navigate, goBack, toast } from '../store.js'
 import { applyAccentFromImage } from '../utils/color.js'
@@ -11,6 +11,7 @@ import {
 import Badges from '../components/Badges.vue'
 import TrackSelect from '../components/TrackSelect.vue'
 import Anime4kPicker from '../components/Anime4kPicker.vue'
+import FallbackImg from '../components/FallbackImg.vue'
 import EmptyState from '../components/EmptyState.vue'
 
 const props = defineProps({ itemId: { type: String, required: true } })
@@ -25,6 +26,7 @@ const episodesLoading = ref(false)
 const favBusy = ref(false)
 const overviewOpen = ref(false)
 const chapterImgFailed = ref(new Set()) // 章节图加载失败 -> 渐变占位，不裂图
+const epImgFailed = ref(new Set()) // 分集封面全档失败 -> 占位
 
 // 资源卡：电影/单集用 detail 自身；剧集用 mainTarget 那一集的详情
 // （懒加载，不阻塞首屏）。预选轨道/Anime4K 从这里带入播放页。
@@ -156,9 +158,47 @@ async function loadResource() {
 watch(mainTarget, loadResource)
 
 let loadGeneration = 0
+const cacheKey = () => `${store.servers.find((x) => x.active)?.id || ''}:${props.itemId}`
+function saveDetailCache() {
+  if (!detail.value) return
+  store.detailCache[cacheKey()] = {
+    detail: detail.value, seasons: seasons.value, seasonId: seasonId.value,
+    episodes: episodes.value, episodeSeriesId: episodeSeriesId.value,
+    resourceItem: resourceItem.value, mediaSourceId: mediaSourceId.value,
+    preAnime4k: preAnime4k.value,
+    scroll: document.querySelector('.main')?.scrollTop || 0,
+    at: Date.now(),
+  }
+  const keys = Object.keys(store.detailCache)
+  if (keys.length > 12) delete store.detailCache[keys[0]]
+}
+onBeforeUnmount(saveDetailCache)
+
 async function load() {
   const gen = ++loadGeneration
   const itemId = props.itemId
+  const cached = store.detailCache[cacheKey()]
+  if (cached?.detail) {
+    // 秒回：先渲染缓存（保留季/选集/滚动），后台静默刷新进度
+    detail.value = cached.detail
+    seasons.value = cached.seasons || []
+    episodes.value = cached.episodes || []
+    episodeSeriesId.value = cached.episodeSeriesId || null
+    resourceItem.value = cached.resourceItem || null
+    mediaSourceId.value = cached.mediaSourceId ?? null
+    resourceForId = cached.resourceItem?.id || null
+    preAnime4k.value = cached.preAnime4k || 'auto'
+    suppressSeasonWatch = true
+    seasonId.value = cached.seasonId ?? null
+    loading.value = false
+    error.value = ''
+    await nextTick()
+    suppressSeasonWatch = false
+    const main = document.querySelector('.main')
+    if (main && cached.scroll) main.scrollTop = cached.scroll
+    refreshDetail(gen, itemId)
+    return
+  }
   loading.value = true
   error.value = ''
   detail.value = null
@@ -190,12 +230,27 @@ async function load() {
     }
     await loadResource()
     animateRatings()
+    saveDetailCache()
   } catch (e) {
     error.value = e.message
     toast(e.message, 'error')
   } finally {
     loading.value = false
   }
+}
+
+// 后台静默刷新：只更新详情/当前季选集（进度），不闪骨架不跳滚动
+async function refreshDetail(gen, itemId) {
+  try {
+    const fresh = await api.getDetail(itemId)
+    if (gen !== loadGeneration || itemId !== props.itemId) return
+    detail.value = fresh
+    if (seasonId.value && episodeSeriesId.value) {
+      const eps = await api.getEpisodes(episodeSeriesId.value, seasonId.value)
+      if (gen === loadGeneration && itemId === props.itemId) episodes.value = eps
+    }
+    saveDetailCache()
+  } catch { /* 静默保留缓存 */ }
 }
 
 watch(() => props.itemId, load)
@@ -459,7 +514,11 @@ const resourceBadges = computed(() =>
               @keydown.space.prevent="playItem(ep)"
             >
               <div class="thumb">
-                <img decoding="async" v-if="ep.poster_url || ep.backdrop_url" :src="ep.poster_url || ep.backdrop_url" :alt="ep.name" loading="lazy" />
+                <FallbackImg
+                  v-if="(ep.poster_url || ep.backdrop_url) && !epImgFailed.has(ep.id)"
+                  :srcs="[ep.poster_url, ep.backdrop_url]" :alt="ep.name"
+                  @fail="epImgFailed = new Set(epImgFailed).add(ep.id)"
+                />
                 <div
                   v-else class="poster-empty"
                   :style="{ '--ph-hue': placeholderHue(ep.series_name || ep.name) }"

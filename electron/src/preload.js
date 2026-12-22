@@ -69,6 +69,11 @@ contextBridge.exposeInMainWorld('yiemby', {
    * Resolves with the sidecar's `result`, rejects with Error(error).
    */
   invoke: (cmd, args) => ipcRenderer.invoke('yiemby:invoke', cmd, args ?? {}),
+  // 播放菜单浮层窗口（覆盖 mpv，不挤压 video rect）
+  menu: {
+    show: (model) => ipcRenderer.invoke('yiemby:menu:show', model),
+    hide: () => ipcRenderer.invoke('yiemby:menu:hide'),
+  },
   on,
   window: windowControls,
   // Flat aliases for convenience.

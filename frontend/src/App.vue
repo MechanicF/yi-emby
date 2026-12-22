@@ -56,6 +56,34 @@ function applyTheme(theme) {
 }
 watch(() => store.settings?.theme, (t) => { if (t) applyTheme(t) })
 
+// ---- 滚动 reveal（0.6.2）：.reveal 栏目进入 .main 视口时加 .in ----
+// MutationObserver 兜住异步渲染的栏目；reduced-motion 直接全显。
+let revealIO = null
+let revealMO = null
+function setupReveal() {
+  if (prefersReducedMotion()) return
+  document.documentElement.classList.add('motion-js')
+  const root = document.querySelector('.main')
+  if (!root) return // DS P1：booting 期 .main 不存在，root=null 会抛错卡启动
+  revealIO = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) { e.target.classList.add('in'); revealIO.unobserve(e.target) }
+    }
+  }, { root, rootMargin: '0px 0px -6% 0px', threshold: 0.04 })
+  let scanQueued = false
+  const scan = () => {
+    if (scanQueued) return
+    scanQueued = true
+    requestAnimationFrame(() => {
+      scanQueued = false
+      root.querySelectorAll('.reveal:not(.in)').forEach((el) => revealIO.observe(el))
+    })
+  }
+  scan()
+  revealMO = new MutationObserver(scan)
+  revealMO.observe(root, { childList: true, subtree: true })
+}
+
 onMounted(async () => {
   applyTheme('light')
   try {
@@ -66,6 +94,8 @@ onMounted(async () => {
     store.serversLoaded = true
     booting.value = false
     if (store.servers.length === 0) navigate('servers', {}, { replace: true })
+    await nextTick()
+    setupReveal()
   }
   // 注意：不要在这里再发一次 getHome——HomeView 自己会加载并填充
   // store.views；双发重请求曾让慢服务器首页雪上加霜（2026-12-22 真机转圈）。
@@ -177,18 +207,35 @@ watch(() => effectiveRoute.value.name, async (name) => {
     return
   }
   const t = target.getBoundingClientRect()
+  // 飞行期间隐藏落位海报，避免双影；落位/兜底时恢复
+  target.style.visibility = 'hidden'
+  const restore = () => { target.style.visibility = '' }
+  const dx = t.x - rect.x
+  const dy = t.y - rect.y
+  const sx = t.width / rect.width
+  const sy = t.height / rect.height
+  // 弧线轨迹：中途上抬 + 轻微放大，落位带一点过冲回稳
   const anim = el.animate([
-    { transform: 'translate(0,0) scale(1,1)', borderRadius: '12px', opacity: 1 },
+    { transform: 'translate(0,0) scale(1,1)', borderRadius: '12px', opacity: 1, offset: 0 },
     {
-      transform: `translate(${t.x - rect.x}px, ${t.y - rect.y}px) scale(${t.width / rect.width}, ${t.height / rect.height})`,
-      borderRadius: '16px', opacity: 1,
+      transform: `translate(${dx * 0.55}px, ${dy * 0.55 - 26}px) scale(${1 + (sx - 1) * 0.55}, ${1 + (sy - 1) * 0.55})`,
+      borderRadius: '14px', opacity: 1, offset: 0.55,
     },
-  ], { duration: 460, easing: 'cubic-bezier(.22,.9,.26,1)' })
+    {
+      transform: `translate(${dx}px, ${dy}px) scale(${sx * 1.012}, ${sy * 1.012})`,
+      borderRadius: '16px', opacity: 1, offset: 0.88,
+    },
+    {
+      transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
+      borderRadius: '16px', opacity: 1, offset: 1,
+    },
+  ], { duration: 540, easing: 'cubic-bezier(.22,.9,.26,1)' })
   clearTimeout(flyTimer)
   anim.onfinish = () => {
+    restore()
     el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140 }).onfinish = finish
   }
-  flyTimer = setTimeout(finish, 900) // 兜底清理
+  flyTimer = setTimeout(() => { restore(); finish() }, 1000) // 兜底清理
 })
 </script>
 
@@ -215,7 +262,7 @@ watch(() => effectiveRoute.value.name, async (name) => {
     :secondary-subtitle-track="effectiveRoute.params.secondarySubtitleTrack ?? null"
   />
 
-  <div v-else class="shell" :class="{ 'home-immersive': effectiveRoute.name === 'home' }">
+  <div v-else class="shell">
     <TopBar />
     <main class="main">
       <div :key="viewKey" class="page-anim" :class="`dir-${store.direction}`">

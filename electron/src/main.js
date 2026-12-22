@@ -22,6 +22,7 @@ const fs = require('node:fs')
 const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker } = require('electron')
 const { SidecarClient } = require('./sidecar')
 const { loadWindowState, trackWindowState } = require('./window-state')
+const { registerMenuOverlay, hideMenu } = require('./menu-overlay')
 
 const APP_NAME = '壹Emby'
 const isDev = !app.isPackaged
@@ -241,13 +242,29 @@ function registerIpc() {
     if (!sidecar) throw new Error('sidecar not initialised')
     // 热更新走 electron-updater（GitHub Releases），不进 sidecar
     if (cmd === 'check_update' || cmd === 'install_update') {
-      const { autoUpdater } = require('electron-updater')
-      autoUpdater.autoDownload = cmd === 'install_update'
-      const r = await autoUpdater.checkForUpdates()
-      const v = r?.updateInfo?.version
+      // 0.6.2：先签名清单增量（文件替换），失败回退全量安装包
+      const hot = require('./hot-update')
+      let manifest = null
+      try { manifest = await hot.checkDeltaUpdate(app) } catch { /* 回退全量 */ }
       if (cmd === 'check_update') {
+        if (manifest) return { version: manifest.version, notes: '增量更新' }
+        const { autoUpdater } = require('electron-updater')
+        autoUpdater.autoDownload = false
+        const r = await autoUpdater.checkForUpdates()
+        const v = r?.updateInfo?.version
         return v && v !== app.getVersion() ? { version: v, notes: null } : null
       }
+      if (manifest) {
+        try {
+          await hot.installDeltaUpdate(app, manifest)
+          setTimeout(() => app.quit(), 300)
+          return null
+        } catch { /* 增量失败回退全量 */ }
+      }
+      const { autoUpdater } = require('electron-updater')
+      autoUpdater.autoDownload = true
+      const r = await autoUpdater.checkForUpdates()
+      const v = r?.updateInfo?.version
       if (!v || v === app.getVersion()) throw new Error('已是最新版本')
       await autoUpdater.downloadUpdate()
       autoUpdater.quitAndInstall()
@@ -303,6 +320,7 @@ if (!app.requestSingleInstanceLock()) {
 
     registerIpc()
     const win = createWindow()
+    registerMenuOverlay(() => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null), sendEvent)
     sidecar = createSidecar(win)
     try {
       sidecar.start() // eager: surface a missing binary immediately in logs
@@ -329,6 +347,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.on('window-all-closed', () => {
+    hideMenu()
     if (process.platform !== 'darwin') app.quit()
   })
 

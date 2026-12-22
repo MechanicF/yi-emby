@@ -19,10 +19,35 @@ const rootEl = ref(null)
 const imgLoaded = ref(false)
 const imgFailed = ref(false)
 
-const img = computed(() =>
-  props.wide ? props.item.backdrop_url || props.item.poster_url : props.item.poster_url || props.item.backdrop_url)
+// 图片候选链：主图（wide=backdrop / 窄=poster）失败自动切另一张，
+// 都失败才占位。0.6.2：继续观看前几张 backdrop 经图片代理加载不出
+// 时不再整卡空白。complete 竞态：浏览器缓存命中时 load 可能在
+// Vue 绑定前完成，挂载后主动查 complete/naturalWidth。
+const imgStage = ref(0)
+const imgCandidates = computed(() => {
+  const pair = props.wide
+    ? [props.item.backdrop_url, props.item.poster_url]
+    : [props.item.poster_url, props.item.backdrop_url]
+  return [...new Set(pair.filter(Boolean))]
+})
+const img = computed(() => imgCandidates.value[imgStage.value] || '')
 const showImg = computed(() => !!img.value && !imgFailed.value)
-watch(img, (u) => { imgLoaded.value = imageCached(u); imgFailed.value = false }, { immediate: true })
+watch(() => props.item.id, () => { imgStage.value = 0; imgFailed.value = false })
+watch(img, (u) => { imgLoaded.value = imageCached(u) }, { immediate: true })
+function onImgError() {
+  if (imgStage.value < imgCandidates.value.length - 1) {
+    imgStage.value += 1
+    imgLoaded.value = imageCached(img.value)
+  } else {
+    imgFailed.value = true
+  }
+}
+function onImgRef(el) {
+  if (el && el.complete && el.naturalWidth > 0 && !imgLoaded.value) {
+    imgLoaded.value = true
+    rememberImage(img.value)
+  }
+}
 const progress = computed(() =>
   props.item.progress_pct != null ? Math.min(100, Math.max(0, props.item.progress_pct)) : null)
 const badges = computed(() => itemBadges(props.item, { anime4k: props.anime4k, compact: true }))
@@ -49,7 +74,7 @@ function open() {
 
 <template>
   <div
-    ref="rootEl" class="poster-card" :class="{ wide }"
+    ref="rootEl" class="poster-card" :class="{ wide }" :style="{ '--i': index }"
     role="button" tabindex="0" :aria-label="title" :title="title"
     @click="open" @keydown.enter.prevent="open" @keydown.space.prevent="open"
   >
@@ -61,9 +86,9 @@ function open() {
       </div>
       <div v-else-if="!imgLoaded" class="poster-ph skel" />
       <img decoding="async"
-        v-if="showImg" :src="img" :alt="item.name" loading="lazy"
+        v-if="showImg" :ref="onImgRef" :src="img" :alt="item.name" loading="lazy"
         :class="{ loaded: imgLoaded }"
-        @load="imgLoaded = true; rememberImage(img)" @error="imgFailed = true"
+        @load="imgLoaded = true; rememberImage(img)" @error="onImgError"
       />
       <div class="poster-top">
         <Badges :badges="badges" small />

@@ -163,6 +163,10 @@ pub struct PlayerShared {
     /// 最近一次 mpv stderr 里的 HTTP 404/403：(generation, 状态码, 时刻)。
     /// end-file error 时靠它决定是否换候选形态；消费后即清。
     pub last_http_error: Option<(u64, u16, std::time::Instant)>,
+    /// 弹幕 ASS 轨（0.6.2）：前端注入后置 true，track-list 到达时
+    /// 把 yiemby-danmu 外挂轨设为 secondary-sid；关弹幕置 false 并摘轨。
+    pub danmu_wanted: bool,
+    pub danmu_track_id: Option<i64>,
 }
 
 impl Default for PlayerShared {
@@ -183,6 +187,8 @@ impl Default for PlayerShared {
             standalone: false,
             stream_candidates: Vec::new(),
             stream_candidate_index: 0,
+            danmu_wanted: false,
+            danmu_track_id: None,
             stream_start_sec: 0.0,
             last_http_error: None,
         }

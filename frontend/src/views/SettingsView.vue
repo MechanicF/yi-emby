@@ -235,14 +235,6 @@ async function duckLogout() {
   }
 }
 
-const A4K_MODES = [
-  { id: 'a-fast', label: 'A Fast' }, { id: 'a-hq', label: 'A HQ' },
-  { id: 'b-fast', label: 'B Fast' }, { id: 'b-hq', label: 'B HQ' },
-  { id: 'c-fast', label: 'C Fast' }, { id: 'c-hq', label: 'C HQ' },
-  { id: 'aa-fast', label: 'A+A Fast' }, { id: 'aa-hq', label: 'A+A HQ' },
-  { id: 'bb-fast', label: 'B+B Fast' }, { id: 'bb-hq', label: 'B+B HQ' },
-  { id: 'ca-fast', label: 'C+A Fast' }, { id: 'ca-hq', label: 'C+A HQ' },
-]
 const CACHE_ROWS = [
   { kind: 'metadata', field: 'metadata_bytes', label: '元数据缓存', desc: '日志等本地数据（清理只删日志）' },
   { kind: 'image', field: 'image_bytes', label: '图片缓存', desc: '海报/背景图缓存' },
@@ -342,7 +334,7 @@ onMounted(() => { resetAccent(); load() })
 
       <section id="set-network" class="setting-block glass">
         <h3>网络设置</h3>
-        <p>全局代理：Emby 接口、图片、弹幕、DuckLog、TMDB、播放流与热更新全部走代理，无直连例外。默认系统代理；保存后即时生效（图片需重启应用）。</p>
+        <p>全局代理：Emby 接口、图片、弹幕、DuckLog、TMDB、播放流与热更新全部走代理，无直连例外。默认系统代理；保存后即时生效，图片经本地图片代理同步走代理。</p>
         <div class="setting-row">
           <div class="sr-info"><b>代理模式</b><small>直连 / 跟随系统代理 / 自定义地址</small></div>
           <UiSelect v-model="form.proxy_mode" :options="[{value:'direct',label:'直连'},{value:'system',label:'系统代理'},{value:'custom',label:'自定义'}]" aria-label="代理模式" />
@@ -392,10 +384,6 @@ onMounted(() => { resetAccent(); load() })
         <div class="setting-row">
           <div class="sr-info"><b>SDR 转 HDR</b><small>逆色调映射提升亮度，HDR 显示器上效果更明显</small></div>
           <UiSwitch v-model="form.sdr_to_hdr" aria-label="SDR 转 HDR" />
-        </div>
-        <div class="setting-row">
-          <div class="sr-info"><b>Anime4K 默认档</b><small>与下方 Anime4K 分组选择同步</small></div>
-          <UiSelect v-model="form.anime4k_default" :options="[{value:'off',label:'关闭'}, ...A4K_MODES.map(m => ({value:m.id,label:m.label}))]" aria-label="Anime4K 默认档" />
         </div>
       </section>
 

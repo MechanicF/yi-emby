@@ -501,6 +501,61 @@ const isEmpty = computed(() =>
         <button class="btn primary" @click="load">重新加载</button>
       </EmptyState>
 
+      <!-- Hero（旧版式：页内圆角大图轮播，非全屏；0.6.2 恢复） -->
+      <section
+        v-if="hero && !editing" ref="heroEl" class="hero"
+        @mouseenter="heroPaused = true" @mouseleave="heroPaused = false"
+        @pointerdown="onHeroPointerDown" @pointerup="onHeroPointerUp"
+        @click="onHeroClick"
+      >
+        <div class="hero-imgs">
+          <img decoding="async"
+            v-for="(it, i) in heroItems" :key="it.id" class="bg"
+            :class="{ on: i === heroIdx }"
+            :src="it.backdrop_url || it.poster_url || ''" :alt="it.name"
+            @error="$event.target.style.display = 'none'"
+          />
+        </div>
+        <div class="shade" />
+        <div v-if="!hero.backdrop_url && !hero.poster_url" class="hero-watermark" aria-hidden="true">{{ hero.name }}</div>
+        <div :key="hero.id" class="inner hero-inner-anim">
+          <div class="kicker">{{ hero.is_tmdb ? 'TMDB 热门' : (hero.progress_pct != null ? '继续观看' : '为你推荐') }}</div>
+          <h1>{{ displayTitle(hero) }}</h1>
+          <div class="meta">
+            <span v-if="hero.year">{{ hero.year }}</span>
+            <span v-if="hero.rating">★ {{ Number(hero.rating).toFixed(1) }}</span>
+            <span v-if="hero.runtime_min">{{ fmtRuntime(hero.runtime_min) }}</span>
+            <Badges :badges="heroBadges" small />
+          </div>
+          <p v-if="hero.overview" class="ov">{{ cleanOverview(hero.overview) }}</p>
+          <div class="actions">
+            <button class="btn primary big" @click.stop="playHero">▶ {{ heroPlayLabel }}</button>
+            <button v-if="!hero.is_tmdb" class="btn glass-btn big" @click.stop="openItem(hero)">详情</button>
+            <button
+              v-if="!hero.is_tmdb" class="btn glass-btn big" :disabled="favBusy"
+              @click.stop="toggleHeroFavorite"
+            >{{ hero.is_favorite ? '♥ 已收藏' : '♡ 收藏' }}</button>
+          </div>
+        </div>
+        <div v-if="sliverItems.length" class="hero-slivers">
+          <button
+            v-for="s in sliverItems" :key="s.item.id" class="hero-sliver"
+            :title="s.item.name" :aria-label="`切换到 ${s.item.name}`"
+            @click.stop="heroGo(s.idx)"
+          >
+            <img decoding="async" v-if="s.item.poster_url || s.item.backdrop_url"
+              :src="s.item.poster_url || s.item.backdrop_url" :alt="s.item.name" loading="lazy" />
+            <span v-else class="sliver-ph" :style="{ '--ph-hue': placeholderHue(s.item.name) }">{{ s.item.name }}</span>
+          </button>
+        </div>
+        <div v-if="heroItems.length > 1" class="hero-dots">
+          <button
+            v-for="(it, i) in heroItems" :key="it.id" :class="{ on: i === heroIdx }"
+            :aria-label="`第 ${i + 1} 张`" @click.stop="heroGo(i)"
+          />
+        </div>
+      </section>
+
       <!-- 栏目（按 home_layout 顺序/显隐） -->
       <template v-for="entry in visibleSections" :key="entry.id">
         <div
@@ -516,14 +571,14 @@ const isEmpty = computed(() =>
         >
           <RowSection
             title="继续观看" :sub="`${home.resume.length} 部在看`"
-            :items="home.resume" wide :anime4k="anime4kBadge" @open="openItem"
+            :items="home.resume" wide @open="openItem"
           />
         </div>
 
         <RowSection
           v-else-if="entry.id === 'favorites' && sectionHasData('favorites')"
           title="我的收藏" :sub="`${home.favorites.length} 部`"
-          :items="home.favorites" more-label="全部收藏" :anime4k="anime4kBadge"
+          :items="home.favorites" more-label="全部收藏"
           @open="openItem" @more="navigate('favorites')"
         />
 
@@ -599,7 +654,7 @@ const isEmpty = computed(() =>
 
         <RowSection
           v-else-if="entry.id === 'latest' && sectionHasData('latest')"
-          title="最新入库" :items="home.latest" :anime4k="anime4kBadge" @open="openItem"
+          title="最新入库" :items="home.latest" @open="openItem"
         />
 
         <section v-else-if="entry.id === 'libraries' && sectionHasData('libraries')" class="row-section reveal">
