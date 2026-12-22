@@ -1053,7 +1053,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true
   if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
-  api.setCaptionColor(store.settings?.theme === 'dark' ? 'dark' : 'light')
+  api.setCaptionColor('light')
   document.removeEventListener('pointerdown', onDocPointerDown)
   clearTimeout(hideTimer)
   clearTimeout(blackTimer)

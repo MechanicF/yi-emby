@@ -150,7 +150,6 @@ let settings = {
   ducklog_logged_in: true,
   ducklog_username: 'Simon',
   home_layout: DEFAULT_HOME_LAYOUT,
-  theme: 'light',
   danmu_enabled: true,
   danmu_api_url: '',
   danmu_opacity: 0.85,

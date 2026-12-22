@@ -1,12 +1,12 @@
 <script setup>
-// shadcn-vue Toast = Sonner（vue-sonner）。主题跟随应用：播放页/深色用 dark。
+// shadcn-vue Toast = Sonner（vue-sonner）。唯一浅色主题；播放页影院黑用 dark。
 // 样式变量映射到既有 token，不引入第二套配色。
 import { computed } from 'vue'
 import { Toaster } from 'vue-sonner'
 import { store } from '../../store.js'
 
 const theme = computed(() =>
-  store.route?.name === 'player' || store.settings?.theme === 'dark' ? 'dark' : 'light')
+  store.route?.name === 'player' ? 'dark' : 'light')
 </script>
 
 <template>

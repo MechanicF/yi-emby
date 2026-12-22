@@ -77,7 +77,6 @@ const form = ref({
   ducklog_logged_in: false,
   ducklog_username: null,
   home_layout: '',
-  theme: 'light',
   danmu_enabled: true,
   danmu_api_url: '',
   danmu_opacity: 0.85,
@@ -105,7 +104,6 @@ const clamp = (v, lo, hi, dflt) => {
 }
 // 后端旧版本可能缺新字段：归一化兜底，避免 undefined 冲掉默认值
 function normalize() {
-  form.value.theme = form.value.theme === 'dark' ? 'dark' : 'light'
   form.value.danmu_enabled = form.value.danmu_enabled !== false
   form.value.danmu_api_url = (form.value.danmu_api_url || '').trim()
   form.value.danmu_opacity = clamp(form.value.danmu_opacity, 0.2, 1, 0.85)
@@ -131,14 +129,6 @@ function normalize() {
   f.play_cache_keep = !!f.play_cache_keep; f.play_cache_dir = f.play_cache_dir || ''
   f.library_virtual = f.library_virtual !== false; f.list_animation = f.list_animation !== false
 }
-// 外观切换即时预览（改 dataset + store，App 的 watch 同步）；
-// 点「保存设置」才持久化，不保存刷新后恢复原主题。
-function chooseTheme(t) {
-  form.value.theme = t
-  document.documentElement.dataset.theme = t
-  if (store.settings) store.settings = { ...store.settings, theme: t }
-}
-
 const duckIsCustom = computed(() => {
   const v = (form.value.ducklog_client_id || '').trim()
   return !!v && v !== BUILTIN_DUCKLOG_CLIENT_ID
@@ -179,7 +169,6 @@ async function save(silent = false) {
           { id: 'bento', visible: true }, { id: 'latest', visible: true },
           { id: 'libraries', visible: true },
         ]),
-      theme: form.value.theme === 'dark' ? 'dark' : 'light',
       danmu_enabled: !!form.value.danmu_enabled,
       danmu_api_url: (form.value.danmu_api_url || '').trim(),
       danmu_opacity: clamp(form.value.danmu_opacity, 0.2, 1, 0.85),
@@ -316,17 +305,6 @@ onMounted(() => { resetAccent(); load() })
       <div class="settings-main">
       <section id="set-general" class="setting-block glass">
         <h3>外观</h3>
-        <p>界面主题，切换立即预览，点下方「保存设置」后持久化。播放页始终保持影院黑，不受主题影响。</p>
-        <div class="seg">
-          <button
-            :class="{ on: form.theme === 'light' }" :aria-pressed="form.theme === 'light'"
-            @click="chooseTheme('light')"
-          >浅色<small>冷灰底 · 白卡 · 蓝点缀（默认）</small></button>
-          <button
-            :class="{ on: form.theme === 'dark' }" :aria-pressed="form.theme === 'dark'"
-            @click="chooseTheme('dark')"
-          >深色<small>冷灰深色 · 蓝点缀</small></button>
-        </div>
         <div class="setting-row">
           <div class="sr-info"><b>媒体库虚拟滚动</b><small>大媒体库只渲染可见行，滚动更顺；关闭回退普通网格</small></div>
           <UiSwitch v-model="form.library_virtual" aria-label="媒体库虚拟滚动" />

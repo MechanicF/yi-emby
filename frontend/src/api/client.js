@@ -82,7 +82,7 @@ export const api = {
   setVideoRect: ({ x, y, width, height }) => call('set_video_rect', { x, y, width, height }),
   getSettings: () => call('get_settings'),
   setSettings: (settings) => call('set_settings', { settings }),
-  // 0.5.1 标题栏颜色跟随主题（light|dark|player），失败静默
+  // 标题栏颜色（light|player，唯一浅色主题），失败静默
   setCaptionColor: (mode) => call('set_caption_color', { mode }).catch(() => {}),
   checkUpdate: () => call('check_update'),
   installUpdate: () => call('install_update'),

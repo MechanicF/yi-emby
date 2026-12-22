@@ -53,24 +53,6 @@ function submitSearch() {
   const q = searchText.value.trim()
   navigate('search', q ? { query: q } : {})
 }
-// ---- Barchan/Lumen 昼夜开关：即时切换并持久化（与设置页同一字段）----
-const themeBusy = ref(false)
-async function toggleTheme() {
-  const cur = store.settings
-  if (!cur || themeBusy.value) return
-  const next = cur.theme === 'dark' ? 'light' : 'dark'
-  themeBusy.value = true
-  store.settings = { ...cur, theme: next } // App watch 即时应用
-  try {
-    store.settings = await api.setSettings({ ...cur, theme: next })
-  } catch (e) {
-    store.settings = cur
-    toast(e.message, 'error')
-  } finally {
-    themeBusy.value = false
-  }
-}
-
 const duckInitial = computed(() =>
   (settings.value?.ducklog_username || 'D').slice(0, 1).toUpperCase())
 
@@ -137,13 +119,6 @@ function onServerMenuSelect(it) {
           aria-label="搜索片名、演员"
         />
       </form>
-      <button
-        class="theme-toggle" :disabled="themeBusy || !settings"
-        :title="settings?.theme === 'dark' ? '切换到浅色' : '切换到深色'"
-        :aria-label="settings?.theme === 'dark' ? '切换到浅色主题' : '切换到深色主题'"
-        :aria-pressed="settings?.theme === 'dark'"
-        @click="toggleTheme"
-      ><span class="tt-knob" aria-hidden="true" /></button>
       <button
         class="top-action icon" title="设置" aria-label="设置"
         :class="{ on: is('settings') }"

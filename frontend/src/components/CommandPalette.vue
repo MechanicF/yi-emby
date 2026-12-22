@@ -1,6 +1,6 @@
 <script setup>
 // 命令面板（shadcn-vue Command：cmdk-vue + Reka Dialog），Ctrl/Cmd+K 唤出。
-// 导航 / 切服 / 主题 / 聚合搜索直达；播放页不拦截（播放快捷键优先）。
+// 导航 / 切服 / 聚合搜索直达；播放页不拦截（播放快捷键优先）。
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import {
   DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription,
@@ -8,7 +8,7 @@ import {
 import {
   CommandRoot, CommandInput, CommandList, CommandItem, CommandGroup, CommandEmpty,
 } from 'cmdk-vue'
-import { Search, Home, LayoutGrid, Heart, History, Server, Settings, SunMoon, Check } from '@lucide/vue'
+import { Search, Home, LayoutGrid, Heart, History, Server, Settings, Check } from '@lucide/vue'
 import { store, navigate, toast, serverDisplayName } from '../store.js'
 import { api } from '../api/client.js'
 
@@ -45,16 +45,6 @@ async function switchServer(srv) {
     toast(`已切换到「${serverDisplayName(srv)}」`)
     navigate('home', {}, { replace: true })
   } catch (e) { toast(e.message, 'error') }
-}
-
-async function toggleTheme() {
-  const cur = store.settings
-  close()
-  if (!cur) return
-  const next = cur.theme === 'dark' ? 'light' : 'dark'
-  store.settings = { ...cur, theme: next }
-  try { store.settings = await api.setSettings({ ...cur, theme: next }) }
-  catch (e) { store.settings = cur; toast(e.message, 'error') }
 }
 
 function onKey(e) {
@@ -109,9 +99,6 @@ const itemCls = 'relative flex cursor-pointer items-center gap-2.5 rounded-md px
                 @select="go(n.key)"
               >
                 <component :is="n.icon" /><span>{{ n.label }}</span>
-              </CommandItem>
-              <CommandItem value="切换深色浅色主题" :class="itemCls" @select="toggleTheme">
-                <SunMoon /><span>切换{{ store.settings?.theme === 'dark' ? '浅色' : '深色' }}主题</span>
               </CommandItem>
             </CommandGroup>
             <CommandGroup

@@ -47,15 +47,12 @@ const viewKey = computed(() => {
   }
 })
 
-// 主题：默认浅色（L 冷灰），settings.theme='dark' 时切深色；
-// 播放页由 CSS .player 作用域强制深色，不受此影响。
-function applyTheme(theme) {
-  const t = theme === 'dark' ? 'dark' : 'light'
-  document.documentElement.dataset.theme = t
-  // 标题栏颜色跟随主题背景（播放页由 PlayerView 设黑，退出时恢复）
-  if (store.route?.name !== 'player') api.setCaptionColor(t)
+// 唯一主题：L 冷灰浅色（0.6.9 砍深色，Simon 定版「黑色系不要」）。
+// 播放页由 CSS .player 作用域保持影院黑，那是放映底色不是主题。
+function applyLightTheme() {
+  document.documentElement.dataset.theme = 'light'
+  if (store.route?.name !== 'player') api.setCaptionColor('light')
 }
-watch(() => store.settings?.theme, (t) => { if (t) applyTheme(t) })
 
 // ---- 滚动 reveal（0.6.2）：.reveal 栏目进入 .main 视口时加 .in ----
 // MutationObserver 兜住异步渲染的栏目；reduced-motion 直接全显。
@@ -106,7 +103,7 @@ watch(() => store.route?.name, (name) => {
 })
 
 onMounted(async () => {
-  applyTheme('light')
+  applyLightTheme()
   try {
     store.servers = await api.listServers()
   } catch (e) {
@@ -142,18 +139,13 @@ onMounted(async () => {
   api.getSettings().then((s) => {
     store.settings = s
     setImageCacheMb(s.image_cache_mb)
-    applyTheme(s?.theme)
-    // Mock QA：#xxx-dark 深链强制深色截图（不持久化；改 store 值免 watch 覆盖）
-    if (api.isMock && location.hash.endsWith('-dark')) {
-      store.settings = { ...s, theme: 'dark' }
-      applyTheme('dark')
-    }
+    applyLightTheme()
   }).catch(() => {})
   // Mock-only QA deep links (#detail / #player / #settings /
   // #settings-advanced / #detail-movie) for screenshot checks in a
   // plain browser. Never active inside Tauri.
   if (api.isMock && store.servers.length) {
-    const qaHash = location.hash.replace(/-dark$/, '')
+    const qaHash = location.hash
     // QA 深链直达详情/播放时也填顶栏分类（真实流程由首页 getHome 填充）
     if (qaHash && qaHash !== '#welcome') {
       api.getHome().then((h) => {

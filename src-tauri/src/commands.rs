@@ -1338,22 +1338,20 @@ pub fn set_video_rect(
 
 
 // ---------------------------------------------------------------------------
-// 原生标题栏颜色（0.5.1）：DWM caption color 跟随主题背景，
-// 浅色 L 冷灰 #eef1f5 / 深色冷灰黑 #050506 / 播放页影院黑 #000000。
-// set_theme 只切明暗，标题栏是系统蓝灰与纸白割裂，必须显式设色。
+// 原生标题栏颜色：DWM caption color 跟随背景，
+// 唯一浅色 L 冷灰 #eef1f5 / 播放页影院黑 #000000，必须显式设色。
 // ---------------------------------------------------------------------------
 
 /// mode -> (caption COLORREF, text COLORREF)，COLORREF = 0x00BBGGRR。
 pub fn caption_colors(mode: &str) -> (u32, u32) {
     match mode {
-        "dark" => (0x0006_0505, 0x00fa_f6f4),   // #050506 / 冷白字 #f4f6fa
         "player" => (0x0000_0000, 0x00f2_f2f2), // 纯黑 / 近白字
         _ => (0x00f5_f1_ee, 0x0027_1811),        // #eef1f5 / 墨字 #111827
     }
 }
 
 pub fn apply_caption_color(window: &WebviewWindow, mode: &str) {
-    let theme = if mode == "light" { tauri::Theme::Light } else { tauri::Theme::Dark };
+    let theme = if mode == "player" { tauri::Theme::Dark } else { tauri::Theme::Light };
     let _ = window.set_theme(Some(theme));
     #[cfg(windows)]
     {
@@ -1379,7 +1377,7 @@ pub fn apply_caption_color(window: &WebviewWindow, mode: &str) {
     }
 }
 
-/// 前端主题/进出播放页时同步标题栏颜色（light|dark|player）。
+/// 前端进出播放页时同步标题栏颜色（light|player）。
 #[tauri::command]
 pub fn set_caption_color(window: WebviewWindow, mode: String) {
     apply_caption_color(&window, &mode);
@@ -1409,9 +1407,8 @@ pub fn set_settings(
         util::set_ignore_ssl(cfg.settings.ignore_ssl);
         crate::imgproxy::set_limits(cfg.settings.image_cache_mb, cfg.settings.image_cache_refresh_days);
     }
-    // 同步原生标题栏主题（与前端 UI 主题一致）；失败不拦保存，
-    // 下次启动 lib.rs 会按 config 再 set 一次。
-    apply_caption_color(&window, dto.theme.as_deref().unwrap_or("light"));
+    // 标题栏恒浅色冷灰；失败不拦保存，下次启动 lib.rs 再 set 一次。
+    apply_caption_color(&window, "light");
     Ok(dto)
 }
 

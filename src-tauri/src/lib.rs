@@ -120,13 +120,9 @@ pub fn run() {
                     eprintln!("[config] 初始保存失败: {e}");
                 }
             }
-            // 原生标题栏主题按 config settings.theme（0.4.0，默认 light；
-            // Windows 走 DWM immersive dark mode）。保留原生标题栏，
-            // 不做自绘无边框（Simon 2026-12-22 要求）。运行中改主题由
-            // commands::set_settings 同步。tauri.conf.json 的 theme 只作
-            // 窗口创建瞬间的初值，这里以 config 为准覆盖。
+            // 唯一 L 冷灰浅色（0.6.9 砍深色）：标题栏恒浅色冷灰。
             if let Some(window) = app.get_webview_window("main") {
-                commands::apply_caption_color(&window, &cfg.effective_theme());
+                commands::apply_caption_color(&window, "light");
             }
             // 本地代理启动即生效（Emby/DuckLog/弹幕/mpv 共用全局）
             crate::util::set_current_proxy(cfg.effective_proxy());

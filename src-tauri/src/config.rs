@@ -40,11 +40,10 @@ pub fn default_home_layout() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 0.4.0 新增设置：主题 + 弹幕。默认值与校验范围集中在这里，
+// 弹幕等设置默认值与校验范围集中在这里，
 // StoredSettings 的 serde default / SettingsDto / apply_settings 共用。
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_THEME: &str = "light";
 /// 内置弹幕接口（0.6.7 起不写明）：XOR 编码存放，界面/README/日志
 /// 均不出现明文；设置留空 = 用内置默认，填了 = 用自定义。
 const DEFAULT_DANMU_API_XOR: &[u8] = &[50, 46, 46, 42, 41, 96, 117, 117, 62, 55, 116, 107, 63, 116, 54, 53, 54];
@@ -55,9 +54,6 @@ pub const DEFAULT_DANMU_OPACITY: f64 = 0.85;
 pub const DEFAULT_DANMU_FONT_SIZE: i64 = 22;
 pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
 
-pub fn default_theme() -> String {
-    DEFAULT_THEME.to_string()
-}
 pub fn default_true() -> bool { true }
 fn default_danmu_enabled() -> bool {
     true
@@ -70,15 +66,6 @@ pub fn default_danmu_font_size() -> i64 {
 }
 pub fn default_danmu_speed() -> f64 {
     DEFAULT_DANMU_SPEED
-}
-
-/// 主题校验：只认 "light" | "dark"（大小写/空白不敏感），其余一律 "light"。
-pub fn validate_theme(input: &str) -> String {
-    if input.trim().eq_ignore_ascii_case("dark") {
-        "dark".to_string()
-    } else {
-        DEFAULT_THEME.to_string()
-    }
 }
 
 /// f64 钳制 + 非有限值兜底（NaN/inf 回退 fallback，正常 JSON 传不进来，
@@ -174,9 +161,8 @@ pub struct StoredSettings {
     /// 旧配置无此字段时 serde default 补默认编排。
     #[serde(default = "default_home_layout")]
     pub home_layout: String,
-    /// 界面主题 "light" | "dark"（0.4.0，旧配置缺省 light）。
-    #[serde(default = "default_theme")]
-    pub theme: String,
+    // 0.6.9 砍深色：唯一 L 冷灰浅色，theme 字段已删。
+    // 老 config 里的 theme 值被 serde 忽略，下次保存自动清理。
     /// 弹幕开关（0.4.0，旧配置缺省开）。
     #[serde(default = "default_danmu_enabled")]
     pub danmu_enabled: bool,
@@ -275,7 +261,6 @@ impl Default for StoredSettings {
             cache_mb: 1024,
             ducklog_client_id: DEFAULT_DUCKLOG_CLIENT_ID.to_string(),
             home_layout: default_home_layout(),
-            theme: default_theme(),
             danmu_enabled: default_danmu_enabled(),
             danmu_api_url: String::new(),
             danmu_opacity: default_danmu_opacity(),
@@ -421,9 +406,7 @@ pub struct SettingsDto {
     /// 0.4.0 新增字段一律 Option + serde default：旧前端 set_settings
     /// 没传时反序列化为 None，apply_settings 视为「没传、保留现值」，
     /// 不冲掉新设置；get_settings 永远回 Some(具体值)，序列化后
-    /// 前端看到的就是契约形状（theme:"light"|"dark" 等普通值，非 null）。
-    #[serde(default)]
-    pub theme: Option<String>,
+    /// 前端看到的就是契约形状（普通值，非 null）。
     #[serde(default)]
     pub danmu_enabled: Option<bool>,
     #[serde(default)]
@@ -515,7 +498,6 @@ impl Config {
             // 存量值也过一遍校验：手改坏了 config 也只回退默认编排
             home_layout: validate_home_layout(&self.settings.home_layout),
             // 0.4.0 字段：存量值同样过校验/钳制再回前端，永远 Some
-            theme: Some(validate_theme(&self.settings.theme)),
             danmu_enabled: Some(self.settings.danmu_enabled),
             danmu_api_url: Some({
                 let u = normalize_danmu_api_url(&self.settings.danmu_api_url);
@@ -577,12 +559,6 @@ impl Config {
             self.settings.home_layout = validate_home_layout(&dto.home_layout);
         }
         // 0.4.0 字段：None = 旧前端没传，保留现值；Some 才校验落盘。
-        if let Some(theme) = &dto.theme {
-            // 空串同 home_layout 口径视为没传；非空非法值回退 light
-            if !theme.trim().is_empty() {
-                self.settings.theme = validate_theme(theme);
-            }
-        }
         if let Some(enabled) = dto.danmu_enabled {
             self.settings.danmu_enabled = enabled;
         }
@@ -671,10 +647,6 @@ impl Config {
         }
     }
 
-    /// 生效的主题（存量值过校验，启动/set_settings 同步原生标题栏用）。
-    pub fn effective_theme(&self) -> String {
-        validate_theme(&self.settings.theme)
-    }
 }
 
 #[cfg(test)]
@@ -790,8 +762,8 @@ mod tests {
     }
 
     #[test]
-    fn old_config_without_theme_danmu_gets_defaults() {
-        // 0.3.x 旧 config：settings 里没有 theme / danmu_*
+    fn old_config_with_dark_theme_ignored_and_cleaned() {
+        // 老 config：settings 带已删的 theme:"dark"，应被忽略且保存后清理
         let text = r#"{
             "servers": [],
             "active_server_id": null,
@@ -799,13 +771,15 @@ mod tests {
                 "anime4k_default": "fast",
                 "cache_mb": 1024,
                 "ducklog_client_id": "abc",
-                "home_layout": "[{\"id\":\"resume\",\"visible\":true}]"
+                "home_layout": "[{\"id\":\"resume\",\"visible\":true}]",
+                "theme": "dark"
             },
             "ducklog": null,
             "device_id": "nep-emby-test"
         }"#;
         let cfg: Config = serde_json::from_str(text).unwrap();
-        assert_eq!(cfg.settings.theme, "light");
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert!(saved["settings"].get("theme").is_none(), "theme 字段应已清理");
         assert!(cfg.settings.danmu_enabled);
         assert_eq!(cfg.settings.danmu_api_url, ""); // 内置默认不落明文
         assert_eq!(cfg.settings.danmu_opacity, 0.85);
@@ -813,10 +787,9 @@ mod tests {
         assert_eq!(cfg.settings.danmu_speed, 1.0);
         // DTO 回前端永远是具体值（序列化非 null）
         let dto = cfg.settings_dto();
-        assert_eq!(dto.theme.as_deref(), Some("light"));
         assert_eq!(dto.danmu_enabled, Some(true));
         let json = serde_json::to_value(&dto).unwrap();
-        assert_eq!(json["theme"], "light");
+        assert!(json.get("theme").is_none());
         assert_eq!(json["danmu_api_url"], ""); // 默认地址不回前端显示
         assert_eq!(json["danmu_font_size"], 22);
     }
@@ -826,14 +799,12 @@ mod tests {
         // 先存一份非默认的新字段
         let mut cfg = Config::default();
         let mut dto = cfg.settings_dto();
-        dto.theme = Some("dark".to_string());
         dto.danmu_enabled = Some(false);
         dto.danmu_api_url = Some("https://dm.example.com/".to_string());
         dto.danmu_opacity = Some(0.5);
         dto.danmu_font_size = Some(30);
         dto.danmu_speed = Some(1.5);
         cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.theme, "dark");
         assert!(!cfg.settings.danmu_enabled);
         // 尾斜杠被规范化掉
         assert_eq!(cfg.settings.danmu_api_url, "https://dm.example.com");
@@ -849,10 +820,8 @@ mod tests {
             "home_layout": ""
         }"#;
         let old_dto: SettingsDto = serde_json::from_str(old_json).unwrap();
-        assert!(old_dto.theme.is_none());
         assert!(old_dto.danmu_enabled.is_none());
         cfg.apply_settings(&old_dto);
-        assert_eq!(cfg.settings.theme, "dark");
         assert!(!cfg.settings.danmu_enabled);
         assert_eq!(cfg.settings.danmu_api_url, "https://dm.example.com");
         assert_eq!(cfg.settings.danmu_opacity, 0.5);
@@ -864,23 +833,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_settings_theme_and_danmu_validation() {
+    fn apply_settings_danmu_validation() {
         let mut cfg = Config::default();
         let mut dto = cfg.settings_dto();
-        // 主题：大小写/空白不敏感；非法非空回退 light；空串保留现值
-        dto.theme = Some(" Dark ".to_string());
-        cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.theme, "dark");
-        assert_eq!(cfg.effective_theme(), "dark");
-        dto.theme = Some("".to_string());
-        cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.theme, "dark");
-        dto.theme = Some("solarized".to_string());
-        cfg.apply_settings(&dto);
-        assert_eq!(cfg.settings.theme, "light");
-
         // 数值钳制
-        dto.theme = None;
         dto.danmu_opacity = Some(2.0);
         dto.danmu_font_size = Some(100);
         dto.danmu_speed = Some(0.1);

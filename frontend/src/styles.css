@@ -1,7 +1,6 @@
-/* 壹Emby L 冷灰（0.6.8 Batch3，batch3-skin-wip 对照落地）：
+/* 壹Emby L 冷灰浅色（0.6.8 Batch3 落地，0.6.9 砍深色只留浅色）：
    冷灰底 #eef1f5 + 白卡 + 墨字 #111827 + 蓝 accent #2456e6，
-   无衬线重字重标题，为默认观感；深色可切保留（冷灰深色，
-   [data-theme="dark"]），播放页 .player 作用域影院黑。
+   无衬线重字重标题；播放页 .player 作用域影院黑（放映底色）。
    内嵌思源黑体子集（OFL 见 assets/fonts/OFL.txt）。
    P0：字号下限 11px、次级文字对比 ≥4.5:1、焦点环 2px+2px offset、
    控件 ≥28px/主按钮 ≥40px、prefers-reduced-motion 全关。 */
@@ -102,8 +101,8 @@
     "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
 }
 
-/* 深色主题（冷灰深色）+ 播放页影院黑：同一份变量，两处生效 */
-:root[data-theme="dark"], .player {
+/* 播放页影院黑：仅 .player 作用域（唯一浅色主题，无深色模式） */
+.player {
   color-scheme: dark;
   --bg: #050506;
   --bg-2: #0c0e13;
@@ -1057,11 +1056,6 @@ button.rating-card:hover { background: var(--hover); }
     hsl(var(--ph-hue, 222) 32% 82%), hsl(calc(var(--ph-hue, 222) + 40) 28% 68%));
   color: rgba(17, 24, 39, 0.55); font-family: var(--serif); font-size: 15px;
 }
-[data-theme="dark"] .chapter-ph {
-  background: linear-gradient(135deg,
-    hsl(var(--ph-hue, 222) 22% 24%), hsl(calc(var(--ph-hue, 222) + 40) 18% 16%));
-  color: rgba(238, 242, 248, 0.6);
-}
 .ch-info { display: block; padding: 10px 13px 11px; }
 .ch-info b {
   display: block; font-size: 13.5px; font-weight: 500;
@@ -1491,35 +1485,6 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
 .top-search:focus-within .ico { transform: scale(1.22) rotate(-8deg); color: var(--accent); }
 
 
-/* 昼夜开关（L 冷灰版）：浅色蓝天钮 / 深色月钮滑动 */
-.theme-toggle {
-  position: relative; width: 58px; height: 32px; flex: 0 0 58px;
-  border-radius: 999px; overflow: hidden;
-  background: linear-gradient(180deg, #dbe7ff, #eef1f5);
-  border: 1px solid var(--border-strong);
-  transition: background 0.35s ease;
-}
-.theme-toggle::before {
-  content: ""; position: absolute; left: -12%; right: -12%; bottom: -58%;
-  height: 78%; border-radius: 50%;
-  background: rgba(36, 86, 230, 0.18);
-  transition: background 0.35s ease, transform 0.35s ease;
-}
-.theme-toggle .tt-knob {
-  position: absolute; top: 4px; left: 5px; width: 22px; height: 22px;
-  border-radius: 50%; background: #f5b921;
-  box-shadow: 0 0 0 4px rgba(245,185,33,0.25), 0 2px 6px rgba(17,24,39,0.25);
-  transition: transform 0.38s cubic-bezier(.3,1.3,.4,1), background 0.35s, box-shadow 0.35s;
-}
-:root[data-theme="dark"] .theme-toggle {
-  background: linear-gradient(180deg, #111827, #1e293b);
-}
-:root[data-theme="dark"] .theme-toggle::before { background: rgba(77,125,255,0.22); transform: translateX(6px); }
-:root[data-theme="dark"] .theme-toggle .tt-knob {
-  transform: translateX(26px); background: #eef2f8;
-  box-shadow: inset -6px 2px 0 rgba(17,24,39,0.55), 0 0 10px rgba(238,242,248,0.35);
-}
-
 /* Wallet Stack 服务器列表：卡片叠放，hover 扇开 */
 .server-menu .server-menu-item {
   background: var(--surface); border: 1px solid var(--border);
@@ -1859,7 +1824,7 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
   .hc-cards .hc-card:nth-child(n+3) { display: none; }
 }
 
-/* 首页沉浸：顶栏只留服务器/搜索/主题/设置/窗控，导航交给左图标栏 */
+/* 首页沉浸：顶栏只留服务器/搜索/设置/窗控，导航交给左图标栏 */
 .shell.home-immersive .top-logo, .shell.home-immersive .topnav-pills { display: none; }
 .shell.home-immersive .topbar { justify-content: flex-start; }
 .shell.home-immersive .topbar-right { margin-left: auto; }
@@ -1904,9 +1869,7 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
 }
 .lib-server { display: block; font-size: 11px; font-weight: 400; opacity: .75; margin-top: 2px; }
 
-/* ---------- 0.5.10 浅色主题首页真正生效 ----------
-   此前 hero/顶栏/图标栏恒深色，白色模式首页没变化。浅色下改冷灰
-   scrim + 墨字，backdrop 图仍透出但整体是浅色版面。 */
+/* ---------- 首页浅色版面：冷灰 scrim + 墨字，backdrop 图透出 ---------- */
 :root[data-theme="light"] .shell.home-immersive { background: var(--bg); }
 :root[data-theme="light"] .shell.home-immersive .topbar {
   background: linear-gradient(180deg, rgba(238,241,245,.88), transparent);
@@ -2005,9 +1968,6 @@ html.motion-js .reveal.in { opacity: 1; transform: none; }
 .poster-card:hover .poster, .poster-card:focus-visible .poster {
   transform: translateY(-5px);
   box-shadow: 0 16px 34px rgba(17,24,39,.28), 0 3px 10px rgba(17,24,39,.16);
-}
-[data-theme="dark"] .poster-card:hover .poster {
-  box-shadow: 0 16px 34px rgba(0,0,0,.55), 0 3px 10px rgba(0,0,0,.4);
 }
 .poster img {
   transform: scale(1.045);
