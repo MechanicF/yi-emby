@@ -401,22 +401,16 @@ onMounted(() => { resetAccent(); load() })
 
       <section id="set-subtitle" class="setting-block glass">
         <h3>字幕样式</h3>
-        <p>主字幕样式下次播放生效；副字幕跟随主字幕渲染（mpv 无独立副字幕样式），其设置保留预览。</p>
+        <p>字幕样式下次播放生效（主/副字幕共用同一套样式）。</p>
         <div class="setting-row">
           <div class="sr-info"><b>主字幕</b><small>样式 / 字体 / 颜色</small></div>
           <UiSelect v-model="form.sub_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="主字幕样式" />
           <UiInput v-model="form.sub_font" class="max-w-72" aria-label="主字幕字体" />
           <input v-model="form.sub_color" type="color" class="set-color" aria-label="主字幕颜色" />
         </div>
-        <div class="setting-row">
-          <div class="sr-info"><b>副字幕</b><small>样式 / 字体 / 颜色（预览）</small></div>
-          <UiSelect v-model="form.sub2_style" :options="[{value:'default',label:'默认'},{value:'outline',label:'描边阴影'},{value:'box',label:'背景框'}]" aria-label="副字幕样式" />
-          <UiInput v-model="form.sub2_font" class="max-w-72" aria-label="副字幕字体" />
-          <input v-model="form.sub2_color" type="color" class="set-color" aria-label="副字幕颜色" />
-        </div>
         <div class="style-preview sub-preview" aria-hidden="true">
           <span :style="subPreviewStyle(1)">主字幕预览：这是一句台词</span>
-          <span :style="subPreviewStyle(2)">Secondary subtitle preview</span>
+          <span :style="subPreviewStyle(1)">Secondary subtitle preview</span>
         </div>
       </section>
 
