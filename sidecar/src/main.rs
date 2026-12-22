@@ -140,6 +140,14 @@ fn env_dir(key: &str, fallback: PathBuf) -> PathBuf {
 }
 
 fn main() {
+    // 0.6.1：sidecar 必须 PerMonitorV2 DPI 感知，否则 GetClientRect/SetWindowPos
+    // 被系统虚拟化（真机日志 client=1536 而物理宽 1920），mpv rect 全错位。
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "user32")]
+        extern "system" { fn SetProcessDpiAwarenessContext(ctx: isize) -> i32; }
+        SetProcessDpiAwarenessContext(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    }
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| appdata.clone());
     let config_dir = env_dir("YIEMBY_CONFIG_DIR", appdata.join("lol.1e.nepemby"));
