@@ -11,6 +11,8 @@
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey)
 ![release](https://img.shields.io/github/v/release/MechanicF/yi-emby)
 
+**官网：[emby.1e.lol](https://emby.1e.lol)** · [下载最新版](https://github.com/MechanicF/yi-emby/releases/latest)
+
 ## 截图
 
 | 首页 | 详情页（其他服务器版本） |
