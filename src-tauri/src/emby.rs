@@ -333,6 +333,11 @@ pub struct OtherVersionDto {
     pub episode_number: Option<i64>,
     pub resume_ticks: i64,
     pub progress_pct: Option<f64>,
+    /// 该版本（剧集为当前集）是否已看完（0.6.17 切服同步用）
+    pub played: bool,
+    /// 切服进度同步的目标条目：剧集为当前季集那一集的 id，
+    /// 电影/单集即 item_id；剧集找不到当前集时为 None（不乱写到剧集上）
+    pub sync_item_id: Option<String>,
     /// 该版本媒体源概要（分辨率/HDR/编码/码率/体积/音轨字幕数都在里面）
     pub sources: Vec<MediaSourceDto>,
     /// 媒体源详情拉取失败（条目仍在，点进去看）
@@ -858,6 +863,135 @@ fn year_compatible(a: Option<i64>, b: Option<i64>) -> bool {
 
 /// 候选与身份的匹配方式：TMDB 精确优先，其次标题+年份+类型。
 /// 剧集身份对 Series 候选、单集身份对 Episode 候选（季集必须对上）。
+/// 一条目的观看状态（切服同步的输入；ticks 为 Emby 100ns 单位）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchState {
+    pub position_ticks: i64,
+    pub played: bool,
+    pub runtime_ticks: Option<i64>,
+    pub last_played_date: Option<String>,
+}
+
+pub fn watch_state_from_raw(v: &Value) -> WatchState {
+    let user_data = get_ci(v, "UserData").cloned().unwrap_or(Value::Null);
+    WatchState {
+        position_ticks: i(&user_data, "PlaybackPositionTicks").unwrap_or(0).max(0),
+        played: b(&user_data, "Played"),
+        runtime_ticks: i(v, "RunTimeTicks").filter(|t| *t > 0),
+        last_played_date: s(&user_data, "LastPlayedDate"),
+    }
+}
+
+/// 切服同步决策（0.6.17 纯函数，单测锁定）。策略「只进不退」：
+/// - 目标服最近播放时间比当前服新：视为目标服已有更新的观看活动
+///   （哪怕位置更靠前，可能是主动重看），整份保留不覆盖；
+/// - 目标已看完、当前没看完：保留目标，不取消已看、不写进度；
+/// - 当前已看完、目标没看完：同步已看标记（位置清零，除非当前
+///   正在重看且位置比目标靠后，则连重看位置一起带过去）；
+/// - 都没看完：仅当当前进度比目标靠后超过 5 秒才写，防抖动回退；
+/// - 两服片长不同（不同版本）时位置按片长比例换算，未看完时
+///   封顶目标片长 95%，避免写出 99% 被服务器自动标已看。
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncDecision {
+    /// 写入目标：(position_ticks, played, played_pct)
+    Write(i64, bool, Option<f64>),
+    /// 目标状态更新/更靠后，保留不动
+    KeepTarget,
+    /// 当前没有可同步的进度/标记
+    Nothing,
+}
+
+/// ISO8601 -> epoch 秒（够用版：YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]）。
+/// 切服同步比较 LastPlayedDate 用，不引日期库。
+pub fn parse_iso_epoch(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') {
+        return None;
+    }
+    let num = |a: usize, n: usize| s.get(a..a + n)?.parse::<i64>().ok();
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // days from civil（Howard Hinnant 算法）
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let mut epoch = days * 86400 + h * 3600 + mi * 60 + sec;
+    // 时区偏移：尾部 Z 或 ±HH:MM / ±HHMM
+    let rest = &s[19..];
+    if let Some(pos) = rest.rfind(['+', '-']) {
+        let off = &rest[pos..];
+        let digits: String = off.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 3 {
+            let oh: i64 = digits[..digits.len() - 2].parse().ok()?;
+            let om: i64 = digits[digits.len() - 2..].parse().ok()?;
+            let delta = oh * 3600 + om * 60;
+            epoch += if off.starts_with('+') { -delta } else { delta };
+        }
+    }
+    Some(epoch)
+}
+
+pub fn decide_sync(src: &WatchState, tgt: &WatchState) -> SyncDecision {
+    if let (Some(sd), Some(td)) = (&src.last_played_date, &tgt.last_played_date) {
+        // 解析成 epoch 秒再比（DS P3）：两服格式可能差小数位/时区写法，
+        // 字典序会误判；解析失败才退回字典序
+        let newer = match (parse_iso_epoch(td), parse_iso_epoch(sd)) {
+            (Some(t), Some(s)) => t > s,
+            _ => td > sd,
+        };
+        if newer {
+            return SyncDecision::KeepTarget;
+        }
+    }
+    if tgt.played && !src.played {
+        return SyncDecision::KeepTarget;
+    }
+    // 位置换算到目标片长口径
+    let scaled = match (src.runtime_ticks, tgt.runtime_ticks) {
+        (Some(sr), Some(tr)) if sr > 0 && tr > 0 && (sr - tr).abs() * 50 > sr => {
+            (src.position_ticks as f64 * tr as f64 / sr as f64) as i64
+        }
+        _ => src.position_ticks,
+    };
+    if src.played && !tgt.played {
+        if scaled > tgt.position_ticks + 50_000_000 {
+            // 重看位置封顶目标片长（DS P2）：片长差异大时 scaled 可能
+            // 超过目标 RunTimeTicks，写出非法位置/pct>100 被服务器拒
+            let capped = match tgt.runtime_ticks {
+                Some(tr) => scaled.min(tr),
+                None => scaled,
+            };
+            let pct = tgt.runtime_ticks.map(|tr| capped as f64 / tr as f64 * 100.0);
+            return SyncDecision::Write(capped, true, pct);
+        }
+        return SyncDecision::Write(0, true, Some(100.0));
+    }
+    if src.played && tgt.played {
+        return SyncDecision::Nothing;
+    }
+    if scaled <= 0 {
+        return SyncDecision::Nothing;
+    }
+    if scaled <= tgt.position_ticks + 50_000_000 {
+        return SyncDecision::KeepTarget;
+    }
+    let capped = match tgt.runtime_ticks {
+        Some(tr) => scaled.min((tr as f64 * 0.95) as i64),
+        None => scaled,
+    };
+    let pct = tgt
+        .runtime_ticks
+        .map(|tr| capped as f64 / tr as f64 * 100.0);
+    SyncDecision::Write(capped, false, pct)
+}
+
 pub fn version_match_kind(id: &VersionIdentity, cand: &ItemDto) -> Option<&'static str> {
     let tmdb_hit = id.tmdb_id.is_some() && id.tmdb_id == cand.tmdb_id;
     match id.item_type.as_str() {
@@ -1869,6 +2003,55 @@ impl EmbyClient {
         }
     }
 
+    /// 条目观看状态（0.6.17 切服进度同步）：新鲜拉取，不用列表缓存值。
+    pub fn watch_state(&self, item_id: &str) -> Result<WatchState, String> {
+        let raw = self.item_raw_with_policy(
+            item_id,
+            "UserData",
+            "获取观看进度",
+            POLICY_OPTIONAL,
+        )?;
+        Ok(watch_state_from_raw(&raw))
+    }
+
+    /// 写观看状态：POST /Users/{uid}/Items/{itemId}/UserData（Emby
+    /// 官方接口，body 为部分更新，只写给的字段）。个别服务器不认
+    /// UserData 接口时，若要标已看退一步走 PlayedItems 标记接口，
+    /// 进度写不进也至少已看标记同步过去。
+    pub fn write_watch_state(
+        &self,
+        item_id: &str,
+        position_ticks: i64,
+        played: bool,
+        played_pct: Option<f64>,
+    ) -> Result<(), String> {
+        let path = format!(
+            "/Users/{}/Items/{}/UserData",
+            self.user_id,
+            url_encode(item_id)
+        );
+        let mut body = json!({
+            "PlaybackPositionTicks": position_ticks.max(0),
+            "Played": played,
+        });
+        if let Some(pct) = played_pct {
+            body["PlayedPercentage"] = json!(pct.clamp(0.0, 100.0));
+        }
+        match self.post_json_policy(&path, &body, "同步观看进度", POLICY_OPTIONAL) {
+            Ok(_) => Ok(()),
+            Err(e) if played => {
+                util::log(&format!("[sync] UserData 写入失败，退走已看标记接口: {e}"));
+                let mark = format!(
+                    "/Users/{}/PlayedItems/{}",
+                    self.user_id,
+                    url_encode(item_id)
+                );
+                self.request_no_body("POST", &mark, "同步已看标记")
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// 移除继续观看记录：DELETE PlayedItems 清除播放位置/已播标记。
     pub fn remove_resume(&self, item_id: &str) -> Result<(), String> {
         let path = format!(
@@ -2178,6 +2361,11 @@ impl EmbyClient {
                 ("Series", Some(ep)) => (ep, ep.resume_ticks, ep.progress_pct),
                 _ => (cand, cand.resume_ticks, cand.progress_pct),
             };
+            let sync_item_id = if id.item_type == "Series" {
+                ep_match.map(|ep| ep.id.clone())
+            } else {
+                Some(cand.id.clone())
+            };
             let (sources, source_error) = if id.item_type == "Series" && ep_match.is_none() {
                 (Vec::new(), false)
             } else {
@@ -2208,6 +2396,8 @@ impl EmbyClient {
                 episode_number: id.episode_number,
                 resume_ticks,
                 progress_pct,
+                played: src_item.played,
+                sync_item_id,
                 sources,
                 source_error,
             });
@@ -2236,6 +2426,8 @@ impl EmbyClient {
                     episode_number: id.episode_number,
                     resume_ticks: ep.resume_ticks,
                     progress_pct: ep.progress_pct,
+                    played: ep.played,
+                    sync_item_id: Some(ep.id.clone()),
                     sources,
                     source_error,
                 });
@@ -3398,5 +3590,77 @@ mod tests {
         assert_eq!(strip_null_suffix("_null"), None);
         assert_eq!(strip_null_suffix("a_null_null"), Some("a_null"));
         assert_eq!(strip_null_suffix(""), None);
+    }
+
+    #[test]
+    fn decide_sync_only_forward() {
+        let sec = 10_000_000i64;
+        let ws = |pos: i64, played: bool, runtime: Option<i64>, date: Option<&str>| WatchState {
+            position_ticks: pos * sec,
+            played,
+            runtime_ticks: runtime.map(|r| r * sec),
+            last_played_date: date.map(|d| d.to_string()),
+        };
+        // 当前靠后 -> 写
+        assert!(matches!(
+            decide_sync(&ws(600, false, Some(1200), None), &ws(100, false, Some(1200), None)),
+            SyncDecision::Write(6_000_000_000, false, Some(p)) if (p - 50.0).abs() < 0.01
+        ));
+        // 目标靠后 -> 不回退
+        assert_eq!(
+            decide_sync(&ws(100, false, Some(1200), None), &ws(600, false, Some(1200), None)),
+            SyncDecision::KeepTarget
+        );
+        // 目标最近播放更新（主动重看位置靠前）-> 保留
+        assert_eq!(
+            decide_sync(
+                &ws(600, false, Some(1200), Some("2026-12-20T10:00:00Z")),
+                &ws(60, false, Some(1200), Some("2026-12-23T10:00:00Z"))
+            ),
+            SyncDecision::KeepTarget
+        );
+        // 目标已看完、当前没看完 -> 不取消已看
+        assert_eq!(
+            decide_sync(&ws(600, false, Some(1200), None), &ws(0, true, Some(1200), None)),
+            SyncDecision::KeepTarget
+        );
+        // 当前已看完 -> 同步已看标记
+        assert_eq!(
+            decide_sync(&ws(0, true, Some(1200), None), &ws(100, false, Some(1200), None)),
+            SyncDecision::Write(0, true, Some(100.0))
+        );
+        // 都已看完 / 当前无进度 -> 无事
+        assert_eq!(
+            decide_sync(&ws(0, true, None, None), &ws(0, true, None, None)),
+            SyncDecision::Nothing
+        );
+        assert_eq!(
+            decide_sync(&ws(0, false, None, None), &ws(0, false, None, None)),
+            SyncDecision::Nothing
+        );
+        // 片长不同按比例换算：源 1200s 看到 600，目标 600s -> 写 300s
+        assert!(matches!(
+            decide_sync(&ws(600, false, Some(1200), None), &ws(0, false, Some(600), None)),
+            SyncDecision::Write(3_000_000_000, false, _)
+        ));
+        // 未看完封顶 95%
+        assert!(matches!(
+            decide_sync(&ws(1190, false, Some(1200), None), &ws(0, false, Some(1200), None)),
+            SyncDecision::Write(11_400_000_000, false, _)
+        ));
+        // 已看+重看位置超目标片长 -> 封顶
+        assert!(matches!(
+            decide_sync(&ws(1100, true, None, None), &ws(0, false, Some(600), None)),
+            SyncDecision::Write(6_000_000_000, true, Some(p)) if p <= 100.0
+        ));
+        // ISO 日期解析：时区/小数位不同也能比
+        assert_eq!(parse_iso_epoch("2026-12-23T10:00:00Z"), parse_iso_epoch("2026-12-23T18:00:00.0000000+08:00"));
+        assert!(parse_iso_epoch("2026-12-23T10:00:01Z") > parse_iso_epoch("2026-12-23T10:00:00Z"));
+        assert_eq!(parse_iso_epoch("garbage"), None);
+        // 5 秒内抖动不写
+        assert_eq!(
+            decide_sync(&ws(103, false, Some(1200), None), &ws(100, false, Some(1200), None)),
+            SyncDecision::KeepTarget
+        );
     }
 }

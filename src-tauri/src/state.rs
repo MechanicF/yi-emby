@@ -192,6 +192,15 @@ pub struct PlayerShared {
     /// 把 yiemby-danmu 外挂轨设为 secondary-sid；关弹幕置 false 并摘轨。
     pub danmu_wanted: bool,
     pub danmu_track_id: Option<i64>,
+    /// 用户选的副字幕轨（-1=关，0.6.17）：mpv secondary-sid 只有一个
+    /// 槽位，弹幕与双字幕副轨共用。弹幕开着时它占槽，副字幕选择先
+    /// 记在这里不下发，关弹幕时自动恢复——不再谁后下发谁赢互相冲掉。
+    pub desired_secondary: i64,
+    /// 弹幕/副字幕仲裁串行锁（DS P2）：player_cmd 每命令一线程，
+    /// 快速开关弹幕时 danmu_ass/danmu_clear/secondary 选择对
+    /// secondary-sid 的写必须串行，否则最终显示轨与状态不一致。
+    /// 注意：只在不持有 player 锁时获取，避免锁序死锁。
+    pub danmu_lock: std::sync::Arc<std::sync::Mutex<()>>,
     /// 播放状态机（0.6.6 Batch1 单一事实源）：state 快照的
     /// phase/pos/paused/buffering/loaded 等字段由此同步
     pub machine: PlayMachine,
@@ -237,6 +246,8 @@ impl Default for PlayerShared {
             stream_candidate_index: 0,
             danmu_wanted: false,
             danmu_track_id: None,
+            desired_secondary: -1,
+            danmu_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             stream_start_sec: 0.0,
             last_http_error: None,
             machine: PlayMachine::default(),

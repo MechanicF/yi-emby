@@ -399,6 +399,9 @@ function setSubtitle(index) {
 function setSecondary(index) {
   curSecondary.value = index; chosenSecondary.value = index
   cmd('secondary_subtitle_track', index); pokeUi()
+  // 弹幕与副字幕共用 mpv 副字幕槽位（0.6.17 仲裁）：弹幕开着时副
+  // 字幕选择先记下、暂不显示，关弹幕自动恢复，明示不让用户猜。
+  if (danmuOn.value && index >= 0) toast('弹幕开启时副字幕暂不显示，关弹幕后自动恢复')
 }
 function setAnime4k(v) {
   anime4kState.value = v; cmd('anime4k', v); openMenu.value = null
@@ -682,6 +685,9 @@ function buildDanmaku() {
       } else {
         const ass = buildDanmuAss(danmuList, s)
         assCache = { key, ass }
+        // 密度治理后保留条数进日志，真机糊屏/太稀都能对账（0.6.17）
+        const kept = (ass.match(/^Dialogue:/gm) || []).length
+        api.playerCmd('ui_log', `danmu ASS 生成 保留 ${kept}/${danmuList.length} 条`).catch(() => {})
         cmd('danmu_ass', ass)
       }
     }

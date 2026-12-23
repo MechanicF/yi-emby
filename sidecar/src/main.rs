@@ -108,6 +108,7 @@ fn dispatch(st: &AppState, cmd: &str, args: &Value) -> Result<Value, String> {
         "clear_cache" => ok!(block_on(commands::clear_cache(state, s(args, "kind", "kind")))?),
         "get_detail" => ok!(block_on(commands::get_detail(state, s(args, "itemId", "item_id")))?),
         "get_other_versions" => ok!(block_on(commands::get_other_versions(state, s(args, "name", "name"), so(args, "seriesName", "series_name"), s(args, "itemType", "item_type"), io(args, "year", "year"), io(args, "tmdbId", "tmdb_id"), io(args, "seasonNumber", "season_number"), io(args, "episodeNumber", "episode_number"), so(args, "currentServerId", "current_server_id")))?),
+        "sync_version_progress" => ok!(block_on(commands::sync_version_progress(state, s(args, "fromServerId", "from_server_id"), s(args, "fromItemId", "from_item_id"), s(args, "toServerId", "to_server_id"), s(args, "toItemId", "to_item_id")))?),
         "get_seasons" => ok!(block_on(commands::get_seasons(state, s(args, "seriesId", "series_id")))?),
         "get_episodes" => ok!(block_on(commands::get_episodes(state, s(args, "seriesId", "series_id"), s(args, "seasonId", "season_id")))?),
         "set_favorite" => ok!(block_on(commands::set_favorite(state, s(args, "itemId", "item_id"), b(args, "favorite", "favorite")))?),

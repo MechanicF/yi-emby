@@ -546,12 +546,16 @@ export const mock = {
         item_id: item.id, name: item.name, type: item.type, year: item.year,
         match_kind: tmdb_id && item.tmdb_id === tmdb_id ? 'tmdb' : 'title',
         season_number: season_number ?? null, episode_number: episode_number ?? null,
-        resume_ticks: Math.round(1800 * 10_000_000), progress_pct: 42,
+        resume_ticks: Math.round(1800 * 10_000_000), progress_pct: 42, played: false, sync_item_id: item.id,
         sources: mediaSources(srcItem).slice(0, 1).map((s) => ({ ...s, id: 'ms-other', width: 1920, height: 1080, hdr: null, size_bytes: Math.round(8.4 * 1024 ** 3), bitrate: 16_000_000 })),
         source_error: false,
       }],
       failed: [],
     }
+  },
+  async sync_version_progress() {
+    await delay(300)
+    return { status: 'synced', message: '播放进度已同步' }
   },
   async get_seasons({ series_id }) {
     await delay()

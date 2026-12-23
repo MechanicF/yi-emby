@@ -86,6 +86,10 @@ export const api = {
   getDetail: (itemId) => call('get_detail', { itemId }, { item_id: itemId }),
   // 其他服务器版本（0.6.10）：跨已添加服务器找同一资源，异步不阻塞详情
   otherVersions: (identity) => call('get_other_versions', identity, identity),
+  // 切服版本同步进度/已看标记（0.6.17）：失败回 status 不抛错，不阻塞切换
+  syncVersionProgress: ({ fromServerId, fromItemId, toServerId, toItemId }) =>
+    call('sync_version_progress', { fromServerId, fromItemId, toServerId, toItemId },
+      { from_server_id: fromServerId, from_item_id: fromItemId, to_server_id: toServerId, to_item_id: toItemId }),
   getSeasons: (seriesId) => call('get_seasons', { seriesId }, { series_id: seriesId }),
   getEpisodes: (seriesId, seasonId) =>
     call('get_episodes', { seriesId, seasonId }, { series_id: seriesId, season_id: seasonId }),

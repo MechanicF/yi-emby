@@ -923,6 +923,128 @@ pub async fn get_other_versions(
     .await
 }
 
+#[derive(Serialize)]
+pub struct SyncProgressDto {
+    /// "synced" 已写入 | "kept_target" 目标更新/更靠后保留 |
+    /// "nothing" 无可同步 | "failed" 同步失败（不阻塞切换）
+    pub status: String,
+    pub message: String,
+}
+
+/// 切服版本同步播放进度/已观看标记（0.6.17）：详情页点「其他服务器
+/// 版本」切换前调用。双服都新鲜拉 UserData 再按 decide_sync「只进
+/// 不退」决策写入目标服；任何失败只回 failed 状态，前端照常切换。
+#[tauri::command]
+pub async fn sync_version_progress(
+    state: State<'_, AppState>,
+    from_server_id: String,
+    from_item_id: String,
+    to_server_id: String,
+    to_item_id: String,
+) -> Result<SyncProgressDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let find = |id: &str| {
+            st.config
+                .lock()
+                .unwrap()
+                .servers
+                .iter()
+                .find(|sv| sv.id == id)
+                .cloned()
+        };
+        let (Some(from_sv), Some(to_sv)) = (find(&from_server_id), find(&to_server_id)) else {
+            return Ok(SyncProgressDto {
+                status: "failed".into(),
+                message: "进度同步失败，不影响切换".into(),
+            });
+        };
+        if from_item_id.trim().is_empty() || to_item_id.trim().is_empty() {
+            return Ok(SyncProgressDto {
+                status: "nothing".into(),
+                message: String::new(),
+            });
+        }
+        if from_server_id == to_server_id {
+            return Ok(SyncProgressDto {
+                status: "nothing".into(),
+                message: String::new(),
+            });
+        }
+        let device_id = st.device_id();
+        let from_client = EmbyClient::from_server(&from_sv, &device_id);
+        let to_client = EmbyClient::from_server(&to_sv, &device_id);
+        // 双服并行拉取：慢服时切换等待封顶单服超时（5s），不串行叠加
+        let (src_r, tgt_r) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| from_client.watch_state(&from_item_id));
+            let b = scope.spawn(|| to_client.watch_state(&to_item_id));
+            (
+                a.join().unwrap_or_else(|_| Err("拉取线程异常".into())),
+                b.join().unwrap_or_else(|_| Err("拉取线程异常".into())),
+            )
+        });
+        let src = match src_r {
+            Ok(v) => v,
+            Err(e) => {
+                util::log(&format!("[sync] 当前服进度拉取失败，跳过同步: {e}"));
+                return Ok(SyncProgressDto {
+                    status: "failed".into(),
+                    message: "进度同步失败，不影响切换".into(),
+                });
+            }
+        };
+        let tgt = match tgt_r {
+            Ok(v) => v,
+            Err(e) => {
+                util::log(&format!("[sync] 目标服进度拉取失败，跳过同步: {e}"));
+                return Ok(SyncProgressDto {
+                    status: "failed".into(),
+                    message: "进度同步失败，不影响切换".into(),
+                });
+            }
+        };
+        match emby::decide_sync(&src, &tgt) {
+            emby::SyncDecision::Write(pos, played, pct) => {
+                match to_client.write_watch_state(&to_item_id, pos, played, pct) {
+                    Ok(()) => {
+                        util::log(&format!(
+                            "[sync] 已同步到目标服 pos={}s played={played}",
+                            pos / 10_000_000
+                        ));
+                        Ok(SyncProgressDto {
+                            status: "synced".into(),
+                            message: if played {
+                                "已观看标记已同步".into()
+                            } else {
+                                "播放进度已同步".into()
+                            },
+                        })
+                    }
+                    Err(e) => {
+                        util::log(&format!("[sync] 目标服写入失败: {e}"));
+                        Ok(SyncProgressDto {
+                            status: "failed".into(),
+                            message: "进度同步失败，不影响切换".into(),
+                        })
+                    }
+                }
+            }
+            emby::SyncDecision::KeepTarget => {
+                util::log("[sync] 目标服进度更新/更靠后，保留不回退");
+                Ok(SyncProgressDto {
+                    status: "kept_target".into(),
+                    message: "该服进度更新，已保留".into(),
+                })
+            }
+            emby::SyncDecision::Nothing => Ok(SyncProgressDto {
+                status: "nothing".into(),
+                message: String::new(),
+            }),
+        }
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn get_seasons(
     state: State<'_, AppState>,
@@ -1028,6 +1150,14 @@ pub async fn play(
     blocking(move || {
         // 换集/重播：先停掉旧播放（上报 Stopped + DuckLog stop）
         mpv::stop_current(&st, Some(&app));
+        // 新媒体重置弹幕仲裁状态（DS P2）：旧集的副字幕选择/弹幕轨
+        // 不带到新集，前端 applyTrackChoices 会下发本集的选择
+        {
+            let mut p = st.player.lock().unwrap();
+            p.desired_secondary = -1;
+            p.danmu_wanted = false;
+            p.danmu_track_id = None;
+        }
 
         let server = st.active_server()?;
         let client = EmbyClient::from_server(&server, &st.device_id());
@@ -1372,16 +1502,33 @@ pub async fn player_cmd(
                 }
             }
             "secondary_subtitle_track" => {
-                // 双字幕副轨：mpv secondary-sid，-1 关
+                let _danmu_lock = st.player.lock().unwrap().danmu_lock.clone();
+                let _danmu_guard = _danmu_lock.lock().unwrap();
+                // 双字幕副轨：mpv secondary-sid，-1 关。0.6.17 仲裁：
+                // 弹幕与副字幕共用 secondary-sid 唯一槽位，弹幕开着时
+                // 选择只记 desired_secondary 不下发（否则播放开始 900ms
+                // 后的轨道重下发会把弹幕冲掉，或选副字幕把弹幕顶掉），
+                // 关弹幕时 danmu_clear 自动恢复。
                 let index = value_i64(&value)
                     .ok_or("secondary_subtitle_track 需要轨道 index（-1=关）")?;
-                if index < 0 {
+                let danmu_on = {
+                    let mut p = st.player.lock().unwrap();
+                    p.desired_secondary = index;
+                    p.danmu_wanted
+                };
+                if danmu_on {
+                    crate::util::log(&format!(
+                        "[danmu] 副字幕选择 index={index} 已记录，弹幕占用副字幕槽位，关弹幕后恢复"
+                    ));
+                } else if index < 0 {
                     mpv::set_property(&st, "secondary-sid", json!("no"))?;
                 } else {
                     mpv::set_property(&st, "secondary-sid", json!(index))?;
                 }
             }
             "danmu_ass" => {
+                let _danmu_lock = st.player.lock().unwrap().danmu_lock.clone();
+                let _danmu_guard = _danmu_lock.lock().unwrap();
                 // 弹幕 ASS 注入（0.6.2）：前端生成 ASS 全文，写临时文件
                 // sub-add 为外挂轨，track-list 认领后设 secondary-sid。
                 let ass = value.as_str().ok_or("danmu_ass 需要 ASS 文本")?;
@@ -1397,21 +1544,35 @@ pub async fn player_cmd(
                 let _ = std::fs::remove_file(st.config_dir.join("danmu.ass"));
                 // 二次保险：已运行 mpv 上也关 secondary ASS strip
                 let _ = mpv::set_property(&st, "secondary-sub-ass-override", json!("no"));
-                {
+                let old_track = {
                     let mut p = st.player.lock().unwrap();
                     p.danmu_wanted = true;
-                    p.danmu_track_id = None;
+                    p.danmu_track_id.take()
+                };
+                // 重注入（改设置/换源/开关）先摘旧轨：同名外挂轨叠加时
+                // track-list 认领会命中旧轨，改了字号/速度也不生效。
+                if let Some(id) = old_track {
+                    let _ = mpv::send_command(&st, json!(["sub-remove", id]));
                 }
                 mpv::send_command(&st, json!(["sub-add", path.to_string_lossy(), "auto", "yiemby-danmu"]))?;
                 crate::util::log(&format!("[danmu] ASS 已注入 {} 字节", ass.len()));
             }
             "danmu_clear" => {
-                let track_id = {
+                let _danmu_lock = st.player.lock().unwrap().danmu_lock.clone();
+                let _danmu_guard = _danmu_lock.lock().unwrap();
+                let (track_id, desired) = {
                     let mut p = st.player.lock().unwrap();
                     p.danmu_wanted = false;
-                    p.danmu_track_id.take()
+                    (p.danmu_track_id.take(), p.desired_secondary)
                 };
-                let _ = mpv::set_property(&st, "secondary-sid", json!("no"));
+                // 关弹幕恢复用户选的副字幕（0.6.17 仲裁的另一半）：
+                // 先把槽位还给副字幕再摘弹幕轨，避免闪断/摘掉正在用的轨。
+                if desired < 0 {
+                    let _ = mpv::set_property(&st, "secondary-sid", json!("no"));
+                } else {
+                    let _ = mpv::set_property(&st, "secondary-sid", json!(desired));
+                    crate::util::log(&format!("[danmu] 已关弹幕，恢复副字幕 index={desired}"));
+                }
                 if let Some(id) = track_id {
                     let _ = mpv::send_command(&st, json!(["sub-remove", id]));
                 }

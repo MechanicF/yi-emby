@@ -453,6 +453,19 @@ async function switchVersion(v) {
   switchingVersionId.value = v.server_id + ':' + v.item_id
   try {
     const fromServerId = activeServer()?.id || props.serverId || ''
+    // 切服同步进度/已看标记（0.6.17）：剧集同步当前集、电影/单集同步
+    // 本条目；目标服进度更新/更靠后时后端保留不回退。同步失败不阻塞
+    // 切换，结果并入切换提示。sync_item_id 为空（目标服缺当前集）不乱写。
+    let syncNote = ''
+    const fromItemId = detail.value?.type === 'Series' ? mainTarget.value?.id : detail.value?.id
+    if (fromItemId && v.sync_item_id && typeof api.syncVersionProgress === 'function') {
+      try {
+        const r = await api.syncVersionProgress({
+          fromServerId, fromItemId, toServerId: v.server_id, toItemId: v.sync_item_id,
+        })
+        if (r?.message) syncNote = `，${r.message}`
+      } catch { syncNote = '，进度同步失败，不影响观看' }
+    }
     await api.setActiveServer(v.server_id)
     store.markActiveServer(v.server_id)
     store.invalidateServerScoped()
@@ -460,7 +473,7 @@ async function switchVersion(v) {
       name: 'detail',
       params: { itemId: props.itemId, serverId: fromServerId },
     })
-    toast(`已切换到 ${v.server_name} 的版本`)
+    toast(`已切换到 ${v.server_name} 的版本${syncNote}`)
     navigate('detail', { itemId: v.item_id, serverId: v.server_id }, { replace: true })
   } catch (e) {
     toast(e.message || '切换版本失败', 'error')

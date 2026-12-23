@@ -211,6 +211,7 @@ pub fn run() {
             commands::clear_cache,
             commands::get_detail,
             commands::get_other_versions,
+            commands::sync_version_progress,
             commands::get_seasons,
             commands::get_episodes,
             commands::set_favorite,
