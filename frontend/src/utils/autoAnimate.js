@@ -4,11 +4,14 @@
 // reduced-motion 全关（系统偏好 + 设置开关双门），时长 220ms 感知区间。
 import autoAnimate from '@formkit/auto-animate'
 import { watch } from 'vue'
-import { store } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { pinia } from '../stores/pinia.js'
+// 模块级不能直接 useAppStore()（import 求值时 pinia 尚未挂载），懒取
+const store = () => useAppStore(pinia)
 import { prefersReducedMotion } from './color.js'
 
 const enabled = () =>
-  store.settings?.list_animation !== false && !prefersReducedMotion()
+  store().settings?.list_animation !== false && !prefersReducedMotion()
 
 export const vListAnimate = {
   mounted(el) {
@@ -17,7 +20,7 @@ export const vListAnimate = {
     if (!enabled()) controller.disable()
     // 设置后到/开关切换时即时启停，不等列表重渲染
     el.__listAnimateStop = watch(
-      () => store.settings?.list_animation,
+      () => store().settings?.list_animation,
       () => { if (enabled()) controller.enable(); else controller.disable() },
     )
     const mq = window.matchMedia?.('(prefers-reduced-motion: reduce)')

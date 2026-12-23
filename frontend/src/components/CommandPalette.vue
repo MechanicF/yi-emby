@@ -9,7 +9,11 @@ import {
   CommandRoot, CommandInput, CommandList, CommandItem, CommandGroup, CommandEmpty,
 } from 'cmdk-vue'
 import { Search, Home, LayoutGrid, Heart, History, Server, Settings, Check } from '@lucide/vue'
-import { store, navigate, toast, serverDisplayName } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
 import { api } from '../api/client.js'
 
 const open = ref(false)
@@ -40,8 +44,7 @@ async function switchServer(srv) {
     await api.setActiveServer(srv.id)
     store.servers = await api.listServers()
     store.serversLoaded = true
-    store.views = []; store.resumeCount = null; store.favoritesCount = null
-    store.homeEpoch++; store.history = []
+    store.invalidateServerScoped({ bumpEpoch: true, clearHistory: true })
     toast(`已切换到「${serverDisplayName(srv)}」`)
     navigate('home', {}, { replace: true })
   } catch (e) { toast(e.message, 'error') }

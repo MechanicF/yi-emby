@@ -2,7 +2,10 @@
 import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, onMounted } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, toast } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+const store = useAppStore()
+const navigate = store.navigate
 import { resetAccent } from '../utils/color.js'
 import PosterCard from '../components/PosterCard.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'

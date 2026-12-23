@@ -1,7 +1,13 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, goBack, toast, activeServer, serverDisplayName } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
+const goBack = store.goBack
+const activeServer = () => store.activeServer
 import { applyAccentFromImage } from '../utils/color.js'
 import {
   fmtRuntime, fmtClock, ticksToSec, episodeShort, epTitle,
@@ -207,10 +213,8 @@ async function load() {
   if (props.serverId && activeServer()?.id !== props.serverId) {
     try {
       await api.setActiveServer(props.serverId)
-      store.servers = store.servers.map((s) => ({ ...s, active: s.id === props.serverId }))
-      store.views = []
-      store.resumeCount = null
-      store.favoritesCount = null
+      store.markActiveServer(props.serverId)
+      store.invalidateServerScoped()
     } catch (e) {
       error.value = e.message || '切换服务器失败'
       loading.value = false
@@ -450,10 +454,8 @@ async function switchVersion(v) {
   try {
     const fromServerId = activeServer()?.id || props.serverId || ''
     await api.setActiveServer(v.server_id)
-    store.servers = store.servers.map((s) => ({ ...s, active: s.id === v.server_id }))
-    store.views = []
-    store.resumeCount = null
-    store.favoritesCount = null
+    store.markActiveServer(v.server_id)
+    store.invalidateServerScoped()
     store.history.push({
       name: 'detail',
       params: { itemId: props.itemId, serverId: fromServerId },

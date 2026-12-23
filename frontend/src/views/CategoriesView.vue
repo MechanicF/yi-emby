@@ -3,7 +3,11 @@ import { vListAnimate } from '../utils/autoAnimate.js'
 // C 分类单独页（0.5.2 Simon 选）：分类成页卡片网格，顶栏不再横排分类。
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, activeServer, serverDisplayName } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
+const activeServer = () => store.activeServer
 import { placeholderHue } from '../utils/format.js'
 import EmptyState from '../components/EmptyState.vue'
 import FallbackImg from '../components/FallbackImg.vue'

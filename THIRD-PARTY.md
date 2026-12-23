@@ -21,3 +21,4 @@
 Danmaku matching/scoring logic was rewritten in Rust inspired by the algorithm
 flow of dd-danmaku and uosc_danmaku (both MIT); no code was copied and no
 uosc UI is bundled.
+- Pinia (https://pinia.vuejs.org) — MIT License, Vue central state store (0.6.15).

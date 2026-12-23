@@ -3,7 +3,8 @@
 // 样式变量映射到既有 token，不引入第二套配色。
 import { computed } from 'vue'
 import { Toaster } from 'vue-sonner'
-import { store } from '../../store.js'
+import { useAppStore } from '../../stores/app.js'
+const store = useAppStore()
 
 const theme = computed(() =>
   store.route?.name === 'player' ? 'dark' : 'light')

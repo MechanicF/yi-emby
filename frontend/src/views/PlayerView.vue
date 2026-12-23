@@ -1,7 +1,12 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { storeToRefs } from 'pinia'
+import { usePlaybackStore } from '../stores/playback.js'
 import { api } from '../api/client.js'
-import { goBack, toast, store } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+const store = useAppStore()
+const goBack = store.goBack
 import WindowControls from '../components/WindowControls.vue'
 import Anime4kPicker from '../components/Anime4kPicker.vue'
 import FallbackImg from '../components/FallbackImg.vue'
@@ -34,13 +39,11 @@ const queueItems = ref(
 const currentIndex = ref(props.playlistIndex ?? 0)
 const queueOpen = ref(queueItems.value.length > 1 && window.innerWidth > 1150)
 
-const title = ref(displayTitle(props.item))
-const position = ref(props.startTicks / 10_000_000)
-const duration = ref((props.item.runtime_min || 0) * 60)
-const paused = ref(false)
-const volume = ref(80)
-const speed = ref(1)
-const buffering = ref(true)
+// 播放核心状态收进 Pinia playback store（0.6.15）；队列/菜单/弹幕
+// 等页面临时状态仍留本地。storeToRefs 保持模板与逻辑写法不变。
+const playback = usePlaybackStore()
+playback.resetFor(props.item, { startTicks: props.startTicks, title: displayTitle(props.item) })
+const { title, position, duration, paused, volume, speed, buffering, phase, error } = storeToRefs(playback)
 const starting = ref(true) // start() 到 mpv file-loaded 之间
 const loadStuck = ref(false) // mpv 长时间无画面（黑屏卡死）提示
 let loadStuckTimer = null
@@ -52,12 +55,10 @@ const loaded = ref(false)
 let cmdQueue = [] // 加载期操作排队，loaded 后顺序执行（seek 只留最新）
 // 0.6.6 状态机快照：phase/seq/generation 来自 sidecar 单一事实源，
 // 前端只读快照、不再散落事件推断；旧快照（同代 seq 不增/旧代）丢弃
-const phase = ref('idle')
 let snapGen = -1
 let snapSeq = -1
 let pendingPause = null // 已发未确认的暂停意图（连点按意图取反，UI 仍等快照）
 let pendingPauseTimer = 0
-const error = ref('')
 const showUi = ref(true)
 const openMenu = ref(null) // speed | audio | subtitle | anime4k
 const anime4kState = ref(props.anime4k)
@@ -297,6 +298,7 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
   cmdQueue = []
   error.value = ''
   current.value = item
+  playback.itemId = item.id
   title.value = displayTitle(item)
   position.value = startTicks / 10_000_000
   duration.value = (item.runtime_min || 0) * 60
@@ -1069,6 +1071,7 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   unlisteners.forEach((fn) => { try { fn() } catch { /* noop */ } })
   api.stopPlayer().catch(() => {}) // Batch0：卸载必停播（幂等），杜绝残留子窗
+  playback.clear() // 清中央播放状态，下次进入不闪现上一集进度
 })
 </script>
 

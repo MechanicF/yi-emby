@@ -4,7 +4,9 @@ import {
   displayTitle, displaySubtitle, itemBadges, remainingLabel, episodeShort,
   placeholderHue,
 } from '../utils/format.js'
-import { captureShared } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+const store = useAppStore()
+const captureShared = store.captureShared
 import Badges from './Badges.vue'
 import { imageCached, rememberImage } from '../utils/imageCache.js'
 

@@ -2,7 +2,11 @@
 import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, computed, onMounted } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, toast, serverDisplayName } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
 import { resetAccent } from '../utils/color.js'
 
 const form = ref({ name: '', address: '', username: '', password: '' })
@@ -46,9 +50,7 @@ async function add() {
     }
     toast(`已添加服务器「${serverDisplayName(srv)}」`)
     if (store.servers.find((s) => s.id === srv.id)?.active) {
-      store.views = []
-      store.homeEpoch++
-      store.history = []
+      store.invalidateServerScoped({ bumpEpoch: true, clearHistory: true, clearCounts: false })
       navigate('home', {}, { replace: true })
     }
   } catch (e) {
@@ -64,12 +66,9 @@ async function activate(srv) {
   try {
     await api.setActiveServer(srv.id)
     await refresh()
-    store.views = []
-    store.resumeCount = null
-    store.favoritesCount = null
-    store.homeEpoch++ // HomeView 重挂载后只发一次 getHome
+    // HomeView 重挂载后只发一次 getHome
+    store.invalidateServerScoped({ bumpEpoch: true, clearHistory: true })
     toast(`已切换到「${serverDisplayName(srv)}」`)
-    store.history = []
     navigate('home', {}, { replace: true })
   } catch (e) {
     toast(e.message, 'error')
@@ -85,8 +84,7 @@ async function remove(srv) {
     await api.removeServer(srv.id)
     confirmRemoveId.value = null
     await refresh()
-    store.views = []
-    store.homeEpoch++
+    store.invalidateServerScoped({ bumpEpoch: true, clearCounts: false })
     toast(`已删除「${serverDisplayName(srv)}」`)
   } catch (e) {
     toast(e.message, 'error')

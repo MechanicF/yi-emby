@@ -4,7 +4,9 @@
 // mock（浏览器截图 QA）下只渲染不动作。
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { isTauri, isElectron } from '../api/client.js'
-import { store, goBack } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+const store = useAppStore()
+const goBack = store.goBack
 import { api } from '../api/client.js'
 
 const maximized = ref(false)

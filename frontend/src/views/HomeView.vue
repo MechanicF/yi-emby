@@ -1,7 +1,12 @@
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, toast, activeServer, serverDisplayName } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
+const activeServer = () => store.activeServer
 import { prefersReducedMotion } from '../utils/color.js'
 import {
   fmtRuntime, fmtClock, ticksToSec, itemBadges, anime4kLabelOf, fmtUpcoming,
@@ -127,7 +132,7 @@ const heroPlayLabel = computed(() => {
 async function ensureServer(item) {
   if (item?.server_id && activeServer()?.id !== item.server_id) {
     await api.setActiveServer(item.server_id)
-    store.servers = store.servers.map((x) => ({ ...x, active: x.id === item.server_id }))
+    store.markActiveServer(item.server_id)
   }
 }
 async function openItem(item) {

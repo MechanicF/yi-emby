@@ -2,7 +2,12 @@
 import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, computed, watch, onMounted } from 'vue'
 import { api } from '../api/client.js'
-import { navigate, toast, store, activeServer, serverDisplayName } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
+const activeServer = () => store.activeServer
 import { resetAccent } from '../utils/color.js'
 import PosterCard from '../components/PosterCard.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
@@ -67,9 +72,8 @@ async function openResult(group, item) {
   if (sid && activeServer()?.id !== sid) {
     try {
       await api.setActiveServer(sid)
-      store.servers = store.servers.map((s) => ({ ...s, active: s.id === sid }))
-      store.views = []; store.resumeCount = null; store.favoritesCount = null
-      store.homeEpoch++; store.homeCache = null
+      store.markActiveServer(sid)
+      store.invalidateServerScoped({ bumpEpoch: true, clearHomeCache: true })
       toast(`已切换到 ${serverDisplayName(group.server)}`)
     } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
   }

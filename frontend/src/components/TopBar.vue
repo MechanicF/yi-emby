@@ -1,6 +1,11 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { store, navigate, activeServer, serverDisplayName, toast } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+import { serverDisplayName } from '../utils/serverName.js'
+const store = useAppStore()
+const navigate = store.navigate
+const activeServer = () => store.activeServer
 import { api } from '../api/client.js'
 import WindowControls from './WindowControls.vue'
 import UiDropdownMenu from './ui/DropdownMenu.vue'
@@ -32,12 +37,8 @@ async function switchServer(srv) {
     await api.setActiveServer(srv.id)
     store.servers = await api.listServers()
     store.serversLoaded = true
-    store.views = []
-    store.resumeCount = null
-    store.favoritesCount = null
-    store.homeEpoch++
+    store.invalidateServerScoped({ bumpEpoch: true, clearHistory: true })
     toast(`已切换到「${serverDisplayName(srv)}」`)
-    store.history = []
     navigate('home', {}, { replace: true })
   } catch (e) {
     toast(e.message, 'error')

@@ -1,7 +1,10 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, toast } from '../store.js'
+import { useAppStore } from '../stores/app.js'
+import { toast } from '../utils/toast.js'
+const store = useAppStore()
+const navigate = store.navigate
 import { resetAccent } from '../utils/color.js'
 import Anime4kPicker from '../components/Anime4kPicker.vue'
 import UiButton from '../components/ui/Button.vue'

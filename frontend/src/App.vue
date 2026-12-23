@@ -2,7 +2,10 @@
 import { ref, computed, watch, nextTick, onMounted, defineAsyncComponent } from 'vue'
 import { useDebounceFn } from '@vueuse/core'
 import { api } from './api/client.js'
-import { store, navigate, toast } from './store.js'
+import { useAppStore } from './stores/app.js'
+import { toast } from './utils/toast.js'
+const store = useAppStore()
+const navigate = store.navigate
 import { setImageCacheMb } from './utils/imageCache.js'
 import { prefersReducedMotion } from './utils/color.js'
 import TopBar from './components/TopBar.vue'
