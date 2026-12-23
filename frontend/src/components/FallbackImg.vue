@@ -7,6 +7,7 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 const props = defineProps({
   srcs: { type: Array, default: () => [] },
   alt: { type: String, default: '' },
+  eager: { type: Boolean, default: false },
 })
 const emit = defineEmits(['fail', 'load'])
 const stage = ref(0)
@@ -19,7 +20,7 @@ const src = computed(() => {
 // DS P2：父级内联数组每次渲染新引用，按内容比较才重置，
 // 否则 stage 永远推不到下一候选、第一候选无限重试。
 watch(candidates, (next, prev) => {
-  if (JSON.stringify(next) !== JSON.stringify(prev)) { stage.value = 0; retry.value = 0 }
+  if (JSON.stringify(next) !== JSON.stringify(prev)) { clearTimeout(retryTimer); retryTimer = null; stage.value = 0; retry.value = 0 }
 })
 let retryTimer = null
 onBeforeUnmount(() => clearTimeout(retryTimer))
@@ -32,7 +33,7 @@ function onError() {
 
 <template>
   <img
-    v-if="src" decoding="async" :src="src" :alt="alt" loading="lazy"
+    v-if="src" decoding="async" :src="src" :alt="alt" :loading="eager ? 'eager' : 'lazy'" :fetchpriority="eager ? 'high' : 'auto'"
     @error="onError" @load="emit('load', $event)"
   />
 </template>

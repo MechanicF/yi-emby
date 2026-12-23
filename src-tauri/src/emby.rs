@@ -430,12 +430,12 @@ impl EmbyClient {
 
         // 海报：优先自身 Primary；剧集单集没有时退到 SeriesPrimaryImageTag
         let poster = if primary_tag.is_some() || s(v, "Type").as_deref() != Some("Episode") {
-            Some(self.image_url(item_id, "Primary", 360, primary_tag.as_deref()))
+            Some(self.image_url(item_id, "Primary", 300, primary_tag.as_deref()))
         } else if let (Some(series_id), Some(tag)) = (s(v, "SeriesId"), s(v, "SeriesPrimaryImageTag"))
         {
-            Some(self.image_url(&series_id, "Primary", 360, Some(&tag)))
+            Some(self.image_url(&series_id, "Primary", 300, Some(&tag)))
         } else {
-            Some(self.image_url(item_id, "Primary", 360, None))
+            Some(self.image_url(item_id, "Primary", 300, None))
         };
         // 背景：优先自身 Backdrop，退到 ParentBackdrop
         let backdrop = if let Some(tag) = &backdrop_tag {
@@ -452,7 +452,7 @@ impl EmbyClient {
         } else {
             None
         };
-        let logo = logo_tag.map(|tag| self.image_url(item_id, "Logo", 800, Some(&tag)));
+        let logo = logo_tag.map(|tag| self.image_url(item_id, "Logo", 640, Some(&tag)));
         ImageUrls {
             poster,
             backdrop,
@@ -542,7 +542,7 @@ impl EmbyClient {
                         .map(|tag| format!("&tag={}", url_encode(&tag)))
                         .unwrap_or_default();
                     Some(crate::imgproxy::rewrite(&format!(
-                        "{}/Items/{}/Images/Chapter/{}?maxWidth=480&quality=85{}&api_key={}",
+                        "{}/Items/{}/Images/Chapter/{}?maxWidth=360&quality=85{}&api_key={}",
                         self.base,
                         url_encode(&item_id),
                         idx,
@@ -3158,11 +3158,11 @@ mod tests {
         assert_eq!(chapters[0].start_sec, 0.0);
         assert_eq!(chapters[0].marker_type.as_deref(), Some("IntroStart"));
         let url0 = chapters[0].image_url.as_deref().unwrap();
-        assert!(url0.contains("/Items/m1/Images/Chapter/0?maxWidth=480&quality=85&tag=tag0&api_key="), "{url0}");
+        assert!(url0.contains("/Items/m1/Images/Chapter/0?maxWidth=360&quality=85&tag=tag0&api_key="), "{url0}");
         assert_eq!(chapters[1].start_sec, 754.0);
         // 无 ImageTag 也给端点：接口有图必显，真无图由前端降级胶囊
         let url1 = chapters[1].image_url.as_deref().unwrap();
-        assert!(url1.contains("/Items/m1/Images/Chapter/1?maxWidth=480&quality=85&api_key="), "{url1}");
+        assert!(url1.contains("/Items/m1/Images/Chapter/1?maxWidth=360&quality=85&api_key="), "{url1}");
         assert!(!url1.contains("&tag="), "{url1}");
         assert_eq!(chapters[2].name, None);
         assert!(chapters[2]

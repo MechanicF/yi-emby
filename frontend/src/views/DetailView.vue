@@ -506,7 +506,7 @@ async function switchVersion(v) {
         <!-- 底部信息带：海报 / 标题评分简介操作 / 资源面板 -->
         <div class="detail-band">
           <div class="detail-poster" data-shared-target>
-            <FallbackImg v-if="(detail.head_poster_url || detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.head_poster_url, detail.poster_url, detail.backdrop_url]" :alt="detail.name" @fail="posterFailed = true" />
+            <FallbackImg v-if="(detail.head_poster_url || detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.head_poster_url, detail.poster_url, detail.backdrop_url]" eager :alt="detail.name" @fail="posterFailed = true" />
             <div
               v-else class="poster-empty"
               :style="{ '--ph-hue': placeholderHue(detail.name) }"

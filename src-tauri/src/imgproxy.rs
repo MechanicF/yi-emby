@@ -29,7 +29,7 @@ pub fn normalize_limits(cap_mb: i64, refresh_days: i64) -> (i64, i64) {
 
 static PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 播放中图片拉取降并发（0.6.5）：海报批量拉取与播放流抢代理带宽，
-/// 播放时并发 8->2，停播恢复。缓存命中不受影响。
+/// 播放时并发 16->2，停播恢复。缓存命中不受影响。
 pub fn set_playing(playing: bool) {
     PLAYING.store(playing, std::sync::atomic::Ordering::Relaxed);
 }
@@ -83,8 +83,30 @@ pub fn start(dir: PathBuf, cap_mb: i64, refresh_days: i64) {
     evict(&dir);
 }
 
+/// 缓存键规范化（0.6.14 性能 B 档）：去掉 api_key/tag 易变参数，
+/// 换 token/切服同图不再全缓存失效；图片内容变化靠更新间隔刷新。
+fn cache_key_url(url: &str) -> String {
+    // DS P2：参数顺序/r 重试参数/fragment 不得产生新键。
+    let url = url.split('#').next().unwrap_or(url);
+    match url.split_once('?') {
+        None => url.to_string(),
+        Some((base, q)) => {
+            let mut kept: Vec<&str> = q.split('&').filter(|kv| {
+                let k = kv.split('=').next().unwrap_or("");
+                !k.is_empty()
+                    && !k.eq_ignore_ascii_case("api_key")
+                    && !k.eq_ignore_ascii_case("tag")
+                    && !k.eq_ignore_ascii_case("r")
+            }).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            if kept.is_empty() { base.to_string() } else { format!("{base}?{}", kept.join("&")) }
+        }
+    }
+}
+
 fn cache_file(dir: &PathBuf, url: &str) -> PathBuf {
-    let hash = Sha256::digest(url.as_bytes());
+    let hash = Sha256::digest(cache_key_url(url).as_bytes());
     let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
     dir.join(name)
 }
@@ -294,14 +316,14 @@ fn api_key_of(url: &str) -> Option<String> {
 }
 
 // 并发限流：首页一次几十张图，无限线程+每图新建 Agent 会把本地
-// 代理（flclash 等）连接打爆，表现为整排超时。限 8 并发 + Agent 复用。
+// 代理（flclash 等）连接打爆，表现为整排超时。限 16 并发 + Agent 复用。
 static FETCH_SEM: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 struct FetchPermit;
 impl FetchPermit {
     fn acquire() -> Self {
         let (lock, cvar) = &FETCH_SEM;
         let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= if PLAYING.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 8 } {
+        while *n >= if PLAYING.load(std::sync::atomic::Ordering::Relaxed) { 2 } else { 16 } {
             n = cvar.wait(n).unwrap_or_else(|e| e.into_inner());
         }
         *n += 1;
@@ -487,6 +509,20 @@ mod tests {
         jpg.extend_from_slice(&[0u8; 32]);
         jpg.extend_from_slice(&[0xFF, 0xD9]);
         assert!(is_complete_image(&jpg));
+    }
+
+    #[test]
+    fn cache_key_ignores_api_key_tag_and_order() {
+        let a = cache_key_url("https://h/emby/Items/1/Images/Primary?maxWidth=300&quality=85&api_key=tokA&tag=t1");
+        let b = cache_key_url("https://h/emby/Items/1/Images/Primary?tag=t2&quality=85&API_KEY=tokB&maxWidth=300&r=1#frag");
+        assert_eq!(a, b);
+        assert_eq!(a, "https://h/emby/Items/1/Images/Primary?maxWidth=300&quality=85");
+        // 尺寸不同是不同图，不得串缓存
+        let c = cache_key_url("https://h/emby/Items/1/Images/Primary?maxWidth=360&quality=85&api_key=tokA");
+        assert_ne!(a, c);
+        // 无 query / 只有易变参数
+        assert_eq!(cache_key_url("https://h/a.jpg"), "https://h/a.jpg");
+        assert_eq!(cache_key_url("https://h/a.jpg?api_key=x&tag=y"), "https://h/a.jpg");
     }
 
     #[test]

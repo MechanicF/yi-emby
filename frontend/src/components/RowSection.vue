@@ -9,6 +9,7 @@ defineProps({
   wide: { type: Boolean, default: false },
   moreLabel: { type: String, default: '' },
   anime4k: { type: String, default: '' },
+  eagerCount: { type: Number, default: 0 }, // 首行前 N 张首屏优先
 })
 const emit = defineEmits(['open', 'more'])
 const scroller = ref(null)
@@ -32,7 +33,7 @@ function scrollBy(dir) {
     <div ref="scroller" class="row-scroll" :class="{ dock: wide }">
       <PosterCard
         v-for="(it, i) in items" :key="`${it.server_id || ''}-${it.id}`" :item="it" :wide="wide"
-        :index="i" :anime4k="it.is_anime ? anime4k : ''"
+        :index="i" :eager="i < eagerCount" :anime4k="it.is_anime ? anime4k : ''"
         @open="emit('open', $event)"
       />
     </div>

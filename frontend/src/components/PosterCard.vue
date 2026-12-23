@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import {
   displayTitle, displaySubtitle, itemBadges, remainingLabel, episodeShort,
   placeholderHue,
@@ -13,6 +13,7 @@ const props = defineProps({
   wide: { type: Boolean, default: false }, // 16:9 thumb (episodes / resume)
   index: { type: Number, default: 0 },
   anime4k: { type: String, default: '' }, // 已确认会应用的档位标签才传
+  eager: { type: Boolean, default: false }, // 首屏图：立即加载+高优先级
 })
 const emit = defineEmits(['open'])
 const rootEl = ref(null)
@@ -37,10 +38,33 @@ const img = computed(() => {
   return u && imgRetry.value ? `${u}${u.includes('?') ? '&' : '?'}r=${imgRetry.value}` : u
 })
 const showImg = computed(() => !!img.value && !imgFailed.value)
+// 横滚懒加载（0.6.14）：非首屏卡进入视口附近（rootMargin 800px 预取一屏）
+// 才挂 src，首页不再 56 张同时抢并发；eager 卡直接加载。
+const nearView = ref(false)
+let io = null
+function armObserver() {
+  io?.disconnect(); io = null
+  if (props.eager || !('IntersectionObserver' in window)) { nearView.value = true; return }
+  io = new IntersectionObserver((es) => {
+    if (es.some((e) => e.isIntersecting)) { nearView.value = true; io?.disconnect(); io = null }
+  }, { rootMargin: '800px' })
+  if (rootEl.value) io.observe(rootEl.value)
+  else nearView.value = true
+}
+onMounted(armObserver)
+// DS P2：nearView 是单向闩锁——切服/换 item 复用同一卡时必须重置并
+// 重新观察，否则新服整排图绕过懒加载同时抢并发；eager 后变 true
+// （首行数据补齐）也要立即加载。
+watch(() => props.eager, (v) => { if (v) { nearView.value = true; io?.disconnect(); io = null } })
+onBeforeUnmount(() => { io?.disconnect(); clearTimeout(retryTimer) })
 // 切服后同 id 不同服/同卡换图都必须重置（0.6.3）：只看 id 时
 // imgFailed/imgStage 残留会让新服图片整卡空白。
 watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.item.backdrop_url],
-  () => { imgStage.value = 0; imgRetry.value = 0; imgFailed.value = false; imgLoaded.value = imageCached(img.value) })
+  () => {
+    clearTimeout(retryTimer); retryTimer = null // DS P2：旧图重试定时器不得串到新图
+    imgStage.value = 0; imgRetry.value = 0; imgFailed.value = false; imgLoaded.value = imageCached(img.value)
+    if (!props.eager && !imgLoaded.value) { nearView.value = false; armObserver() }
+  })
 watch(img, (u) => { imgLoaded.value = imageCached(u) }, { immediate: true })
 let retryTimer = null
 function onImgError() {
@@ -61,8 +85,8 @@ function onImgRef(el) {
   if (el && el.complete && el.naturalWidth > 0 && !imgLoaded.value) {
     imgLoaded.value = true
     rememberImage(img.value)
-  } else if (el && el.complete && el.naturalWidth === 0 && el.src) {
-    onImgError() // pre-attach 已失败，error 事件不会再来
+  } else if (el && el.complete && el.naturalWidth === 0 && el.src && !imgFailed.value) {
+    onImgError() // pre-attach 已失败，error 事件不会再来（DS P3 防双触发）
   }
 }
 const progress = computed(() =>
@@ -101,9 +125,10 @@ function open() {
         <div class="ph-title">{{ title }}</div>
         <div class="ph-sub">{{ phSub }}</div>
       </div>
-      <div v-else-if="!imgLoaded" class="poster-ph skel" />
+      <div v-else-if="!imgLoaded || !nearView" class="poster-ph skel" />
       <img decoding="async"
-        v-if="showImg" :key="img" :ref="onImgRef" :src="img" :alt="item.name" loading="lazy"
+        v-if="showImg && nearView" :key="img" :ref="onImgRef" :src="img" :alt="item.name"
+        :loading="eager ? 'eager' : 'lazy'" :fetchpriority="eager ? 'high' : 'auto'"
         :class="{ loaded: imgLoaded }"
         @load="imgLoaded = true; rememberImage(img)" @error="onImgError"
       />

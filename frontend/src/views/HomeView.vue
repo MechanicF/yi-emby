@@ -301,6 +301,26 @@ function writeHomeCache(data) {
   store.homeCache = { ...store.homeCache, [key]: { data, at: Date.now() } }
 }
 
+// 首屏预取（0.6.14）：数据一到就预拉 hero+首行图，不等组件挂载排队
+const prefetched = new Set()
+function prefetchHomeImages() {
+  if (prefetched.size > 500) prefetched.clear() // DS P3：防无界增长
+  const urls = []
+  // DS P2：eager 总量收敛到并发内（resume6+latest10+hero），
+  // 可见数实测宽卡约5/海报约9-10，多出的 high 只会排队抢 hero。
+  const heroFirst = heroItems.value[0]
+  if (heroFirst) urls.push(heroFirst.backdrop_url || heroFirst.poster_url)
+  for (const it of (home.value.resume || []).slice(0, 6)) urls.push(it.backdrop_url || it.poster_url)
+  for (const it of (home.value.latest || []).slice(0, 10)) urls.push(it.poster_url)
+  for (const u of urls.filter(Boolean)) {
+    if (prefetched.has(u)) continue
+    prefetched.add(u)
+    const im = new Image()
+    im.fetchPriority = 'high'
+    im.src = u
+  }
+}
+
 function applyHome(data, { keepHero = false, anchor = true } = {}) {
   home.value = {
     views: [], resume: [], latest: [], favorites: [], upcoming: [], warnings: [],
@@ -312,6 +332,7 @@ function applyHome(data, { keepHero = false, anchor = true } = {}) {
     : (home.value.active_views?.length ? home.value.active_views : (home.value.views || []))
   store.resumeCount = home.value.resume?.length ?? null
   store.favoritesCount = home.value.favorites?.length ?? null
+  prefetchHomeImages()
   if (!keepHero) heroIdx.value = 0
   else if (heroIdx.value >= heroItems.value.length) heroIdx.value = 0
   nextTick(() => {
@@ -516,6 +537,7 @@ const isEmpty = computed(() =>
             v-for="(it, i) in heroItems" :key="`${it.server_id || ''}-${it.id}`" class="bg"
             :class="{ on: i === heroIdx }"
             :src="it.backdrop_url || it.poster_url || ''" :alt="it.name"
+            :loading="i === 0 ? 'eager' : 'lazy'" :fetchpriority="i === 0 ? 'high' : 'low'"
             @error="heroImgFailed = new Set(heroImgFailed).add(it.id); $event.target.style.display = 'none'"
           />
         </div>
@@ -575,7 +597,7 @@ const isEmpty = computed(() =>
         >
           <RowSection
             title="继续观看" :sub="`${home.resume.length} 部在看`"
-            :items="home.resume" wide @open="openItem"
+            :items="home.resume" wide :eager-count="6" @open="openItem"
           />
         </div>
 
@@ -659,7 +681,7 @@ const isEmpty = computed(() =>
 
         <RowSection
           v-else-if="entry.id === 'latest' && sectionHasData('latest')"
-          title="最新入库" :items="home.latest" @open="openItem"
+          title="最新入库" :items="home.latest" :eager-count="10" @open="openItem"
         />
 
         <section v-else-if="entry.id === 'libraries' && sectionHasData('libraries')" class="row-section reveal">
