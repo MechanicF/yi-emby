@@ -18,6 +18,7 @@ import Badges from '../components/Badges.vue'
 import TrackSelect from '../components/TrackSelect.vue'
 import FallbackImg from '../components/FallbackImg.vue'
 import EmptyState from '../components/EmptyState.vue'
+import { calibrateMainTarget, calibrationNote, watchedSet, isDuckWatched } from '../utils/ducklogResume.js'
 
 const props = defineProps({
   itemId: { type: String, required: true },
@@ -60,15 +61,25 @@ const selectedSource = computed(() =>
   resourceItem.value?.media_sources?.[0] || null)
 // For a series the main button plays the first episode of the shown season
 // (or the in-progress one); movies/episodes play themselves.
+// DuckLog 校准（0.6.19）：已看记录为校准源，只校准本地续播定位/显示，
+// 不回退已看、不写 Emby 服务端；未登录/无记录时 duckWatched 为空走 Emby。
+const duckWatched = ref(null) // [[season, episode], ...] | null
+const duckSet = computed(() => watchedSet(duckWatched.value))
+const calibration = computed(() =>
+  isSeries.value ? calibrateMainTarget(episodes.value, duckWatched.value) : null)
+const duckNote = computed(() => calibrationNote(calibration.value))
 const mainTarget = computed(() => {
   if (!isSeries.value) return detail.value
-  return episodes.value.find((e) => e.progress_pct != null && e.progress_pct < 95) || episodes.value[0] || null
+  return calibration.value?.target || null
 })
 const mainLabel = computed(() => {
   if (isSeries.value) {
     const t = mainTarget.value
     if (!t) return '播放'
-    return t.progress_pct != null
+    if (calibration.value?.ahead && calibration.value.allWatched) {
+      return `从头播放 ${episodeShort(t)}`
+    }
+    return t.progress_pct != null || calibration.value?.ahead
       ? `继续播放 ${episodeShort(t)}`
       : `播放 ${episodeShort(t)}`
   }
@@ -189,6 +200,33 @@ async function loadResource() {
 }
 watch(mainTarget, loadResource)
 
+let duckGeneration = 0
+let duckAutoSwitchedFor = null
+async function loadDuckCalibration(gen, itemId) {
+  const dgen = ++duckGeneration
+  try {
+    const r = await api.ducklogWatched({ tmdbId: detail.value?.tmdb_id || 0, itemId })
+    if (dgen !== duckGeneration || gen !== loadGeneration || itemId !== props.itemId) return
+    duckWatched.value = r?.watched?.length ? r.watched : null
+    // DuckLog 已看到更后面的季：自动定位到那一季（每条目只自动切一次，
+    // 用户之后手动切季不抢）。只在当前季集已被 DuckLog 看完/落后时切。
+    if (duckWatched.value && isSeries.value && duckAutoSwitchedFor !== itemId) {
+      const last = duckWatched.value.at(-1)
+      const curSeason = seasons.value.find((x) => x.id === seasonId.value)
+      const curNum = curSeason?.season_number ?? episodes.value[0]?.season_number ?? null
+      if (last && curNum != null && last[0] > curNum) {
+        const targetSeason = seasons.value.find((x) => x.season_number === last[0])
+        if (targetSeason) {
+          duckAutoSwitchedFor = itemId
+          seasonId.value = targetSeason.id // watch 触发 loadEpisodes
+        }
+      }
+    }
+  } catch {
+    if (dgen === duckGeneration) duckWatched.value = null // 静默用 Emby
+  }
+}
+
 let loadGeneration = 0
 const cacheKey = () => `${store.servers.find((x) => x.active)?.id || ''}:${props.itemId}`
 function saveDetailCache() {
@@ -240,10 +278,12 @@ async function load() {
     const main = document.querySelector('.main')
     if (main && cached.scroll) main.scrollTop = cached.scroll
     refreshDetail(gen, itemId)
+    loadDuckCalibration(gen, itemId)
     return
   }
   loading.value = true
   error.value = ''
+  duckWatched.value = null
   detail.value = null
   seasons.value = []
   episodes.value = []
@@ -272,6 +312,7 @@ async function load() {
     await loadResource()
     animateRatings()
     saveDetailCache()
+    loadDuckCalibration(gen, itemId)
   } catch (e) {
     error.value = e.message
     toast(e.message, 'error')
@@ -427,6 +468,11 @@ async function loadOtherVersions() {
 }
 watch(versionIdentity, loadOtherVersions, { deep: true })
 
+// 前端防线（0.6.19）：后端已过滤空壳，这里再挡一层——
+// 电影/单集无媒体源、或媒体源拉取失败的版本行不显示。
+const displayedOtherVersions = computed(() =>
+  otherVersions.value.filter((v) =>
+    v.type === 'Series' ? !v.source_error : (v.sources?.length > 0 && !v.source_error)))
 function bestSource(sources) {
   if (!sources?.length) return null
   return [...sources].sort((a, b) =>
@@ -434,7 +480,7 @@ function bestSource(sources) {
 }
 function versionSummary(v) {
   const src = bestSource(v.sources)
-  if (!src) return v.source_error ? '版本信息暂时拉不到，点进去看' : '该服有此资源'
+  if (!src) return '该服有此剧集，当前集未入库'
   const parts = [
     resolutionLabel(src.width, src.height),
     src.hdr,
@@ -491,19 +537,31 @@ async function switchVersion(v) {
 <template>
   <div class="detail-page">
     <!-- 加载中：骨架 + 共享海报落位（FLIP 目标在信息带） -->
-    <div v-if="loading" class="detail-card">
+    <div v-if="loading" class="detail-card detail-skeleton" aria-hidden="true">
+      <!-- 骨架与完成态同结构同尺寸：返回栏占位 + 海报 2:3 + 信息带，
+           加载完成不跳动、不溢出 -->
+      <div class="detail-toolbar">
+        <div class="skel detail-skel-back" />
+      </div>
       <div class="detail-band">
-        <div class="detail-poster skel" data-shared-target aria-hidden="true" />
+        <div class="detail-poster skel" data-shared-target />
         <div class="detail-main">
-          <div class="skel-line big" style="width:46%" />
-          <div class="skel-line" style="width:62%" />
-          <div class="skel-line" style="width:54%" />
-          <div class="skel-line" style="width:38%" />
+          <div class="skel-line detail-skel-kicker" />
+          <div class="skel-line big detail-skel-title" />
+          <div class="skel detail-skel-ratings" />
+          <div class="skel-line detail-skel-meta" />
+          <div class="skel-line detail-skel-ov" />
+          <div class="skel-line detail-skel-ov short" />
+          <div class="detail-skel-actions">
+            <div class="skel detail-skel-btn primary" />
+            <div class="skel detail-skel-btn" />
+          </div>
         </div>
         <div class="resource-card glass">
           <div class="skel-line" style="width:52%" />
           <div class="skel-line" style="width:88%" />
           <div class="skel-line" style="width:70%" />
+          <div class="skel-line" style="width:80%" />
         </div>
       </div>
     </div>
@@ -526,7 +584,7 @@ async function switchVersion(v) {
         <!-- 底部信息带：海报 / 标题评分简介操作 / 资源面板 -->
         <div class="detail-band">
           <div class="detail-poster" data-shared-target>
-            <FallbackImg v-if="(detail.head_poster_url || detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.head_poster_url, detail.poster_url, detail.backdrop_url]" eager :alt="detail.name" @fail="posterFailed = true" />
+            <FallbackImg v-if="(detail.head_poster_url || detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.head_poster_url, detail.poster_url, detail.backdrop_url]" eager fade :alt="detail.name" @fail="posterFailed = true" />
             <div
               v-else class="poster-empty"
               :style="{ '--ph-hue': placeholderHue(detail.name) }"
@@ -589,6 +647,7 @@ async function switchVersion(v) {
               <span>已观看 {{ Math.round(detail.progress_pct) }}%<template v-if="hasResume"> · 上次看到 {{ fmtClock(resumeSec) }}</template></span>
             </div>
 
+            <p v-if="duckNote" class="duck-calib-note">{{ duckNote }}（按 DuckLog 已看记录校准，不影响服务器进度）</p>
             <div class="detail-actions">
               <button class="btn primary big glow" :disabled="!mainTarget" @click="playItem(mainTarget)">
                 ▶ {{ mainLabel }}
@@ -629,15 +688,15 @@ async function switchVersion(v) {
 
             <!-- 其他服务器版本：查到才显示，单服/查不到不占位 -->
             <div
-              v-if="otherLoading || otherVersions.length || otherFailed.length"
+              v-if="otherLoading || displayedOtherVersions.length || otherFailed.length"
               class="other-versions"
             >
               <div class="ov-head">
                 <span>其他服务器版本</span>
                 <span v-if="otherLoading" class="ov-loading">查找中…</span>
-                <span v-else-if="otherVersions.length" class="ov-count">{{ otherVersions.length }} 个</span>
+                <span v-else-if="displayedOtherVersions.length" class="ov-count">{{ displayedOtherVersions.length }} 个</span>
               </div>
-              <div v-if="otherVersions.length" class="ov-list">
+              <div v-if="displayedOtherVersions.length" class="ov-list">
                 <div class="ov-row current" aria-current="true">
                   <div class="ov-main">
                     <span class="ov-server">{{ serverDisplayName(activeServer()) }}</span>
@@ -646,7 +705,7 @@ async function switchVersion(v) {
                   <div v-if="currentVersionSummary" class="ov-summary">{{ currentVersionSummary }}</div>
                 </div>
                 <button
-                  v-for="v in otherVersions"
+                  v-for="v in displayedOtherVersions"
                   :key="`${v.server_id}:${v.item_id}`"
                   class="ov-row"
                   :disabled="!!switchingVersionId"
@@ -724,10 +783,10 @@ async function switchVersion(v) {
                   <div class="ph-sub">{{ episodeShort(ep) }} · 暂无剧照</div>
                 </div>
                 <span class="ep-no">{{ episodeShort(ep) }}</span>
-                <span v-if="ep.played" class="flag played ep-played">✓ 已看</span>
+                <span v-if="ep.played || isDuckWatched(ep, duckSet)" class="flag played ep-played">✓ 已看</span>
                 <span v-else-if="(isSeries ? mainTarget?.id : detail.id) === ep.id" class="flag current-flag">当前集</span>
                 <div class="play-hint"><span>▶</span></div>
-                <div v-if="ep.progress_pct != null" class="progress">
+                <div v-if="ep.progress_pct != null && !(isDuckWatched(ep, duckSet) && mainTarget?.id !== ep.id)" class="progress">
                   <i :style="{ width: Math.min(100, ep.progress_pct) + '%' }" />
                 </div>
               </div>

@@ -1946,6 +1946,175 @@ pub struct DucklogLoginDto {
     pub username: String,
 }
 
+#[derive(Serialize)]
+pub struct DucklogWatchedDto {
+    pub tmdb_id: i64,
+    /// [[season, episode], ...] 已排序
+    pub watched: Vec<(i64, i64)>,
+    pub watched_count: usize,
+    pub last_season: Option<i64>,
+    pub last_episode: Option<i64>,
+}
+
+/// DuckLog 已看记录（0.6.19 续播校准源）：只读。
+/// 未登录/无记录/拉取失败返回 None，前端静默用 Emby 进度；
+/// 永不回写 Emby 服务端进度。
+#[tauri::command]
+pub async fn get_ducklog_watched(
+    state: State<'_, AppState>,
+    tmdb_id: i64,
+    item_id: Option<String>,
+) -> Result<Option<DucklogWatchedDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        // 单集详情的 tmdb_id 是单集自身编号，必须解析成剧集 TMDB；
+        // 解析失败退回传入值（剧集详情传的就是剧集 TMDB）。
+        let tmdb_id = match item_id.filter(|x| !x.trim().is_empty()) {
+            Some(id) => active_client(&st)
+                .ok()
+                .and_then(|c| c.favorite_identity(&id).ok())
+                .and_then(|(_, t)| t)
+                .unwrap_or(tmdb_id),
+            None => tmdb_id,
+        };
+        let Some(watched) = ducklog::watched_for_show(&st.config, &st.config_path, tmdb_id)
+        else {
+            return Ok(None);
+        };
+        if watched.is_empty() {
+            return Ok(None);
+        }
+        let (last_season, last_episode) = watched
+            .last()
+            .map(|(s, e)| (Some(*s), Some(*e)))
+            .unwrap_or((None, None));
+        Ok(Some(DucklogWatchedDto {
+            tmdb_id,
+            watched_count: watched.len(),
+            watched,
+            last_season,
+            last_episode,
+        }))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+pub struct ResumeCalibrationDto {
+    pub item_id: String,
+    /// DuckLog 已看到的最后一集（季/集）
+    pub watched_season: i64,
+    pub watched_episode: i64,
+    /// 按 DuckLog 应续播的下一集（已看集之后紧邻的未看集号，
+    /// 跨季时为下一季第 1 集的推测由前端详情页按实际季表定位，
+    /// 这里只给同季下一集；本季已看完时 next_episode=None）
+    pub next_season: Option<i64>,
+    pub next_episode: Option<i64>,
+    /// DuckLog 明显领先于该继续观看条目（已看集 >= 当前集）
+    pub ahead: bool,
+}
+
+/// 继续观看校准（0.6.19）：入参为当前服继续观看条目
+/// [{id, series_id, season_number, episode_number}]（单集），
+/// 后端解析剧集 TMDB 后对照 DuckLog 已看，只回不一致/领先的条目。
+/// 未登录/无记录/解析失败一律回空表，静默用 Emby。
+#[tauri::command]
+pub async fn calibrate_resume(
+    state: State<'_, AppState>,
+    items: Vec<Value>,
+) -> Result<Vec<ResumeCalibrationDto>, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let Some(watched_map) = ducklog::watched_shows(&st.config, &st.config_path) else {
+            return Ok(Vec::new());
+        };
+        if watched_map.is_empty() || items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let client = match active_client(&st) {
+            Ok(c) => c,
+            Err(_) => return Ok(Vec::new()),
+        };
+        // distinct series_id -> tmdb（并行上限内逐个 optional 拉，失败跳过）
+        let mut series_tmdb: std::collections::HashMap<String, Option<i64>> = Default::default();
+        for it in items.iter().take(200) {
+            if let Some(sid) = gv(it, "series_id") {
+                series_tmdb.entry(sid).or_insert(None);
+            }
+        }
+        let sids: Vec<String> = series_tmdb.keys().cloned().collect();
+        let mut handles = Vec::new();
+        for sid in sids {
+            let client = client.clone();
+            handles.push(std::thread::spawn(move || {
+                let tmdb = client
+                    .favorite_identity(&sid)
+                    .ok()
+                    .and_then(|(_, t)| t);
+                (sid, tmdb)
+            }));
+        }
+        for h in handles {
+            if let Ok((sid, tmdb)) = h.join() {
+                series_tmdb.insert(sid, tmdb);
+            }
+        }
+        let mut out = Vec::new();
+        for it in items.iter().take(200) {
+            let (Some(item_id), Some(sid)) = (gv(it, "id"), gv(it, "series_id")) else {
+                continue;
+            };
+            let season = it.get("season_number").and_then(|x| x.as_i64());
+            let episode = it.get("episode_number").and_then(|x| x.as_i64());
+            let (Some(season), Some(episode)) = (season, episode) else {
+                continue;
+            };
+            let Some(Some(tmdb)) = series_tmdb.get(&sid) else {
+                continue;
+            };
+            let Some(watched) = watched_map.get(tmdb) else {
+                continue;
+            };
+            let Some(&(ws, we)) = watched.last() else {
+                continue;
+            };
+            // DuckLog 已看集达到/超过当前续播集才算领先（不一致）；
+            // Emby 更靠前时不回退、不提示。
+            let ahead = (ws, we) >= (season, episode);
+            if !ahead {
+                continue;
+            }
+            // 下一集：已看集合里找 (ws,we) 之后同季紧邻未看集号；
+            // 无法确认跨季集表时 next 为空，前端只提示已看到哪集，
+            // 详情页按实际季/集表定位。
+            let watched_set: std::collections::HashSet<(i64, i64)> =
+                watched.iter().copied().collect();
+            let mut next = None;
+            let mut probe = we + 1;
+            while probe <= we + 200 {
+                if !watched_set.contains(&(ws, probe)) {
+                    next = Some((ws, probe));
+                    break;
+                }
+                probe += 1;
+            }
+            out.push(ResumeCalibrationDto {
+                item_id,
+                watched_season: ws,
+                watched_episode: we,
+                next_season: next.map(|(s, _)| s),
+                next_episode: next.map(|(_, e)| e),
+                ahead: true,
+            });
+        }
+        if !out.is_empty() {
+            util::log(&format!("[ducklog] 继续观看校准 {} 条领先", out.len()));
+        }
+        Ok(out)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn ducklog_login(
     state: State<'_, AppState>,
@@ -1964,6 +2133,7 @@ pub fn ducklog_logout(state: State<'_, AppState>) -> Result<(), String> {
         let mut cfg = state.config.lock().unwrap();
         cfg.ducklog = None;
     }
+    ducklog::clear_watched_cache();
     state.save_config();
     Ok(())
 }

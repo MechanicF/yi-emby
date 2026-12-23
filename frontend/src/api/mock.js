@@ -544,6 +544,8 @@ export const mock = {
   },
   async get_other_versions({ name, series_name, item_type, year, tmdb_id, season_number, episode_number }) {
     await delay(500)
+    // 空壳过滤演示：对方服只有空壳条目时后端已过滤，前端不显示版本行
+    if (location.hash.includes('empty-shell')) return { versions: [], failed: [] }
     const act = servers.find((s) => s.active)
     const other = servers.find((s) => !s.active)
     if (!other) return { versions: [], failed: [] }
@@ -562,6 +564,25 @@ export const mock = {
       }],
       failed: [],
     }
+  },
+  async get_ducklog_watched({ tmdb_id, item_id }) {
+    await delay(120)
+    // 演示不一致场景：芙莉莲 Emby 停在 S01E18，DuckLog 已看到 S01E20
+    const frieren = items.find((i) => i.id === 'mock-1')
+    if (frieren && (tmdb_id === frieren.tmdb_id || String(item_id || '').startsWith('mock-1'))) {
+      const watched = Array.from({ length: 20 }, (_, i) => [1, i + 1])
+      return { tmdb_id: frieren.tmdb_id, watched, watched_count: 20, last_season: 1, last_episode: 20 }
+    }
+    return null
+  },
+  async calibrate_resume({ items: list }) {
+    await delay(120)
+    return (list || [])
+      .filter((it) => it.season_number === 1 && it.episode_number === 18)
+      .map((it) => ({
+        item_id: it.id, watched_season: 1, watched_episode: 20,
+        next_season: 1, next_episode: 21, ahead: true,
+      }))
   },
   async sync_version_progress() {
     await delay(300)
@@ -617,7 +638,10 @@ export const mock = {
   },
   async get_resume() {
     await delay(140)
-    return items.filter((i) => i.progress_pct != null).map(pub)
+    const frieren = items.find((i) => i.id === 'mock-1')
+    const ep18 = frieren ? episodesFor(frieren, 1)[17] : null
+    const rest = items.filter((i) => i.progress_pct != null && i.id !== 'mock-1').map(pub)
+    return ep18 ? [{ ...ep18, poster_url: frieren.backdrop_url || ep18.poster_url }, ...rest] : rest
   },
   async remove_resume({ item_id }) {
     await delay(80)

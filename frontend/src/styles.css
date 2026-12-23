@@ -2295,3 +2295,42 @@ html.motion-js .reveal {
 .about-version { display: flex; align-items: baseline; gap: 14px; margin-bottom: 18px; }
 .about-name { font-size: 30px; font-weight: 700; color: var(--text); }
 .about-ver { font-size: 22px; font-weight: 600; color: var(--accent, #2456e6); }
+
+/* ---------- 0.6.19 详情骨架/海报飞入/DuckLog 校准 ---------- */
+/* 骨架与完成态同结构同尺寸：海报严格 2:3 填满列宽，不溢出不跳动；
+   骨架阶段关掉入场位移动画（位移正是溢出错位来源） */
+.detail-skeleton .detail-band > *,
+.detail-skeleton .detail-poster { animation: none !important; }
+.detail-band > * { min-width: 0; }
+.detail-poster { width: 100%; max-width: 100%; box-sizing: border-box; }
+.detail-skel-back { width: 92px; height: 38px; border-radius: 999px; }
+.detail-skel-kicker { width: 220px; max-width: 60%; height: 12px; margin: 4px 0 14px; }
+.detail-skel-title { width: 46%; min-width: 180px; height: 48px; margin: 0 0 18px; }
+.detail-skel-ratings { height: 72px; border-radius: 8px; margin: 6px 0 18px; }
+.detail-skel-meta { width: 38%; height: 13px; }
+.detail-skel-ov { width: 86%; height: 13px; }
+.detail-skel-ov.short { width: 62%; }
+.detail-skel-actions { display: flex; gap: 12px; margin-top: 24px; }
+.detail-skel-btn { width: 150px; height: 46px; border-radius: 999px; }
+.detail-skel-btn.primary { width: 190px; }
+/* 完成态信息带只淡入不位移，与骨架同位置衔接 */
+.detail-band > * { animation-name: detail-fade-in; }
+@keyframes detail-fade-in { from { opacity: 0; } }
+.detail-poster { animation: detail-fade-in .45s var(--ease-out) backwards; }
+/* 图片加载完成再淡入：容器定尺寸 + overflow 裁剪，未加载不溢出 */
+.img-fade { opacity: 0; transition: opacity .28s ease; }
+.img-fade.img-loaded { opacity: 1; }
+.shared-fly { overflow: hidden; }
+.shared-fly img {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; display: block;
+}
+/* DuckLog 校准提示 */
+.duck-calib-note {
+  margin-top: 16px; font-size: 13px; color: var(--accent);
+  background: var(--accent-soft); border: 1px solid var(--accent-line);
+  border-radius: 10px; padding: 9px 13px; max-width: 780px; line-height: 1.6;
+}
+.continue-calib {
+  margin: 8px 2px 0; font-size: 12.5px; color: var(--accent); line-height: 1.55;
+}

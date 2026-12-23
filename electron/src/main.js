@@ -310,7 +310,7 @@ function registerIpc() {
       // 落盘已加密，主进程不读 config 明文）。
       const { proxyConfigFromSettings, createUpdateFetch, applyProxyToSession } = require('./update-net')
       let settings = null
-      try { settings = await sidecar.invoke('get_settings', {}) } catch (e) { log.error('[update] get_settings failed, use system proxy:', e) }
+      try { settings = await Promise.race([sidecar.invoke('get_settings', {}), new Promise((_, rej) => setTimeout(() => rej(new Error('get_settings timeout')), 5000))]) } catch (e) { log.error('[update] get_settings failed, use system proxy:', e) }
       const proxyCfg = proxyConfigFromSettings(settings)
       let updateNotice = null
       let updateFetch = null
@@ -328,6 +328,20 @@ function registerIpc() {
         updateFetch = null
       }
       // 全量通道同理：代理网络失败时切直连重试一次，事后恢复设置代理
+      // 0.6.19：全量检查看门狗，electron-updater 无内置超时，
+      // 代理挂住时 checkForUpdates 永不 settle 会锁死 updateBusy。
+      const checkFullWithTimeout = async (autoUpdater) => {
+        let timer
+        try {
+          return await Promise.race([
+            withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken)),
+            new Promise((_, rej) => { timer = setTimeout(() => {
+              try { updateCancelToken?.cancel() } catch {}
+              const e = new Error('连接更新服务器超时（30 秒无响应），请检查代理后重试'); e.code = 'UPDATE_TIMEOUT'; rej(e)
+            }, 30000) }),
+          ])
+        } finally { clearTimeout(timer) }
+      }
       const withDirectFallback = async (fn) => {
         try { return await fn() } catch (e) {
           const cancelled = !!updateCancelToken?.cancelled
@@ -374,7 +388,7 @@ function registerIpc() {
           const { autoUpdater, CancellationToken } = getAutoUpdater()
           updateCancelToken = new CancellationToken()
           let r
-          try { r = await withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken)) }
+          try { r = await checkFullWithTimeout(autoUpdater) }
           finally { updateCancelToken = null }
           const v = r?.updateInfo?.version
           return v && v !== app.getVersion() ? { version: v, notes: null, notice: updateNotice } : (updateNotice ? { version: null, notice: updateNotice } : null)
@@ -421,7 +435,7 @@ function registerIpc() {
         // 关 autoDownload，token 先建再下载，取消全程有效
         updateCancelToken = new got.CancellationToken()
         emitUpdate( { stage: '正在检查完整更新包', transferred: 0, total: 0, percent: 0 })
-        const r = await withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken))
+        const r = await checkFullWithTimeout(autoUpdater)
         const v = r?.updateInfo?.version
         // DS P2：增量已失败时不能误报已最新，掩盖真实失败
         if (!v || v === app.getVersion()) throw new Error(deltaFailed ? '更新失败，请重试；仍失败请手动下载最新版安装' : '已是最新版本')

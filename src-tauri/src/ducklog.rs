@@ -25,11 +25,15 @@ const CALLBACK_PORT: u16 = 28822;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn agent() -> ureq::Agent {
+    agent_timeout(20)
+}
+
+fn agent_timeout(secs: u64) -> ureq::Agent {
     crate::util::with_current_proxy(
         ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(20))
-            .timeout_connect(Duration::from_secs(8))
-            .timeout_read(Duration::from_secs(20)),
+            .timeout(Duration::from_secs(secs))
+            .timeout_connect(Duration::from_secs(8.min(secs)))
+            .timeout_read(Duration::from_secs(secs)),
     )
     .build()
 }
@@ -310,6 +314,140 @@ pub fn sync_favorite(
             ("failed".into(), "DuckLog 收藏同步失败".into())
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 已看记录（0.6.19 续播校准）：Trakt 兼容 GET /sync/watched/shows。
+// 只读校准本地续播定位/显示，不回写 Emby、不回退已看；
+// 未登录/无记录/拉取失败一律 None，调用方静默用 Emby 进度。
+// ---------------------------------------------------------------------------
+
+/// 一部剧在 DuckLog 的已看集（season, episode），已排序去重。
+pub type WatchedEpisodes = Vec<(i64, i64)>;
+
+/// 解析 /sync/watched/shows 响应为 tmdb_id -> 已看集列表。
+/// ids 容错：本应用 scrobble 时把 TMDB id 放在 ids.trakt，
+/// 服务端回读可能给 tmdb 或 trakt 字段，两个都认。
+pub fn parse_watched_shows(v: &Value) -> std::collections::HashMap<i64, WatchedEpisodes> {
+    let mut out: std::collections::HashMap<i64, WatchedEpisodes> = Default::default();
+    let Some(items) = v.as_array() else { return out };
+    for item in items {
+        let ids = item
+            .get("show")
+            .and_then(|sh| sh.get("ids"))
+            .or_else(|| item.get("ids"));
+        let Some(ids) = ids else { continue };
+        let tmdb = ids
+            .get("tmdb")
+            .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
+            .or_else(|| {
+                ids.get("trakt")
+                    .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|t| t.parse().ok())))
+            })
+            .filter(|id| *id > 0);
+        let Some(tmdb) = tmdb else { continue };
+        let mut eps: WatchedEpisodes = Vec::new();
+        if let Some(seasons) = item.get("seasons").and_then(|x| x.as_array()) {
+            for season in seasons {
+                let Some(sn) = season.get("number").and_then(|x| x.as_i64()) else {
+                    continue;
+                };
+                if sn < 0 {
+                    continue;
+                }
+                if let Some(list) = season.get("episodes").and_then(|x| x.as_array()) {
+                    for ep in list {
+                        if let Some(en) = ep.get("number").and_then(|x| x.as_i64()) {
+                            // plays 明确为 0 的不算已看；缺失按已看（列表本身即已看集）
+                            let plays = ep.get("plays").and_then(|x| x.as_i64());
+                            if en > 0 && plays != Some(0) {
+                                eps.push((sn, en));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eps.sort_unstable();
+        eps.dedup();
+        if !eps.is_empty() {
+            out.entry(tmdb).or_default().extend(eps);
+        }
+    }
+    for eps in out.values_mut() {
+        eps.sort_unstable();
+        eps.dedup();
+    }
+    out
+}
+
+/// 已看全量缓存（5 分钟）：详情/继续观看多次校准不反复拉全量。
+static WATCHED_CACHE: Mutex<
+    Option<(String, Instant, std::collections::HashMap<i64, WatchedEpisodes>)>,
+> = Mutex::new(None);
+
+/// 登录/登出时清空已看缓存，防跨账号串看（DS P1）。
+pub fn clear_watched_cache() {
+    *WATCHED_CACHE.lock().unwrap() = None;
+}
+
+/// 拉 DuckLog 已看剧集全量（带缓存）。未登录/失败返回 None（静默）。
+pub fn watched_shows(
+    config: &Arc<Mutex<Config>>,
+    config_path: &std::path::Path,
+) -> Option<std::collections::HashMap<i64, WatchedEpisodes>> {
+    // 先确认当前登录身份再看缓存：缓存按账号隔离，登出/换号不串看
+    let (client_id, access_token) = usable_token(config, config_path)?;
+    let cache_key = format!(
+        "{}:{}",
+        client_id,
+        util::sha256_base64url(&access_token)
+    );
+    if let Some((key, at, map)) = WATCHED_CACHE.lock().unwrap().as_ref() {
+        if key == &cache_key && at.elapsed() < Duration::from_secs(300) {
+            return Some(map.clone());
+        }
+    }
+    let url = format!("{API_BASE}/sync/watched/shows");
+    let send = |token: &str| {
+        agent_timeout(6)
+            .get(&url)
+            .set("trakt-api-key", &client_id)
+            .set("trakt-api-version", "2")
+            .set("Authorization", &format!("Bearer {token}"))
+            .call()
+    };
+    let resp = match send(&access_token) {
+        Ok(r) => r,
+        Err(ureq::Error::Status(401, _)) => match refresh_tokens(config, config_path) {
+            Ok(new_token) => send(&new_token).ok()?,
+            Err(e) => {
+                util::log(&format!("[ducklog] watched token refresh failed: {e}"));
+                return None;
+            }
+        },
+        Err(e) => {
+            util::log(&format!("[ducklog] watched 拉取失败，续播校准跳过: {e}"));
+            return None;
+        }
+    };
+    let v: Value = resp.into_json().ok()?;
+    let map = parse_watched_shows(&v);
+    util::log(&format!("[ducklog] watched 校准源 {} 部剧", map.len()));
+    *WATCHED_CACHE.lock().unwrap() = Some((cache_key, Instant::now(), map.clone()));
+    Some(map)
+}
+
+/// 某部剧的 DuckLog 已看集；无记录/未登录/失败 None。
+pub fn watched_for_show(
+    config: &Arc<Mutex<Config>>,
+    config_path: &std::path::Path,
+    tmdb_id: i64,
+) -> Option<WatchedEpisodes> {
+    if tmdb_id <= 0 {
+        return None;
+    }
+    watched_shows(config, config_path)?.remove(&tmdb_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +812,24 @@ mod tests {
             assert!(url.contains(kv), "missing {kv} in {url}");
         }
         assert_eq!(url.matches('&').count(), 5);
+    }
+
+    #[test]
+    fn parse_watched_shows_tolerant() {
+        let v: Value = serde_json::from_str(r#"[
+          {"plays":5,"show":{"title":"A","ids":{"trakt":1399,"tmdb":1399}},
+           "seasons":[{"number":1,"episodes":[{"number":2,"plays":1},{"number":1,"plays":1},{"number":3,"plays":0}]},
+                      {"number":2,"episodes":[{"number":1}]}]},
+          {"show":{"ids":{"trakt":555}},"seasons":[{"number":1,"episodes":[{"number":1,"plays":2}]}]},
+          {"show":{"ids":{}},"seasons":[]},
+          {"show":{"ids":{"tmdb":"777"}},"seasons":[{"number":0,"episodes":[{"number":1}]}]}
+        ]"#).unwrap();
+        let map = parse_watched_shows(&v);
+        assert_eq!(map.get(&1399).unwrap(), &vec![(1, 1), (1, 2), (2, 1)]);
+        assert_eq!(map.get(&555).unwrap(), &vec![(1, 1)]);
+        assert_eq!(map.get(&777).unwrap(), &vec![(0, 1)]);
+        assert_eq!(map.len(), 3);
+        assert!(parse_watched_shows(&json!({"x":1})).is_empty());
     }
 
     #[test]

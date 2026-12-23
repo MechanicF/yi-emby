@@ -87,8 +87,10 @@ function defaultNetFetch() {
     if (net?.request) return (url, opts) => electronNetRequest(net, url, opts)
   } catch { /* 非 Electron 环境 */ }
   return (url, opts) => {
-    const { session: _ignored, ...rest } = opts || {}
-    return fetch(url, rest)
+    const { session: _ignored, timeoutMs = 20000, ...rest } = opts || {}
+    // 非 Electron 回退同样必须有超时，挂死连接不能锁死更新互斥
+    const signals = [rest.signal, AbortSignal.timeout(timeoutMs)].filter(Boolean)
+    return fetch(url, { ...rest, signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0] })
   }
 }
 
@@ -99,14 +101,36 @@ function electronNetRequest(net, url, opts = {}) {
     if (opts.signal?.aborted) return reject(new Error('已取消更新'))
     const req = net.request({ url, session: opts.session, redirect: 'follow' })
     let settled = false
+    // 0.6.19：连接/响应头超时 + 下载停滞超时。0.6.17 真机卡死根因：
+    // 代理挂住连接时请求永不 settle，updateBusy 互斥永不释放，
+    // 后续点击全报「更新正在进行中」，重试按钮也救不回来。
+    const headerTimeoutMs = opts.timeoutMs || 20000
+    const stallTimeoutMs = opts.stallTimeoutMs || 30000
+    let stallTimer = null
+    const armStall = (ms, phase) => {
+      clearTimeout(stallTimer)
+      stallTimer = setTimeout(() => {
+        try { req.abort() } catch {}
+        const e = new Error(`连接更新服务器超时（${phase} ${Math.max(1,Math.round(ms/1000))} 秒无响应），请检查代理后重试`)
+        e.code = 'UPDATE_TIMEOUT'
+        if (!settled) { settled = true; reject(e) }
+        else if (typeof onStall === 'function') onStall(e)
+      }, ms)
+    }
+    let onStall = null
+    armStall(headerTimeoutMs, '等待响应')
     const onAbort = () => { try { req.abort() } catch {} if (!settled) { settled = true; reject(new Error('已取消更新')) } }
     opts.signal?.addEventListener('abort', onAbort, { once: true })
     req.on('error', (e) => {
+      clearTimeout(stallTimer)
       opts.signal?.removeEventListener('abort', onAbort)
       if (!settled) { settled = true; reject(e) }
+      // 已收到响应头后请求级错误也要转给 body，否则迭代可能永挂（DS P2）
+      else if (typeof onStall === 'function') onStall(e)
     })
     req.on('response', (res) => {
       settled = true
+      armStall(stallTimeoutMs, '下载停滞')
       let ended = false
       let streamError = null
       let waiter = null
@@ -119,13 +143,15 @@ function electronNetRequest(net, url, opts = {}) {
       }
       if (opts.signal?.aborted) onBodyAbort()
       else opts.signal?.addEventListener('abort', onBodyAbort, { once: true })
+      onStall = (e) => { streamError = e; ended = true; wake() }
       res.pause() // 背压：有消费者拉取才流动，未消费不无界堆 queue
-      res.on('data', (c) => { queue.push(c); if (queue.length >= 4) res.pause(); wake() })
-      res.on('end', () => { ended = true; opts.signal?.removeEventListener('abort', onBodyAbort); wake() })
+      res.on('data', (c) => { armStall(stallTimeoutMs, '下载停滞'); queue.push(c); if (queue.length >= 4) res.pause(); wake() })
+      res.on('end', () => { clearTimeout(stallTimer); ended = true; opts.signal?.removeEventListener('abort', onBodyAbort); wake() })
       res.on('error', (e) => {
         // 0.6.18：中途断流必须在队列排空后抛出。此前只置 ended，
         // 队列非空时错误被吞成截断文件，校验失败后静默回退 NSIS。
-        streamError = e
+        clearTimeout(stallTimer)
+        if (!streamError) streamError = e
         ended = true
         opts.signal?.removeEventListener('abort', onBodyAbort)
         wake()
@@ -190,4 +216,4 @@ async function applyProxyToSession(sess, proxyCfg, log) {
   log?.(`[update] 更新通道代理: ${describeProxy(proxyCfg)}`)
 }
 
-module.exports = { proxyConfigFromSettings, describeProxy, createUpdateFetch, applyProxyToSession }
+module.exports = { proxyConfigFromSettings, describeProxy, createUpdateFetch, applyProxyToSession, electronNetRequest }

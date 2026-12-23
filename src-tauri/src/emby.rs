@@ -1071,6 +1071,23 @@ pub fn episode_matches_identity(id: &VersionIdentity, cand: &ItemDto) -> bool {
     normalize_title(&id.name) == normalize_title(got) && !normalize_title(&id.name).is_empty()
 }
 
+/// 其他服务器版本空壳过滤（0.6.19）：TMDB/标题匹配到条目不等于能看。
+/// 剧集必须确认真有集数（episode_total>0，或当前集有媒体源）；
+/// 电影/单集必须确认真有媒体源。校验不到（None/拉取失败）一律不显示，
+/// 不把用户带到「暂无剧集/暂无媒体源」的空详情页。
+pub fn version_is_playable(
+    item_type: &str,
+    episode_total: Option<i64>,
+    current_episode_has_source: bool,
+    source_count: usize,
+) -> bool {
+    match item_type {
+        "Series" => episode_total.is_some_and(|n| n > 0) || current_episode_has_source,
+        "Movie" | "Episode" => source_count > 0,
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 服务器命名
 // ---------------------------------------------------------------------------
@@ -1820,7 +1837,7 @@ impl EmbyClient {
     /// 列表/海报墙瘦身 Fields：用不到 MediaSources/MediaStreams，
     /// 带上它们在大库服务器上响应巨大且慢（真机首页转圈元凶之一）。
     const FIELDS: &'static str =
-        "Overview,Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId,SeriesPrimaryImageTag,SeriesId";
+        "Overview,Genres,ProviderIds,PrimaryImageAspectRatio,UserData,ChildCount,EpisodeCount,RecursiveItemCount,SeasonCount,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId,SeriesPrimaryImageTag,SeriesId";
     const HOME_FIELDS: &'static str = Self::FIELDS;
     /// Latest（最新入库海报行）Fields：在 HOME_FIELDS 基础上去掉 Overview
     /// （每条一段简介 ×36 是响应体积大头，海报行用不上）。
@@ -2389,9 +2406,31 @@ impl EmbyClient {
         self.item_raw_with_fields(item_id, Self::PLAY_FIELDS, "获取播放信息")
     }
 
+    /// 剧集实际集数探针（0.6.19 空壳过滤）：只拉 1 集看总数，
+    /// 不信条目自报计数（空壳条目常带 TMDB 元数据但无集入库）。
+    /// 返回 None = 探针失败（调用方按不可校验处理，不显示）。
+    fn series_episode_total(&self, series_id: &str) -> Option<i64> {
+        let path = format!(
+            "/Shows/{}/Episodes?UserId={}&Limit=1&Fields=UserData",
+            url_encode(series_id),
+            self.user_id
+        );
+        let v = self
+            .get_json_policy(&path, "校验剧集集数", POLICY_OPTIONAL)
+            .ok()?;
+        if let Some(total) = i(&v, "TotalRecordCount") {
+            return Some(total.max(0));
+        }
+        // 个别服务器不回 TotalRecordCount：有条目即至少 1 集
+        Some(if arr(&v, "Items").is_empty() { 0 } else { 1 })
+    }
+
     /// 本服的同资源版本（0.6.10）：短超时搜索 + 匹配 + 拉媒体源概要。
     /// 电影/单集同服多条目（多版本分开入库）最多回 3 条；剧集回 1 条，
-    /// 媒体源取当前季集那一集的（找不到该集则 sources 为空、条目仍在）。
+    /// 媒体源取当前季集那一集的。
+    /// 0.6.19 空壳过滤：剧集校验实际集数>0、电影/单集校验媒体源存在，
+    /// 空壳（只有 TMDB 条目、无集/无源）直接不显示；候选逐个校验，
+    /// 前一个是空壳不挡后面的真实版本。
     pub fn other_versions(
         &self,
         server_id: &str,
@@ -2413,34 +2452,44 @@ impl EmbyClient {
             .collect();
         // TMDB 精确排前
         matched.sort_by_key(|(_, k)| if *k == "tmdb" { 0 } else { 1 });
-        if id.item_type == "Series" {
-            matched.truncate(1);
-        } else {
-            matched.truncate(3);
-        }
-        // 剧集：同批搜索结果里找当前季集，取它的媒体源/续播
+        let want = if id.item_type == "Series" { 1 } else { 3 };
+        // 剧集：同批搜索结果里找当前季集，取它的媒体源/续播。
+        // 只认属于某个候选剧集的单集（series_id 对得上或服务器不给
+        // series_id 时按剧名），避免别的剧同名集串进来。
         let ep_match = if id.item_type == "Series" {
-            candidates.iter().find(|c| episode_matches_identity(id, c))
+            candidates.iter().find(|c| {
+                episode_matches_identity(id, c)
+                    && matched.iter().any(|(m, _)| {
+                        c.series_id.as_deref().is_none_or(|sid| sid == m.id)
+                    })
+            })
         } else {
             None
         };
-        let mut out = Vec::new();
+        let mut out: Vec<OtherVersionDto> = Vec::new();
         let started = std::time::Instant::now();
-        for (cand, kind) in matched {
+        // 逐个校验候选（上限 10 个 + 7s 时间预算防慢服拖死），攒够 want 条真实版本为止
+        for (cand, kind) in matched.into_iter().take(10) {
+            if out.len() >= want {
+                break;
+            }
             if started.elapsed() > Duration::from_secs(7) {
                 util::log("[versions] 其他版本详情拉取超过 7s，跳过剩余候选");
                 break;
             }
-            let (src_item, resume_ticks, progress_pct) = match (id.item_type.as_str(), ep_match) {
+            let ep_for_cand = ep_match.filter(|ep| {
+                ep.series_id.as_deref().is_none_or(|sid| sid == cand.id)
+            });
+            let (src_item, resume_ticks, progress_pct) = match (id.item_type.as_str(), ep_for_cand) {
                 ("Series", Some(ep)) => (ep, ep.resume_ticks, ep.progress_pct),
                 _ => (cand, cand.resume_ticks, cand.progress_pct),
             };
             let sync_item_id = if id.item_type == "Series" {
-                ep_match.map(|ep| ep.id.clone())
+                ep_for_cand.map(|ep| ep.id.clone())
             } else {
                 Some(cand.id.clone())
             };
-            let (sources, source_error) = if id.item_type == "Series" && ep_match.is_none() {
+            let (sources, source_error) = if id.item_type == "Series" && ep_for_cand.is_none() {
                 (Vec::new(), false)
             } else {
                 match self.item_raw_with_policy(
@@ -2458,6 +2507,25 @@ impl EmbyClient {
                     }
                 }
             };
+            // 空壳过滤：剧集查实际集数（当前集有源可免查），
+            // 电影/单集看媒体源；校验不过不进列表。
+            let episode_total = if id.item_type == "Series" && sources.is_empty() {
+                self.series_episode_total(&cand.id)
+            } else {
+                None
+            };
+            if !version_is_playable(
+                &id.item_type,
+                episode_total,
+                id.item_type == "Series" && !sources.is_empty(),
+                sources.len(),
+            ) {
+                util::log(&format!(
+                    "[versions] {server_name} 空壳版本已过滤 type={} item={} episode_total={episode_total:?} sources={} source_error={source_error}",
+                    id.item_type, cand.id, sources.len()
+                ));
+                continue;
+            }
             out.push(OtherVersionDto {
                 server_id: server_id.to_string(),
                 server_name: server_name.to_string(),
@@ -2476,7 +2544,8 @@ impl EmbyClient {
                 source_error,
             });
         }
-        // 只有单集命中、剧集条目没搜到：也给一行（点进去是单集详情）
+        // 只有单集命中、剧集条目没搜到：也给一行（点进去是单集详情），
+        // 同样要校验媒体源存在，空壳单集不显示。
         if out.is_empty() && id.item_type == "Series" {
             if let Some(ep) = ep_match {
                 let (sources, source_error) = match self.item_raw_with_policy(
@@ -2488,23 +2557,30 @@ impl EmbyClient {
                     Ok(raw) => (self.map_detail(&raw).media_sources, false),
                     Err(_) => (Vec::new(), true),
                 };
-                out.push(OtherVersionDto {
-                    server_id: server_id.to_string(),
-                    server_name: server_name.to_string(),
-                    item_id: ep.id.clone(),
-                    name: ep.series_name.clone().unwrap_or_else(|| ep.name.clone()),
-                    item_type: "Episode".to_string(),
-                    year: ep.year,
-                    match_kind: "title".to_string(),
-                    season_number: id.season_number,
-                    episode_number: id.episode_number,
-                    resume_ticks: ep.resume_ticks,
-                    progress_pct: ep.progress_pct,
-                    played: ep.played,
-                    sync_item_id: Some(ep.id.clone()),
-                    sources,
-                    source_error,
-                });
+                if version_is_playable("Episode", None, false, sources.len()) {
+                    out.push(OtherVersionDto {
+                        server_id: server_id.to_string(),
+                        server_name: server_name.to_string(),
+                        item_id: ep.id.clone(),
+                        name: ep.series_name.clone().unwrap_or_else(|| ep.name.clone()),
+                        item_type: "Episode".to_string(),
+                        year: ep.year,
+                        match_kind: "title".to_string(),
+                        season_number: id.season_number,
+                        episode_number: id.episode_number,
+                        resume_ticks: ep.resume_ticks,
+                        progress_pct: ep.progress_pct,
+                        played: ep.played,
+                        sync_item_id: Some(ep.id.clone()),
+                        sources,
+                        source_error,
+                    });
+                } else {
+                    util::log(&format!(
+                        "[versions] {server_name} 空壳单集版本已过滤 item={}",
+                        ep.id
+                    ));
+                }
             }
         }
         Ok(out)
@@ -3098,6 +3174,23 @@ mod tests {
         ],"TotalRecordCount":1}"#).unwrap();
         let libs = test_client().parse_items_envelope(&views);
         assert_eq!(libs[0].item_type, "CollectionFolder");
+    }
+
+    #[test]
+    fn version_empty_shell_filtered() {
+        // 剧集空壳：集数 0 / 校验不到 -> 不显示；真有集数或当前集有源 -> 显示
+        assert!(!version_is_playable("Series", Some(0), false, 0));
+        assert!(!version_is_playable("Series", None, false, 0));
+        assert!(version_is_playable("Series", Some(12), false, 0));
+        assert!(version_is_playable("Series", None, true, 1));
+        assert!(version_is_playable("Series", Some(0), true, 1));
+        // 电影/单集空壳：无媒体源不显示
+        assert!(!version_is_playable("Movie", None, false, 0));
+        assert!(!version_is_playable("Episode", None, false, 0));
+        assert!(version_is_playable("Movie", None, false, 1));
+        assert!(version_is_playable("Episode", None, false, 2));
+        // 其他类型永不作为版本显示
+        assert!(!version_is_playable("Season", Some(3), true, 1));
     }
 
     #[test]

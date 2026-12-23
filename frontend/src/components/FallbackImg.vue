@@ -2,12 +2,14 @@
 // 图片兜底链（0.6.2）：srcs 依次尝试，error 自动切下一档，
 // 全部失败 emit fail 由父级渲染占位。分集封面/继续观看同根因：
 // 无 tag 的 Primary URL 经图片代理 404，旧版无 @error 直接裂图。
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onBeforeUnmount, onMounted } from 'vue'
 
 const props = defineProps({
   srcs: { type: Array, default: () => [] },
   alt: { type: String, default: '' },
   eager: { type: Boolean, default: false },
+  // fade: 图片加载完成前透明占位（容器已定尺寸），完成再淡入，不溢出不跳动
+  fade: { type: Boolean, default: false },
 })
 const emit = defineEmits(['fail', 'load'])
 const stage = ref(0)
@@ -22,6 +24,16 @@ const src = computed(() => {
 watch(candidates, (next, prev) => {
   if (JSON.stringify(next) !== JSON.stringify(prev)) { clearTimeout(retryTimer); retryTimer = null; stage.value = 0; retry.value = 0 }
 })
+const loaded = ref(false)
+const imgEl = ref(null)
+watch(() => stage.value, () => { loaded.value = false })
+onMounted(() => {
+  if (imgEl.value?.complete && imgEl.value.naturalWidth > 0) loaded.value = true
+})
+function onLoad(event) {
+  loaded.value = true
+  emit('load', event)
+}
 let retryTimer = null
 onBeforeUnmount(() => clearTimeout(retryTimer))
 function onError() {
@@ -33,7 +45,8 @@ function onError() {
 
 <template>
   <img
-    v-if="src" decoding="async" :src="src" :alt="alt" :loading="eager ? 'eager' : 'lazy'" :fetchpriority="eager ? 'high' : 'auto'"
-    @error="onError" @load="emit('load', $event)"
+    v-if="src" ref="imgEl" decoding="async" :src="src" :alt="alt" :loading="eager ? 'eager' : 'lazy'" :fetchpriority="eager ? 'high' : 'auto'"
+    :class="{ 'img-fade': fade, 'img-loaded': loaded }"
+    @error="onError" @load="onLoad"
   />
 </template>

@@ -9,12 +9,14 @@ const navigate = store.navigate
 import { resetAccent } from '../utils/color.js'
 import PosterCard from '../components/PosterCard.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
+import { resumeCalibrationNote } from '../utils/ducklogResume.js'
 import EmptyState from '../components/EmptyState.vue'
 
 const loading = ref(true)
 const error = ref('')
 const items = ref([])
 const removing = ref(null)
+const calibration = ref({}) // item_id -> DuckLog 校准（0.6.19）
 
 async function load() {
   loading.value = true
@@ -22,12 +24,28 @@ async function load() {
   try {
     items.value = await api.getResume()
     store.resumeCount = items.value.length
+    loadCalibration()
   } catch (e) {
     error.value = e.message
     toast(e.message, 'error')
   } finally {
     loading.value = false
   }
+}
+
+// DuckLog 校准 overlay：异步拉，不阻塞列表；无记录/未登录静默无标注。
+async function loadCalibration() {
+  const eps = items.value
+    .filter((it) => it.type === 'Episode' && it.series_id)
+    .map((it) => ({
+      id: it.id, series_id: it.series_id,
+      season_number: it.season_number, episode_number: it.episode_number,
+    }))
+  if (!eps.length || typeof api.calibrateResume !== 'function') return
+  try {
+    const rows = await api.calibrateResume(eps)
+    calibration.value = Object.fromEntries((rows || []).map((r) => [r.item_id, r]))
+  } catch { calibration.value = {} }
 }
 
 async function remove(it) {
@@ -77,6 +95,9 @@ onMounted(() => { resetAccent(); load() })
             :item="it" :index="Math.min(i, 18)"
             @open="navigate('detail', { itemId: it.id })"
           />
+          <p v-if="resumeCalibrationNote(calibration[it.id])" class="continue-calib">
+            {{ resumeCalibrationNote(calibration[it.id]) }}
+          </p>
           <button
             class="continue-remove" :disabled="removing === it.id"
             title="移除观看记录" aria-label="移除观看记录"

@@ -139,6 +139,10 @@ export const api = {
     n.sendNotification({ title, body })
     return true
   },
+  // DuckLog 续播校准（0.6.19）：未登录/无记录回 null/[]，静默用 Emby
+  ducklogWatched: ({ tmdbId = 0, itemId = null } = {}) =>
+    call('get_ducklog_watched', { tmdbId, itemId }, { tmdb_id: tmdbId, item_id: itemId }),
+  calibrateResume: (items) => call('calibrate_resume', { items }, { items }),
   ducklogLogin: () => call('ducklog_login'),
   ducklogLogout: () => call('ducklog_logout'),
 

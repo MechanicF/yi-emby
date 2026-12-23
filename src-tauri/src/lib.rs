@@ -235,6 +235,8 @@ pub fn run() {
             commands::test_proxy,
             commands::danmu_match,
             commands::danmu_comments,
+            commands::get_ducklog_watched,
+            commands::calibrate_resume,
             commands::ducklog_login,
             commands::ducklog_logout,
             commands::check_update,

@@ -41,7 +41,7 @@ function verifyManifest(m) {
 }
 
 async function fetchManifest(fetchFn = fetch, signal) {
-  const res = await fetchFn(MANIFEST_URL, { redirect: 'follow', signal })
+  const res = await fetchFn(MANIFEST_URL, { redirect: 'follow', signal, timeoutMs: 12000 }) // 清单小文件，12s 无响应即判挂死重试
   if (!res.ok) throw new Error(`manifest ${res.status}`)
   const m = await res.json()
   if (!verifyManifest(m)) throw new Error('更新清单验签失败')

@@ -203,29 +203,63 @@ onMounted(async () => {
 // 不用 View Transitions：详情数据异步到达、海报落位时序不稳，
 // FLIP 在 WebView2/浏览器行为一致且可控。
 const flyEl = ref(null)
+const flyImgEl = ref(null)
 let flyTimer = null
+let flyGeneration = 0
+// 封面预加载（0.6.19）：图没加载完不飞入，骨架占位同尺寸顶着，
+// 避免飞入层拿着未加载的图溢出/错位。超时或失败直接放弃飞入。
+function preloadImage(src, timeoutMs = 900) {
+  return new Promise((resolve) => {
+    const img = new Image()
+    let done = false
+    const finish = (ok) => { if (!done) { done = true; resolve(ok) } }
+    const timer = setTimeout(() => finish(false), timeoutMs)
+    img.onload = async () => {
+      clearTimeout(timer)
+      try { await img.decode?.() } catch { /* decode 失败仍可显示 */ }
+      finish(img.naturalWidth > 0)
+    }
+    img.onerror = () => { clearTimeout(timer); finish(false) }
+    img.src = src
+    if (img.complete && img.naturalWidth > 0) { clearTimeout(timer); finish(true) }
+  })
+}
 watch(() => effectiveRoute.value.name, async (name) => {
   if (name !== 'detail' || !store.shared || prefersReducedMotion()) return
   const shared = store.shared
   if (Date.now() - shared.t > 1500) { store.shared = null; return }
+  const gen = ++flyGeneration
+  // 先预加载封面，加载完成才飞入；未完成期间详情骨架占位同尺寸显示
+  const preloaded = await preloadImage(shared.src)
+  if (gen !== flyGeneration) return
+  if (!preloaded) { store.shared = null; return }
   await nextTick()
   // 等详情落位元素出现（最多 ~700ms）
   let target = null
   for (let i = 0; i < 14 && !target; i++) {
     target = document.querySelector('[data-shared-target]')
     if (!target) await new Promise((r) => setTimeout(r, 50))
+    if (gen !== flyGeneration) return
   }
   const el = flyEl.value
-  if (!el) { store.shared = null; return }
+  const img = flyImgEl.value
+  if (!el || !img) { store.shared = null; return }
   const { rect, src } = shared
-  el.src = src
+  img.src = src
   el.style.display = 'block'
   el.style.left = rect.x + 'px'
   el.style.top = rect.y + 'px'
   el.style.width = rect.width + 'px'
   el.style.height = rect.height + 'px'
   el.style.opacity = '1'
-  const finish = () => { el.style.display = 'none'; store.shared = null }
+  const finish = () => {
+    clearTimeout(flyTimer)
+    el.style.display = 'none'
+    img.classList.remove('img-loaded')
+    // 落位元素可能已被完成态海报替换，两个都恢复可见
+    document.querySelectorAll('[data-shared-target]').forEach((n) => { n.style.visibility = '' })
+    store.shared = null
+  }
   if (!target) {
     el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, easing: 'ease' }).onfinish = finish
     return
@@ -233,11 +267,12 @@ watch(() => effectiveRoute.value.name, async (name) => {
   const t = target.getBoundingClientRect()
   // 飞行期间隐藏落位海报，避免双影；落位/兜底时恢复
   target.style.visibility = 'hidden'
-  const restore = () => { target.style.visibility = '' }
   const dx = t.x - rect.x
   const dy = t.y - rect.y
   const sx = t.width / rect.width
   const sy = t.height / rect.height
+  // 图片已预加载完成，淡入后再飞；容器 overflow 裁剪，图不溢出
+  requestAnimationFrame(() => img.classList.add('img-loaded'))
   // 弧线轨迹：中途上抬 + 轻微放大，落位带一点过冲回稳
   const anim = el.animate([
     { transform: 'translate(0,0) scale(1,1)', borderRadius: '12px', opacity: 1, offset: 0 },
@@ -256,10 +291,10 @@ watch(() => effectiveRoute.value.name, async (name) => {
   ], { duration: 540, easing: 'cubic-bezier(.22,.9,.26,1)' })
   clearTimeout(flyTimer)
   anim.onfinish = () => {
-    restore()
+    document.querySelectorAll('[data-shared-target]').forEach((n) => { n.style.visibility = '' })
     el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140 }).onfinish = finish
   }
-  flyTimer = setTimeout(() => { restore(); finish() }, 1000) // 兜底清理
+  flyTimer = setTimeout(finish, 1000) // 兜底清理
 })
 </script>
 
@@ -321,7 +356,9 @@ watch(() => effectiveRoute.value.name, async (name) => {
     </main>
   </div>
 
-  <img decoding="async" ref="flyEl" class="shared-fly" alt="" aria-hidden="true" />
+  <div ref="flyEl" class="shared-fly" aria-hidden="true">
+    <img decoding="async" ref="flyImgEl" class="img-fade" alt="" />
+  </div>
 
   <Sonner />
   <UpdateProgress />
