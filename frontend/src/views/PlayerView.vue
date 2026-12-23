@@ -177,19 +177,38 @@ let resizeObserver = null
 let disposed = false
 let leaving = false
 
-// 切桌面/最小化/Alt-Tab 回来控制条消失（0.6.4）：失焦时隐藏计时
-// 照常跑完，回来后 mousemove 被 mpv 子窗吞掉无法唤出。焦点/可见性
-// 恢复一律重置可见+隐藏计时；失焦暂停计时。
-function onFocusRestore() { if (!disposed && !leaving) { pokeUi(); reportRectBurst() } }
-function onBlurPause() { clearTimeout(hideTimer) }
+// 切桌面/最小化/Alt-Tab 回来控制条消失（0.6.4/0.6.20）：失焦时隐藏
+// 计时照常跑完，回来后 mousemove 被 mpv 子窗吞掉无法唤出。焦点/可见性
+// 恢复一律重显控制条并给更长停留（6s，鼠标在视频区时 DOM 收不到
+// mousemove，3s 太短没来得及移到热区就又消失）；失焦暂停计时。
+// 0.6.20 根因补强：恢复时 mpv 子窗占焦点，主窗 focused=false，
+// 旧 window-state 处理把 restore 当失焦只清计时不重显——见下方监听。
+let restorePokeTimers = []
+function onFocusRestore() {
+  if (disposed || leaving) return
+  pokeUi(6000)
+  reportRectBurst()
+  // 焦点事件可能早于窗口真正可见/重绘，再补两次重显兜底
+  restorePokeTimers.forEach(clearTimeout)
+  restorePokeTimers = [350, 1200].map((ms) => setTimeout(() => {
+    if (!disposed && !leaving && !document.hidden) pokeUi(6000)
+  }, ms))
+}
+function onBlurPause() {
+  clearTimeout(hideTimer)
+  restorePokeTimers.forEach(clearTimeout)
+  restorePokeTimers = []
+}
 function onVisibility() { if (document.hidden) onBlurPause(); else onFocusRestore() }
-function pokeUi() {
+function onPointerMove() { pokeUi() } // 不能直传 pokeUi：event 会被当 holdMs
+function pokeUi(holdMs = 3000) {
+  if (!Number.isFinite(holdMs)) holdMs = 3000
   showUi.value = true
   clearTimeout(hideTimer)
   clearTimeout(blackTimer)
   hideTimer = setTimeout(() => {
     if (!paused.value && !openMenu.value && !error.value) showUi.value = false
-  }, 3000)
+  }, holdMs)
 }
 
 // rect 上报：rAF 合并同帧多次调用（防抖）+ 变化才上报（去重）。
@@ -984,6 +1003,7 @@ onMounted(async () => {
   api.setCaptionColor('player') // 播放页标题栏影院黑
   window.addEventListener('keydown', onKey)
   document.addEventListener('pointerdown', onDocPointerDown)
+  document.addEventListener('pointermove', onPointerMove, { passive: true })
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('focus', onFocusRestore)
   window.addEventListener('blur', onBlurPause)
@@ -1035,9 +1055,16 @@ onMounted(async () => {
     }
   }))
   unlisteners.push(await api.on('window-state', ({ payload }) => {
-    if (disposed) return
-    if (payload?.focused && !payload?.minimized) onFocusRestore()
-    else if (payload && (payload.focused === false || payload.minimized)) onBlurPause()
+    if (disposed || !payload) return
+    // 按事件名区分：restore/show/focus 是回来（焦点常在 mpv 子窗上，
+    // 主窗 focused=false 不等于用户没回来，0.6.20 根因）；blur 是切走，
+    // 不能重显。无事件名时退回可见性判断。
+    const evt = payload.event
+    if (evt) {
+      if (['restore', 'show', 'focus', 'maximize', 'unmaximize', 'leave-full-screen'].includes(evt)) onFocusRestore()
+      else if (['blur', 'minimize', 'hide'].includes(evt)) onBlurPause()
+    } else if (payload.visible !== false && !payload.minimized) onFocusRestore()
+    else onBlurPause()
   }))
   unlisteners.push(await api.on('media-key', ({ payload }) => { if (disposed) return; if (payload?.action === 'toggle') togglePause(); else if (payload?.action === 'next' && nextItem.value) playNext() }))
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
@@ -1065,7 +1092,9 @@ onBeforeUnmount(() => {
   if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
   api.setCaptionColor('light')
   document.removeEventListener('pointerdown', onDocPointerDown)
+  document.removeEventListener('pointermove', onPointerMove)
   clearTimeout(hideTimer)
+  restorePokeTimers.forEach(clearTimeout)
   clearTimeout(blackTimer)
   clearTimeout(resizeTrailTimer)
   stopDanmuClock()

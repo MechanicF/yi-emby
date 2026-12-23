@@ -364,6 +364,7 @@ const listeners = { 'player-state': new Set(), 'player-ended': new Set(), 'playe
 let player = null
 let timer = null
 let mockGen = 0
+let mockUpdateCancelled = false
 let mockSeq = 0
 
 function emit(name, payload) { listeners[name]?.forEach((fn) => fn({ payload })) }
@@ -615,9 +616,11 @@ export const mock = {
     if (item) item.is_favorite = !!favorite
     return { item_id, is_favorite: !!favorite, ducklog_status: 'synced', ducklog_message: '已同步 DuckLog 收藏' }
   },
+  async cancel_update() { mockUpdateCancelled = true; return null },
   async check_update({ op_id } = {}) {
+    mockUpdateCancelled = false
     await delay(350)
-    return location.hash === '#update-progress' ? { version: '0.6.18', notes: '增量更新' } : null
+    return location.hash === '#update-progress' ? { version: '0.6.20', notes: '增量更新' } : null
   },
   async install_update({ op_id } = {}) {
     if (location.hash !== '#update-progress') { await delay(200); return }
@@ -625,6 +628,7 @@ export const mock = {
     emit('update-progress', { op_id, stage: '正在检查增量更新', transferred: 0, total: 0, percent: 0 })
     await delay(450)
     for (let i = 1; i <= 10; i++) {
+      if (mockUpdateCancelled) throw new Error('已取消更新')
       const transferred = Math.round(total * i / 10)
       emit('update-progress', {
         op_id,

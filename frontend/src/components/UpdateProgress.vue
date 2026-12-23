@@ -4,7 +4,7 @@ import { storeToRefs } from 'pinia'
 import { useUpdateStore } from '../stores/update.js'
 
 const update = useUpdateStore()
-const { visible, busy, failed, cancelled, version, message, progress, determinate, percent } = storeToRefs(update)
+const { visible, busy, failed, cancelled, version, message, progress, determinate, percent, promptVisible, promptVersion, cancelling } = storeToRefs(update)
 
 const fmtMB = (n) => `${(Number(n || 0) / 1048576).toFixed(1)} MB`
 const speed = computed(() => {
@@ -15,6 +15,16 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
 </script>
 
 <template>
+  <!-- 非阻塞更新提示卡（0.6.20）：只在窗口可见时由 App.vue 触发显示，
+       不抢窗口、不遮主界面；点立即更新后切换为下方进度卡 -->
+  <section v-if="promptVisible && !visible" class="update-card" role="status" aria-live="polite" data-qa="update-prompt">
+    <div class="update-head"><b>有新版本 {{ promptVersion }}</b></div>
+    <div class="update-stage">现在下载安装并重启吗？下载进度会显示在这里，不影响继续使用。</div>
+    <div class="update-actions">
+      <button type="button" @click="update.dismissPrompt()">稍后</button>
+      <button type="button" class="primary" @click="update.acceptPrompt()">立即更新</button>
+    </div>
+  </section>
   <section v-if="visible" class="update-card" role="status" aria-live="polite" data-qa="update-progress">
     <div class="update-head">
       <b>{{ title }}</b>
@@ -30,7 +40,7 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
       {{ fmtMB(progress.transferred) }} / {{ fmtMB(progress.total) }}<template v-if="speed"> · {{ speed }}</template>
     </div>
     <div class="update-actions">
-      <button v-if="busy" type="button" @click="update.cancel()">取消更新</button>
+      <button v-if="busy" type="button" :disabled="cancelling" @click="update.cancel()">{{ cancelling ? '取消中…' : '取消更新' }}</button>
       <template v-else>
         <button v-if="failed || cancelled" type="button" @click="update.checkAndInstall()">重试更新</button>
         <button v-if="failed" type="button" @click="update.openManualDownload()">手动下载最新版</button>
@@ -74,7 +84,14 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
   font: inherit;
   font-size: 13px;
 }
+.update-actions button:disabled { opacity: .55; cursor: default; }
 .update-actions button:hover { border-color: var(--accent, #2456e6); color: var(--accent, #2456e6); }
+.update-actions button.primary {
+  border-color: var(--accent, #2456e6);
+  background: var(--accent, #2456e6);
+  color: #fff;
+}
+.update-actions button.primary:hover { color: #fff; filter: brightness(1.08); }
 @keyframes update-slide {
   0% { transform: translateX(-110%); }
   55% { transform: translateX(105%); }

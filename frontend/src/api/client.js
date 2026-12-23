@@ -123,6 +123,11 @@ export const api = {
   checkUpdate: (opId) => call('check_update', { op_id: opId || '' }),
   installUpdate: (opId) => call('install_update', { op_id: opId || '' }),
   cancelUpdate: () => call('cancel_update').catch(() => {}),
+  // 主进程窗口状态（minimized/visible/focused），更新提示延后判断用
+  getWindowState: async () => {
+    if (isElectron) return window.yiemby?.window?.getState?.() ?? null
+    return null
+  },
   testProxy: (proxyUrl) => call('test_proxy', { proxyUrl: proxyUrl || null }),
   pickDirectory: async () => {
     if (isElectron) return window.yiemby?.pickDirectory?.() ?? null

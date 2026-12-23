@@ -71,6 +71,11 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
   const stage = path.join(app.getPath('userData'), 'update-stage')
   fs.rmSync(stage, { recursive: true, force: true })
   fs.mkdirSync(stage, { recursive: true })
+  // 预检安装目录可写（0.6.20）：不可写时增量注定在 helper 替换
+  // 阶段静默失败，不如下载前就明确报错回退完整安装包并说明原因。
+  try { fs.accessSync(resources, fs.constants.W_OK) } catch {
+    throw new Error('安装目录不可写，增量更新无法替换文件')
+  }
   const plan = []
   const todo = manifest.files.filter((f) => {
     const target = path.join(resources, f.path)
@@ -86,7 +91,13 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
       ? Math.round(transferred / Math.max(0.1, (Date.now() - startedAt) / 1000))
       : 0,
   })
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  // 重试等待可被取消立即打断（0.6.20），不等满 700/1400ms
+  const sleep = (ms) => new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('已取消更新'))
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    const onAbort = () => { clearTimeout(timer); reject(new Error('已取消更新')) }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
   for (const f of todo) {
     const target = path.join(resources, f.path)
     const staged = path.join(stage, f.path)
@@ -102,9 +113,12 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
         const res = await (opts.fetchFn || fetch)(f.url, { redirect: 'follow', signal })
         if (!res.ok) throw new Error(`下载更新文件失败（HTTP ${res.status}）`)
         const out = fs.createWriteStream(staged)
+        let outError = null
+        out.on('error', (e) => { outError = e }) // 无监听时磁盘错误会成未捕获异常打崩主进程
         let fileBytes = 0
         try {
           for await (const chunk of res.body) {
+            if (outError) throw outError
             if (signal?.aborted) throw new Error('已取消更新')
             fileBytes += chunk.length
             transferred += chunk.length
@@ -133,6 +147,7 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
             await new Promise((resolve) => { out.once('finish', resolve); out.once('error', resolve); out.end() })
           }
         }
+        if (outError) throw outError
         if (fileBytes !== f.size) throw new Error(`更新文件不完整（${fileBytes}/${f.size} 字节）`)
         emit('正在校验增量更新')
         if (sha256File(staged) !== f.sha256) throw new Error('更新文件校验失败')
@@ -154,7 +169,8 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
   if (!plan.length) return false
   const planPath = path.join(stage, 'plan.json')
   fs.writeFileSync(planPath, JSON.stringify({
-    pid: opts.pid || process.pid, exe: opts.exe || process.execPath, files: plan,
+    pid: opts.pid || process.pid, exe: opts.exe || process.execPath,
+    version: manifest.version, files: plan,
   }))
   const helperDst = path.join(stage, 'update-helper.js')
   fs.copyFileSync(path.join(__dirname, 'update-helper.js'), helperDst)

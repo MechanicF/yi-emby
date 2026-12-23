@@ -13,6 +13,7 @@ import TopBar from './components/TopBar.vue'
 import WindowControls from './components/WindowControls.vue'
 import Sonner from './components/ui/Sonner.vue'
 import UpdateProgress from './components/UpdateProgress.vue'
+import ConfirmDialog from './components/ConfirmDialog.vue'
 import { useUpdateStore } from './stores/update.js'
 // 命令面板懒加载：cmdk 不进首屏，Ctrl+K 前已 idle 预取
 const CommandPalette = defineAsyncComponent(() => import('./components/CommandPalette.vue'))
@@ -108,6 +109,54 @@ watch(() => store.route?.name, (name) => {
   nextTick(() => { setupReveal(); setTimeout(setupReveal, 400) })
 })
 
+// 等窗口真正可见再提示更新（0.6.20）：最小化/隐藏期间不弹任何东西，
+// 恢复可见后才显示应用内提示卡。document.hidden 在最小化时为 true；
+// window-state 事件兜底（部分平台 hidden 切换滞后）。
+async function waitForWindowVisible() {
+  const isHiddenNow = async () => {
+    if (document.hidden) return true
+    try {
+      const st = await api.getWindowState()
+      if (st && (st.minimized || st.visible === false)) return true
+    } catch { /* 状态拿不到时只看 document.hidden */ }
+    return false
+  }
+  if (!(await isHiddenNow())) return
+  return new Promise((resolve) => {
+    let done = false
+    let offState = null
+    const finish = async () => {
+      if (done || (await isHiddenNow())) return
+      done = true
+      document.removeEventListener('visibilitychange', finish)
+      window.removeEventListener('focus', finish)
+      try { offState?.() } catch { /* 已注销 */ }
+      resolve()
+    }
+    document.addEventListener('visibilitychange', finish)
+    window.addEventListener('focus', finish)
+    api.on('window-state', ({ payload }) => {
+      // 主进程状态为准，不再叠加 document.hidden（其翻转可能滞后致悬挂）
+      if (payload && !payload.minimized && payload.visible !== false) {
+        if (done) return
+        done = true
+        document.removeEventListener('visibilitychange', finish)
+        window.removeEventListener('focus', finish)
+        try { offState?.() } catch { /* 已注销 */ }
+        resolve()
+      }
+    }).then((off) => { offState = off; if (done) { try { off() } catch {} } }).catch(() => {})
+    // 兜底超时：10 分钟仍未恢复也放行，提示卡非阻塞不会遮白窗口
+    setTimeout(() => {
+      if (done) return
+      done = true
+      document.removeEventListener('visibilitychange', finish)
+      window.removeEventListener('focus', finish)
+      try { offState?.() } catch { /* 已注销 */ }
+      resolve()
+    }, 10 * 60 * 1000)
+  })
+}
 onMounted(async () => {
   document.title = api.appVersion ? `壹Emby v${api.appVersion}` : '壹Emby'
   applyLightTheme()
@@ -130,6 +179,9 @@ onMounted(async () => {
     await nextTick()
     setupReveal()
   }
+  api.on('update-helper-failed', () => {
+    toast('增量更新替换失败，已回滚旧版本。可在设置里重试更新，或手动下载最新版安装', 'error')
+  }).catch(() => {})
   // 注意：不要在这里再发一次 getHome——HomeView 自己会加载并填充
   // store.views；双发重请求曾让慢服务器首页雪上加霜（2026-12-22 真机转圈）。
   // 启动静默检查更新（失败不打扰）
@@ -139,9 +191,11 @@ onMounted(async () => {
         const u = await updateStore.checkOnly()
         if (u?.version) {
           try { await api.notify('壹Emby 有新版本', `版本 ${u.version} 可用`) } catch { /* 静默 */ }
-        }
-        if (u?.version && window.confirm(`壹Emby 有新版本 ${u.version}，现在下载安装并重启吗？`)) {
-          await updateStore.install(u.version)
+          // 非阻塞提示卡替代 window.confirm：原生模态弹窗在最小化
+          // 期间弹出会把窗口带回前台并阻塞渲染，主窗口白屏只剩弹窗
+          // （真机实锤）。等窗口可见后再提示，卡片在右下角不遮界面。
+          await waitForWindowVisible()
+          updateStore.offerUpdate(u.version)
         }
       } catch { /* 静默 */ }
     }, 4000)
@@ -173,6 +227,8 @@ onMounted(async () => {
     else if (qaHash === '#continue') navigate('continue', {}, { replace: true })
     else if (qaHash === '#servers') navigate('servers', {}, { replace: true })
     else if (qaHash === '#update-progress') setTimeout(() => updateStore.checkAndInstall().catch(() => {}), 600)
+    else if (qaHash === '#update-prompt') setTimeout(() => updateStore.offerUpdate('0.6.20'), 600)
+    else if (qaHash === '#update-prompt-wait') setTimeout(async () => { await waitForWindowVisible(); updateStore.offerUpdate('0.6.20') }, 1500)
     else if (qaHash === '#welcome') { store.servers = []; navigate('servers', {}, { replace: true }) }
     else if (qaHash === '#detail-movie') {
       // 真人电影详情（超长音轨名 mock）+ 自动展开音轨下拉
@@ -362,5 +418,6 @@ watch(() => effectiveRoute.value.name, async (name) => {
 
   <Sonner />
   <UpdateProgress />
+  <ConfirmDialog />
   <CommandPalette />
 </template>

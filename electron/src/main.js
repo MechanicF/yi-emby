@@ -32,6 +32,13 @@ const { registerMenuOverlay, hideMenu } = require('./menu-overlay')
 const APP_NAME = '壹Emby'
 const isDev = !app.isPackaged
 
+// 0.6.20 最小化恢复白屏：Chromium 原生窗口遮挡检测在 Windows 上会把
+// 最小化/被遮挡的窗口标记为 occluded 并停绘，恢复时偶发只剩底色
+// （真机实锤：最小化期间弹更新提示，恢复后整屏底色+弹窗）。
+// 关掉该检测（Electron 社区对白屏的通行修法），配合 restore/show
+// 时 invalidate 强制重绘双保险。必须在 app ready 前设置。
+try { app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion') } catch {}
+
 // ---------------------------------------------------------------- paths
 
 /** Dir that holds sidecar/mpv/shaders/mpv-scripts at runtime. */
@@ -170,6 +177,8 @@ let powerBlockerId = null
 let updateAbort = null
 let updateCancelToken = null
 let updateBusy = false // DS P2：check/install 全局互斥，防取消令牌被覆盖、updater 单例被并发重设
+let updateOpId = '' // 当前更新操作 id，取消时广播「取消中」给前端即时反馈
+let updateBackground = null // 取消竞速后仍在后台 settle 的全量操作，下次更新前必须等它停
 function createWindow() {
   const state = loadWindowState(app.getPath('userData'), screen)
   const win = new BrowserWindow({
@@ -201,9 +210,25 @@ function createWindow() {
   if (state.fullscreen) win.setFullScreen(true)
   win.once('ready-to-show', () => win.show())
 
-  const pushState = () => sendEvent('window-state', windowStatePayload(win))
   for (const evt of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'focus', 'blur', 'resize', 'minimize', 'restore', 'show', 'hide']) {
-    win.on(evt, pushState)
+    // 带事件名：前端区分 blur（切走）与 restore/show（回来），
+    // 两者 payload 都可能 visible=true focused=false。
+    win.on(evt, () => sendEvent('window-state', { ...windowStatePayload(win), event: evt }))
+  }
+  // 恢复可见时强制重绘（0.6.20）：最小化/遮挡期间合成器停绘，
+  // 恢复瞬间可能只剩 backgroundColor 底色。invalidate 让渲染进程
+  // 整窗重绘；下一帧再补一次，覆盖恢复动画期间的尺寸变化。
+  const repaint = () => {
+    if (win.isDestroyed() || win.isMinimized()) return
+    try { win.webContents.invalidate() } catch {}
+    setTimeout(() => {
+      if (!win.isDestroyed() && !win.isMinimized()) {
+        try { win.webContents.invalidate() } catch {}
+      }
+    }, 120)
+  }
+  for (const evt of ['restore', 'show', 'focus', 'maximize', 'unmaximize', 'leave-full-screen']) {
+    win.on(evt, repaint)
   }
   win.on('closed', () => {
     if (mainWindow === win) mainWindow = null
@@ -255,8 +280,14 @@ function registerIpc() {
     if (!sidecar) throw new Error('sidecar not initialised')
     // 热更新走 electron-updater（GitHub Releases），不进 sidecar
     if (cmd === 'cancel_update') {
+      // 0.6.20 取消响应：先广播「取消中」让界面立即锁定反馈，
+      // 再 abort 增量链 + cancel 全量令牌；各等待点均可被 abort
+      // 打断（清单/下载/重试等待/全量检查与下载竞速），锁在
+      // finally 释放回 idle，不等网络自然超时。
+      log.info('[update] cancel requested by user')
+      sendEvent('update-progress', { stage: '正在取消更新…', transferred: 0, total: 0, percent: 0, cancelling: true, op_id: updateOpId })
       updateAbort?.abort()
-      updateCancelToken?.cancel()
+      try { updateCancelToken?.cancel() } catch {}
       return null
     }
     if (cmd === 'check_update' || cmd === 'install_update') {
@@ -268,22 +299,39 @@ function registerIpc() {
       updateBusy = true
       updateAbort = new AbortController() // DS P1：取消覆盖检查/清单重试/增量下载全程
       const opId = typeof args?.op_id === 'string' ? args.op_id : ''
+      updateOpId = opId
       // 0.6.18：更新每个环节都进日志（阶段变化/整数百分比），
       // 增量失败回退完整包时日志与界面同时写明原因，禁止静默回退。
       let lastLoggedStage = ''
       let lastLoggedPercent = -1
+      let lastEmitAt = 0
       const emitUpdate = (payload) => {
         const stage = payload.stage || ''
         const percent = Math.floor(payload.percent || 0)
-        if (stage !== lastLoggedStage || (payload.total > 0 && percent !== lastLoggedPercent)) {
+        const stageChanged = stage !== lastLoggedStage
+        if (stageChanged || (payload.total > 0 && percent !== lastLoggedPercent)) {
           log.info(`[update] stage=${stage} transferred=${payload.transferred || 0} total=${payload.total || 0} percent=${percent}`)
           lastLoggedStage = stage
           lastLoggedPercent = percent
         }
+        // 同阶段字节进度节流 120ms：逐 chunk 发 IPC 会淹没渲染进程，
+        // 取消点击与反馈都被排队（取消慢的体感来源之一）。
+        const now = Date.now()
+        if (!stageChanged && !payload.cancelled && percent < 100 && now - lastEmitAt < 120) return
+        lastEmitAt = now
         sendEvent('update-progress', { ...payload, op_id: opId })
       }
       try { emitUpdate({ stage: cmd === 'install_update' ? '正在准备下载更新' : '正在检查更新', transferred: 0, total: 0, percent: 0 }) } catch {}
       try {
+      if (updateBackground) {
+        emitUpdate({ stage: '正在等待上次更新停止…', transferred: 0, total: 0, percent: 0 })
+        const settled = await Promise.race([
+          updateBackground.then(() => true),
+          new Promise((r) => setTimeout(() => r(false), 15000)),
+        ])
+        if (!settled) throw new Error('上次更新尚未完全停止，请稍候再重试')
+        if (abortSignal.aborted) throw new Error('已取消更新')
+      }
       const hot = require('./hot-update')
       const { friendlyUpdateError, isCancelled } = require('./update-error')
       const getAutoUpdater = () => {
@@ -310,7 +358,17 @@ function registerIpc() {
       // 落盘已加密，主进程不读 config 明文）。
       const { proxyConfigFromSettings, createUpdateFetch, applyProxyToSession } = require('./update-net')
       let settings = null
-      try { settings = await Promise.race([sidecar.invoke('get_settings', {}), new Promise((_, rej) => setTimeout(() => rej(new Error('get_settings timeout')), 5000))]) } catch (e) { log.error('[update] get_settings failed, use system proxy:', e) }
+      try {
+        settings = await Promise.race([
+          sidecar.invoke('get_settings', {}),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('get_settings timeout')), 5000)),
+          new Promise((_, rej) => abortSignal.addEventListener('abort', () => rej(new Error('已取消更新')), { once: true })),
+        ])
+      } catch (e) {
+        if (abortSignal.aborted) throw new Error('已取消更新')
+        log.error('[update] get_settings failed, use system proxy:', e)
+      }
+      if (abortSignal.aborted) throw new Error('已取消更新')
       const proxyCfg = proxyConfigFromSettings(settings)
       let updateNotice = null
       let updateFetch = null
@@ -318,11 +376,30 @@ function registerIpc() {
         await applyProxyToSession(session.defaultSession, proxyCfg, (m) => log.info(m))
         const directSession = session.fromPartition('yiemby-update-direct')
         await directSession.setProxy({ mode: 'direct' })
-        updateFetch = createUpdateFetch({
+        const primaryFetch = createUpdateFetch({
           session: session.defaultSession, directSession, proxyCfg,
           log: (m) => log.error(m),
           onNotice: (m) => { updateNotice = m; emitUpdate( { stage: m, transferred: 0, total: 0, percent: 0 }) },
         })
+        const directFetch = createUpdateFetch({
+          session: directSession, directSession: null, proxyCfg: { mode: 'direct' },
+          log: (m) => log.error(m),
+        })
+        // 增量真走通（0.6.20）：同一 URL 第 3 次请求起强制直连。
+        // 覆盖代理回 200 假内容（验签/校验失败）、代理截断下载等
+        // 「HTTP 成功但内容坏」的情形——此前这类失败重试仍走同一
+        // 坏代理，三次全灭后回退完整安装包。请求计数而非失败计数，
+        // 因为坏内容在 hot-update 内才暴露、fetch 层感知不到。
+        const urlRequests = new Map()
+        updateFetch = async (url, opts = {}) => {
+          const n = (urlRequests.get(url) || 0) + 1
+          urlRequests.set(url, n)
+          if (n >= 3 && proxyCfg.mode !== 'direct' && !opts.signal?.aborted) {
+            log.info(`[update] delta fetch attempt ${n} via direct: ${url}`)
+            return directFetch(url, opts)
+          }
+          return primaryFetch(url, opts)
+        }
       } catch (e) {
         log.error('[update] apply proxy failed, fallback to direct fetch:', e)
         updateFetch = null
@@ -330,21 +407,43 @@ function registerIpc() {
       // 全量通道同理：代理网络失败时切直连重试一次，事后恢复设置代理
       // 0.6.19：全量检查看门狗，electron-updater 无内置超时，
       // 代理挂住时 checkForUpdates 永不 settle 会锁死 updateBusy。
+      // 取消竞速（0.6.20）：electron-updater 的 check/download 在
+      // token cancel 后可能迟迟不 settle。abort 后给 5 秒宽限等它
+      // 真停，仍不 settle 就按已取消收口释放互斥锁——下载令牌已
+      // 取消，后台不会继续装；用户可立即重试，不再干等 30 秒。
+      const raceCancel = (promise) => {
+        if (abortSignal.aborted) return Promise.reject(new Error('已取消更新'))
+        let graceTimer = null
+        const cancelPromise = new Promise((_, rej) => {
+          abortSignal.addEventListener('abort', () => {
+            graceTimer = setTimeout(() => rej(new Error('已取消更新')), 5000)
+          }, { once: true })
+        })
+        return Promise.race([promise, cancelPromise]).catch((e) => {
+          if (e?.message === '已取消更新') {
+            // 后台全量操作可能还在跑：登记之，下次更新前等待其 settle，
+            // 防 electron-updater 单例被新旧操作同时驱动。
+            updateBackground = Promise.resolve(promise).catch(() => {})
+            updateBackground.finally(() => { updateBackground = null })
+          }
+          throw e
+        }).finally(() => clearTimeout(graceTimer))
+      }
       const checkFullWithTimeout = async (autoUpdater) => {
         let timer
         try {
-          return await Promise.race([
+          return await raceCancel(Promise.race([
             withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken)),
             new Promise((_, rej) => { timer = setTimeout(() => {
               try { updateCancelToken?.cancel() } catch {}
               const e = new Error('连接更新服务器超时（30 秒无响应），请检查代理后重试'); e.code = 'UPDATE_TIMEOUT'; rej(e)
             }, 30000) }),
-          ])
+          ]))
         } finally { clearTimeout(timer) }
       }
       const withDirectFallback = async (fn) => {
         try { return await fn() } catch (e) {
-          const cancelled = !!updateCancelToken?.cancelled
+          const cancelled = !!checkToken?.cancelled || abortSignal.aborted
           if (cancelled || !proxyCfg || proxyCfg.mode === 'direct') throw e
           log.error('[update] full channel via proxy failed, retry direct once:', e)
           if (!updateNotice) {
@@ -360,20 +459,21 @@ function registerIpc() {
       let delta = null
       let deltaCheckError = null
       for (let attempt = 1; attempt <= 3 && !delta; attempt++) {
-        if (updateAbort.signal.aborted) throw new Error('已取消更新')
+        if (abortSignal.aborted) throw new Error('已取消更新')
         try {
           emitUpdate( { stage: attempt === 1 ? '正在检查增量更新' : `增量清单拉取失败，正在重试（${attempt}/3）`, transferred: 0, total: 0, percent: 0 })
-          delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined, updateAbort.signal)
+          delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined, abortSignal)
         } catch (e) {
           deltaCheckError = e
           log.error(`[update] manifest check attempt ${attempt}/3 failed:`, e)
-          if (updateAbort.signal.aborted) throw new Error('已取消更新')
+          if (abortSignal.aborted) throw new Error('已取消更新')
           if (attempt < 3) await new Promise((r) => {
             const timer = setTimeout(r, 700 * attempt)
-            updateAbort.signal.addEventListener('abort', () => { clearTimeout(timer); r() }, { once: true })
+            abortSignal.addEventListener('abort', () => { clearTimeout(timer); r() }, { once: true })
           })
         }
       }
+      if (delta) log.info(`[update] delta manifest ok version=${delta.manifest.version} current=${app.getVersion()} hasUpdate=${delta.hasUpdate}`)
       if (!delta) {
         // DS P2：check_update 同样禁止静默回退，检查阶段就写明原因。
         updateNotice = `增量清单拉取失败（${friendlyUpdateError(deltaCheckError, 'check')}），改用完整安装包`
@@ -402,8 +502,9 @@ function registerIpc() {
       if (delta?.hasUpdate) {
         try {
           emitUpdate( { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
+          log.info(`[update] delta install start version=${delta.manifest.version} files=${delta.manifest.files.length}`)
           const deltaDone = await hot.installDeltaUpdate(app, delta.manifest,
-            (pr) => emitUpdate( pr), updateAbort.signal,
+            (pr) => emitUpdate( pr), abortSignal,
             { fetchFn: updateFetch || undefined, log: (m) => log.error(m) })
           if (!deltaDone) {
             // 清单版本更新但文件已全部一致：无需再弹完整安装包。
@@ -415,7 +516,7 @@ function registerIpc() {
           setTimeout(() => app.quit(), 300)
           return null
         } catch (e) {
-          if (updateAbort.signal.aborted || isCancelled(e)) {
+          if (abortSignal.aborted || isCancelled(e)) {
             emitUpdate( { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
             throw new Error('已取消更新')
           }
@@ -447,12 +548,12 @@ function registerIpc() {
         })
         autoUpdater.on('download-progress', onProgress)
         try {
-          await withDirectFallback(() => autoUpdater.downloadUpdate(updateCancelToken))
+          await raceCancel(withDirectFallback(() => autoUpdater.downloadUpdate(downloadToken)))
         } finally {
           autoUpdater.removeListener('download-progress', onProgress)
         }
       } catch (e) {
-        if (updateCancelToken?.cancelled || isCancelled(e)) {
+        if (downloadToken?.cancelled || isCancelled(e)) {
           emitUpdate( { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
           throw new Error('已取消更新')
         }
@@ -468,6 +569,7 @@ function registerIpc() {
       } finally {
         updateBusy = false
         updateAbort = null
+        updateOpId = ''
       }
     }
     // powerSaveBlocker：播放中防息屏，暂停/停播释放
@@ -506,7 +608,18 @@ function registerIpc() {
   // 系统通知（更新提醒；0.6.10 前走 Tauri notification 插件，Electron 下静默失效）
   ipcMain.handle('yiemby:notify', (_evt, title, body) => {
     if (!Notification.isSupported()) return false
-    new Notification({ title: String(title || '壹Emby'), body: String(body || '') }).show()
+    const n = new Notification({ title: String(title || '壹Emby'), body: String(body || '') })
+    // 点通知恢复主窗口并重绘（0.6.20）：最小化时收到更新通知，
+    // 点击应回到完整界面，而不是白屏+弹窗。
+    n.on('click', () => {
+      const w = win()
+      if (!w) return
+      if (w.isMinimized()) w.restore()
+      w.show()
+      w.focus()
+      try { w.webContents.invalidate() } catch {}
+    })
+    n.show()
     return true
   })
 }
@@ -520,7 +633,9 @@ if (!app.requestSingleInstanceLock()) {
   app.on('second-instance', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
       mainWindow.focus()
+      try { mainWindow.webContents.invalidate() } catch {}
     }
   })
 
@@ -543,6 +658,21 @@ if (!app.requestSingleInstanceLock()) {
 
     registerIpc()
     const win = createWindow()
+    // 增量 helper 结果标记（0.6.20）：替换失败回滚不再静默，
+    // 下次启动读标记提示用户（成功静默，版本号已可见）。
+    try {
+      const resultPath = path.join(app.getPath('userData'), 'update-stage', 'update-result.json')
+      if (fs.existsSync(resultPath)) {
+        const r = JSON.parse(fs.readFileSync(resultPath, 'utf8'))
+        log.info(`[update] helper result ok=${r.ok} version=${r.version} error=${r.error || ''}`)
+        fs.rmSync(resultPath, { force: true })
+        if (!r.ok) {
+          win.webContents.once('did-finish-load', () => {
+            setTimeout(() => sendEvent('update-helper-failed', { version: r.version || '' }), 1500)
+          })
+        }
+      }
+    } catch (e) { log.error('[update] read helper result failed:', e) }
     registerMenuOverlay(() => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null), sendEvent)
     sidecar = createSidecar(win)
     try {

@@ -20,6 +20,11 @@ export const useUpdateStore = defineStore('update', {
     progress: emptyProgress(),
     silentCheck: false,
     opId: '',
+    // 启动检查发现新版时的非阻塞提示卡（0.6.20，替代 window.confirm
+    // 原生模态弹窗——最小化期间弹出会把窗口带回前台且阻塞渲染致白屏）
+    promptVisible: false,
+    promptVersion: '',
+    cancelling: false, // 取消中反馈（0.6.20）：点取消立即锁定按钮+文案，进度事件不得覆盖
   }),
   getters: {
     determinate: (s) => Number(s.progress.total) > 0,
@@ -35,6 +40,16 @@ export const useUpdateStore = defineStore('update', {
     },
     applyProgress(payload) {
       if (!payload) return
+      if (payload.cancelling) {
+        this.cancelling = true
+        this.message = '正在取消更新…'
+        this.progress = { ...this.progress, stage: '正在取消更新…', bytesPerSecond: 0 }
+        this.visible = true
+        return
+      }
+      // 取消中：在途下载的进度事件不得把「正在取消」刷回「正在下载」，
+      // 否则用户以为取消无效反复点（真机反馈取消慢/没反应）。
+      if (this.cancelling && !payload.cancelled) return
       if (payload.op_id && this.opId && payload.op_id !== this.opId) return // DS P1：旧操作事件不污染新进度
       const prev = this.progress
       const hasBytes = Number(payload.total) > 0
@@ -50,8 +65,10 @@ export const useUpdateStore = defineStore('update', {
       }
       if (payload.stage) this.message = payload.stage
       if (payload.cancelled) {
+        // 只标记，不提前释放 busy：invoke 随后抛错由 fail() 收口，
+        // 提前放行会让重试与旧操作收尾竞态互相覆盖状态。
         this.cancelled = true
-        this.busy = false
+        this.cancelling = false
         this.visible = true
       } else if (!this.silentCheck) {
         this.visible = true
@@ -59,6 +76,7 @@ export const useUpdateStore = defineStore('update', {
     },
     begin({ visible = true, stage = '正在检查更新', version = '' } = {}) {
       this.busy = true
+      this.cancelling = false
       this.failed = false
       this.cancelled = false
       this.visible = visible
@@ -69,12 +87,14 @@ export const useUpdateStore = defineStore('update', {
     },
     finish(message) {
       this.busy = false
+      this.cancelling = false
       this.silentCheck = false
       if (message) this.message = message
     },
     fail(error) {
       const message = error?.message || '更新失败，请稍后重试'
       this.busy = false
+      this.cancelling = false
       this.silentCheck = false
       this.visible = true
       if (message === '已取消更新') {
@@ -103,6 +123,7 @@ export const useUpdateStore = defineStore('update', {
         return update
       } catch (e) {
         this.busy = false
+        this.cancelling = false
         if (this.silentCheck) this.visible = false
         this.silentCheck = false
         console.warn('[update] silent check failed', e)
@@ -111,6 +132,7 @@ export const useUpdateStore = defineStore('update', {
     },
     async install(version = '') {
       if (this.busy) return
+      this.promptVisible = false
       await this.ensureListener()
       this.silentCheck = false
       this.begin({ visible: true, stage: '正在准备下载更新', version })
@@ -125,6 +147,7 @@ export const useUpdateStore = defineStore('update', {
     },
     async checkAndInstall() {
       if (this.busy) return null
+      this.promptVisible = false
       await this.ensureListener()
       this.silentCheck = false
       this.begin({ visible: true, stage: '正在检查更新' })
@@ -156,13 +179,29 @@ export const useUpdateStore = defineStore('update', {
       return update
     },
     async cancel() {
-      if (!this.busy) return
+      if (!this.busy || this.cancelling) return
+      // 立即反馈：按钮禁用+文案锁定，不等后端 settle 才有反应
+      this.cancelling = true
       this.message = '正在取消更新…'
-      this.progress = { ...this.progress, stage: '正在取消更新…' }
-      await api.cancelUpdate()
+      this.progress = { ...this.progress, stage: '正在取消更新…', bytesPerSecond: 0 }
+      this.visible = true
+      try { await api.cancelUpdate() } catch { /* 后端 settle 后由 fail/finish 收口 */ }
     },
     dismiss() {
       if (!this.busy) this.visible = false
+    },
+    offerUpdate(version) {
+      if (!version || this.busy) return
+      this.promptVersion = version
+      this.promptVisible = true
+    },
+    dismissPrompt() {
+      this.promptVisible = false
+    },
+    async acceptPrompt() {
+      const version = this.promptVersion
+      this.promptVisible = false
+      await this.install(version)
     },
     openManualDownload() {
       window.open('https://github.com/MechanicF/yi-emby/releases/latest', '_blank')

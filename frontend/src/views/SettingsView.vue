@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useUpdateStore } from '../stores/update.js'
+import { confirmDialog } from '../stores/confirm.js'
 import { api } from '../api/client.js'
 import { useAppStore } from '../stores/app.js'
 import { toast } from '../utils/toast.js'
@@ -224,8 +225,12 @@ const CACHE_ROWS = [
   { kind: 'play', field: 'play_bytes', label: '播放缓存', desc: '播放时预读的影片数据' },
   { kind: 'screenshot', field: 'screenshot_bytes', label: '截图文件', desc: '播放截图（清理会删截图）' },
 ]
-function toggleIgnoreSsl(next) {
-  if (next && !window.confirm('忽略 SSL 证书校验会降低连接安全性，仅建议自签证书服务器使用。确定开启？')) return
+async function toggleIgnoreSsl(next) {
+  if (next && !(await confirmDialog({
+    title: '开启忽略 SSL 证书校验？',
+    message: '忽略 SSL 证书校验会降低连接安全性，仅建议自签证书服务器使用。',
+    confirmText: '确定开启',
+  }))) return
   form.value.ignore_ssl = !!next
 }
 const cacheStats = ref(null)
@@ -238,7 +243,12 @@ const fmtBytes = (n) => {
 }
 async function loadCacheStats() { try { cacheStats.value = await api.cacheStats() } catch { cacheStats.value = null } }
 async function clearCacheKind(kind, label) {
-  if (!window.confirm(`确定清理${label}？此操作不可恢复。`)) return
+  if (!(await confirmDialog({
+    title: `清理${label}？`,
+    message: '此操作不可恢复。',
+    confirmText: '确定清理',
+    danger: true,
+  }))) return
   try { const freed = await api.clearCache(kind); toast(`已清理${label}，释放 ${fmtBytes(freed)}`); await loadCacheStats() }
   catch (e) { toast(`清理失败：${e?.message || e}`, 'error') }
 }
