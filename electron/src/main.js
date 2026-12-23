@@ -266,6 +266,23 @@ function registerIpc() {
       // （手动 NSIS 打包曾漏掉该文件，真机 ENOENT）；原始错误只进日志。
       if (updateBusy) throw new Error('更新正在进行中，请稍候')
       updateBusy = true
+      updateAbort = new AbortController() // DS P1：取消覆盖检查/清单重试/增量下载全程
+      const opId = typeof args?.op_id === 'string' ? args.op_id : ''
+      // 0.6.18：更新每个环节都进日志（阶段变化/整数百分比），
+      // 增量失败回退完整包时日志与界面同时写明原因，禁止静默回退。
+      let lastLoggedStage = ''
+      let lastLoggedPercent = -1
+      const emitUpdate = (payload) => {
+        const stage = payload.stage || ''
+        const percent = Math.floor(payload.percent || 0)
+        if (stage !== lastLoggedStage || (payload.total > 0 && percent !== lastLoggedPercent)) {
+          log.info(`[update] stage=${stage} transferred=${payload.transferred || 0} total=${payload.total || 0} percent=${percent}`)
+          lastLoggedStage = stage
+          lastLoggedPercent = percent
+        }
+        sendEvent('update-progress', { ...payload, op_id: opId })
+      }
+      try { emitUpdate({ stage: cmd === 'install_update' ? '正在准备下载更新' : '正在检查更新', transferred: 0, total: 0, percent: 0 }) } catch {}
       try {
       const hot = require('./hot-update')
       const { friendlyUpdateError, isCancelled } = require('./update-error')
@@ -304,7 +321,7 @@ function registerIpc() {
         updateFetch = createUpdateFetch({
           session: session.defaultSession, directSession, proxyCfg,
           log: (m) => log.error(m),
-          onNotice: (m) => { updateNotice = m; sendEvent('update-progress', { stage: m, transferred: 0, total: 0, percent: 0 }) },
+          onNotice: (m) => { updateNotice = m; emitUpdate( { stage: m, transferred: 0, total: 0, percent: 0 }) },
         })
       } catch (e) {
         log.error('[update] apply proxy failed, fallback to direct fetch:', e)
@@ -318,7 +335,7 @@ function registerIpc() {
           log.error('[update] full channel via proxy failed, retry direct once:', e)
           if (!updateNotice) {
             updateNotice = '代理连接更新服务器失败，已改用直连重试'
-            sendEvent('update-progress', { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
+            emitUpdate( { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
           }
           await session.defaultSession.setProxy({ mode: 'direct' })
           try { return await fn() } finally {
@@ -327,12 +344,33 @@ function registerIpc() {
         }
       }
       let delta = null
-      try { delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined) }
-      catch (e) { log.error('[update] manifest check failed, fallback to full:', e) }
+      let deltaCheckError = null
+      for (let attempt = 1; attempt <= 3 && !delta; attempt++) {
+        if (updateAbort.signal.aborted) throw new Error('已取消更新')
+        try {
+          emitUpdate( { stage: attempt === 1 ? '正在检查增量更新' : `增量清单拉取失败，正在重试（${attempt}/3）`, transferred: 0, total: 0, percent: 0 })
+          delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined, updateAbort.signal)
+        } catch (e) {
+          deltaCheckError = e
+          log.error(`[update] manifest check attempt ${attempt}/3 failed:`, e)
+          if (updateAbort.signal.aborted) throw new Error('已取消更新')
+          if (attempt < 3) await new Promise((r) => {
+            const timer = setTimeout(r, 700 * attempt)
+            updateAbort.signal.addEventListener('abort', () => { clearTimeout(timer); r() }, { once: true })
+          })
+        }
+      }
+      if (!delta) {
+        // DS P2：check_update 同样禁止静默回退，检查阶段就写明原因。
+        updateNotice = `增量清单拉取失败（${friendlyUpdateError(deltaCheckError, 'check')}），改用完整安装包`
+        log.error('[update] delta manifest unavailable after retries, fallback to full:', deltaCheckError)
+        emitUpdate( { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
+      }
       if (cmd === 'check_update') {
         if (delta?.hasUpdate) return { version: delta.manifest.version, notes: '增量更新', notice: updateNotice }
         if (delta) return updateNotice ? { version: null, notice: updateNotice } : null // 清单可达且已是最新，不碰全量通道
         try {
+          emitUpdate( { stage: '正在检查完整更新包', transferred: 0, total: 0, percent: 0 })
           const { autoUpdater, CancellationToken } = getAutoUpdater()
           updateCancelToken = new CancellationToken()
           let r
@@ -348,25 +386,32 @@ function registerIpc() {
       if (delta && !delta.hasUpdate) throw new Error('已是最新版本')
       let deltaFailed = false
       if (delta?.hasUpdate) {
-        updateAbort = new AbortController()
         try {
-          sendEvent('update-progress', { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
+          emitUpdate( { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
           const deltaDone = await hot.installDeltaUpdate(app, delta.manifest,
-            (pr) => sendEvent('update-progress', pr), updateAbort.signal,
-            { fetchFn: updateFetch || undefined })
-          if (!deltaDone) throw new Error('增量文件无变化')
-          sendEvent('update-progress', { stage: '下载完成，正在重启', transferred: 0, total: 0, percent: 100 })
+            (pr) => emitUpdate( pr), updateAbort.signal,
+            { fetchFn: updateFetch || undefined, log: (m) => log.error(m) })
+          if (!deltaDone) {
+            // 清单版本更新但文件已全部一致：无需再弹完整安装包。
+            log.info('[update] delta files already current, skip full installer')
+            emitUpdate( { stage: '更新文件已是最新，无需安装', transferred: 0, total: 0, percent: 100 })
+            return null
+          }
+          emitUpdate( { stage: '下载完成，正在重启', transferred: 0, total: 0, percent: 100 })
           setTimeout(() => app.quit(), 300)
           return null
         } catch (e) {
           if (updateAbort.signal.aborted || isCancelled(e)) {
-            sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
+            emitUpdate( { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
             throw new Error('已取消更新')
           }
           deltaFailed = true
-          log.error('[update] delta install failed, fallback to full:', e)
-          /* 增量失败回退全量 */
-        } finally { updateAbort = null }
+          log.error('[update] delta install failed after retries, fallback to full:', e)
+          emitUpdate( {
+            stage: `增量更新未完成（${friendlyUpdateError(e, 'install')}），改用完整安装包`,
+            transferred: 0, total: 0, percent: 0,
+          })
+        }
       }
       let autoUpdater
       try {
@@ -375,13 +420,14 @@ function registerIpc() {
         autoUpdater = got.autoUpdater
         // 关 autoDownload，token 先建再下载，取消全程有效
         updateCancelToken = new got.CancellationToken()
-        sendEvent('update-progress', { stage: '正在检查全量更新包', transferred: 0, total: 0, percent: 0 })
+        emitUpdate( { stage: '正在检查完整更新包', transferred: 0, total: 0, percent: 0 })
         const r = await withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken))
         const v = r?.updateInfo?.version
         // DS P2：增量已失败时不能误报已最新，掩盖真实失败
         if (!v || v === app.getVersion()) throw new Error(deltaFailed ? '更新失败，请重试；仍失败请手动下载最新版安装' : '已是最新版本')
-        const onProgress = (pr) => sendEvent('update-progress', {
-          stage: '正在下载全量更新包',
+        emitUpdate( { stage: '正在下载完整安装包', transferred: 0, total: 0, percent: 0 })
+        const onProgress = (pr) => emitUpdate( {
+          stage: '正在下载完整安装包',
           transferred: pr.transferred || 0, total: pr.total || 0,
           percent: pr.percent || 0, bytesPerSecond: pr.bytesPerSecond || 0,
         })
@@ -393,7 +439,7 @@ function registerIpc() {
         }
       } catch (e) {
         if (updateCancelToken?.cancelled || isCancelled(e)) {
-          sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
+          emitUpdate( { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
           throw new Error('已取消更新')
         }
         if (e?.message === '已是最新版本') throw e
@@ -402,11 +448,12 @@ function registerIpc() {
       } finally {
         updateCancelToken = null
       }
-      sendEvent('update-progress', { stage: '下载完成，正在重启安装', transferred: 0, total: 0, percent: 100 })
+      emitUpdate( { stage: '下载完成，正在重启安装', transferred: 0, total: 0, percent: 100 })
       autoUpdater.quitAndInstall()
       return null
       } finally {
         updateBusy = false
+        updateAbort = null
       }
     }
     // powerSaveBlocker：播放中防息屏，暂停/停播释放

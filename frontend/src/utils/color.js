@@ -71,7 +71,7 @@ export function applyAccentFromImage(url) {
         const w = s * (1 - Math.abs(l - 0.5)) * (0.45 + l)
         r += data[i] * w; g += data[i + 1] * w; b += data[i + 2] * w; wSum += w
       }
-      if (!wSum) return // 单色图：保持中性
+      if (!wSum) { if (mine === token) resetAccent(); return }
       r = Math.round(r / wSum); g = Math.round(g / wSum); b = Math.round(b / wSum)
       const [h, s] = rgbToHsl(r, g, b)
       // 降饱和：饱和度封顶 0.32、明度 0.42，只作氛围晕染不抢文字对比
@@ -81,9 +81,9 @@ export function applyAccentFromImage(url) {
       root.style.setProperty('--detail-tint', `rgba(${ar}, ${ag}, ${ab}, 0.20)`)
       root.style.setProperty('--detail-glow', `rgba(${ar}, ${ag}, ${ab}, 0.13)`)
     } catch {
-      /* tainted canvas 等：保持中性 */
+      if (mine === token) resetAccent()
     }
   }
-  img.onerror = () => { /* 保持中性 */ }
+  img.onerror = () => { if (mine === token) resetAccent() }
   img.src = url
 }

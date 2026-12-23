@@ -236,8 +236,7 @@ async function load() {
     seasonId.value = cached.seasonId ?? null
     loading.value = false
     error.value = ''
-    await nextTick()
-    suppressSeasonWatch = false
+    try { await nextTick() } finally { suppressSeasonWatch = false }
     const main = document.querySelector('.main')
     if (main && cached.scroll) main.scrollTop = cached.scroll
     refreshDetail(gen, itemId)
@@ -268,8 +267,7 @@ async function load() {
       seasonId.value = (isEpisode.value
         ? seasons.value.find((s) => s.season_number === detail.value.season_number)?.id
         : null) || seasons.value[0]?.id || null
-      await loadEpisodes()
-      suppressSeasonWatch = false // watch 未触发（值未变）时兜底清标志
+      try { await loadEpisodes() } finally { suppressSeasonWatch = false }
     }
     await loadResource()
     animateRatings()
@@ -320,16 +318,23 @@ watch([seasonId, seasons, episodesLoading, loading], moveSeasonIndicator)
 async function toggleFavorite() {
   const d = detail.value
   if (!d || favBusy.value) return
-  const next = !d.is_favorite
-  d.is_favorite = next // 乐观更新
-  if (store.favoritesCount != null) store.favoritesCount += next ? 1 : -1
+  const before = !!d.is_favorite
+  const beforeCount = store.favoritesCount
+  const next = !before
   favBusy.value = true
   try {
-    await api.setFavorite(d.id, next)
-    toast(next ? '已加入收藏' : '已取消收藏')
+    // 等 Emby 写后回读结果再改界面，不做乐观假成功。
+    const res = await api.setFavorite(d.id, next)
+    const actual = typeof res?.is_favorite === 'boolean' ? res.is_favorite : next
+    if (actual !== d.is_favorite && store.favoritesCount != null) {
+      store.favoritesCount += actual ? 1 : -1
+    }
+    d.is_favorite = actual
+    const base = actual ? '已加入收藏' : '已取消收藏'
+    toast(res?.ducklog_status === 'synced' ? `${base} · DuckLog 已同步` : `${base} · ${res?.ducklog_message || 'DuckLog 未同步'}`)
   } catch (e) {
-    d.is_favorite = !next // 失败回滚
-    if (store.favoritesCount != null) store.favoritesCount += next ? -1 : 1
+    d.is_favorite = before // 失败回滚到操作前真实状态
+    store.favoritesCount = beforeCount
     toast(e.message, 'error')
   } finally {
     favBusy.value = false
@@ -593,9 +598,9 @@ async function switchVersion(v) {
               </button>
               <button
                 class="btn big glass-btn fav-btn" :class="{ on: detail.is_favorite }"
-                :disabled="favBusy" :aria-pressed="!!detail.is_favorite" @click="toggleFavorite"
+                :disabled="favBusy" :aria-busy="favBusy" :aria-pressed="!!detail.is_favorite" @click="toggleFavorite"
               >
-                {{ detail.is_favorite ? '♥ 已收藏' : '♡ 收藏' }}
+                {{ favBusy ? '收藏处理中…' : (detail.is_favorite ? '♥ 已收藏' : '♡ 收藏') }}
               </button>
             </div>
           </div>

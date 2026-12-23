@@ -24,9 +24,13 @@ use state::{AppState, PlayerShared};
 fn apply_webview_proxy_env() {
     #[cfg(windows)]
     {
-        let Some(appdata) = std::env::var_os("APPDATA") else { return };
-        let path = std::path::PathBuf::from(appdata)
-            .join("lol.1e.nepemby").join("config.json");
+        let path = match std::env::var_os("YIEMBY_CONFIG_DIR") {
+            Some(dir) => std::path::PathBuf::from(dir).join("config.json"),
+            None => {
+                let Some(appdata) = std::env::var_os("APPDATA") else { return };
+                std::path::PathBuf::from(appdata).join("lol.1e.nepemby").join("config.json")
+            }
+        };
         let proxy = std::fs::read_to_string(&path).ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| {

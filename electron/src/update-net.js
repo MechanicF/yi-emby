@@ -58,7 +58,18 @@ function createUpdateFetch(deps = {}) {
   return async function updateFetch(url, opts = {}) {
     const primary = session ? { ...opts, session } : opts
     try {
-      return await netFetch(url, primary)
+      const res = await netFetch(url, primary)
+      // 代理对 GitHub 资产域名回 403/407/429/5xx 时，换直连可能通；
+      // 此前只对网络抛错回退，HTTP 错误直接让增量失败落 NSIS。
+      const proxyOn = proxyCfg && proxyCfg.mode !== 'direct'
+      if (proxyOn && directSession && !opts.signal?.aborted &&
+          [403, 407, 408, 429, 500, 502, 503, 504].includes(res.status)) {
+        log?.(`[update] ${describeProxy(proxyCfg)} 拉取 HTTP ${res.status}，回退直连重试一次`)
+        noticeOnce()
+        try { res.destroy?.() } catch {}
+        return netFetch(url, { ...opts, session: directSession })
+      }
+      return res
     } catch (e) {
       const aborted = !!opts.signal?.aborted // DS P2: ERR_ABORTED 不等于用户取消
       const proxyOn = proxyCfg && proxyCfg.mode !== 'direct'
@@ -87,46 +98,67 @@ function electronNetRequest(net, url, opts = {}) {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) return reject(new Error('已取消更新'))
     const req = net.request({ url, session: opts.session, redirect: 'follow' })
-    const onAbort = () => { try { req.abort() } catch {} reject(new Error('已取消更新')) }
+    let settled = false
+    const onAbort = () => { try { req.abort() } catch {} if (!settled) { settled = true; reject(new Error('已取消更新')) } }
     opts.signal?.addEventListener('abort', onAbort, { once: true })
-    req.on('error', (e) => { opts.signal?.removeEventListener('abort', onAbort); reject(e) })
-    req.on('response', (res) => {
+    req.on('error', (e) => {
       opts.signal?.removeEventListener('abort', onAbort)
-      const chunks = []
+      if (!settled) { settled = true; reject(e) }
+    })
+    req.on('response', (res) => {
+      settled = true
       let ended = false
+      let streamError = null
       let waiter = null
       const queue = []
+      const wake = () => { const w = waiter; waiter = null; w?.() }
+      const onBodyAbort = () => {
+        streamError = new Error('已取消更新')
+        try { req.abort() } catch {}
+        wake()
+      }
+      if (opts.signal?.aborted) onBodyAbort()
+      else opts.signal?.addEventListener('abort', onBodyAbort, { once: true })
       res.pause() // 背压：有消费者拉取才流动，未消费不无界堆 queue
-      res.on('data', (c) => { queue.push(c); if (queue.length >= 4) res.pause(); waiter?.() })
-      res.on('end', () => { ended = true; waiter?.() })
-      res.on('error', (e) => { ended = true; waiter?.(e) })
+      res.on('data', (c) => { queue.push(c); if (queue.length >= 4) res.pause(); wake() })
+      res.on('end', () => { ended = true; opts.signal?.removeEventListener('abort', onBodyAbort); wake() })
+      res.on('error', (e) => {
+        // 0.6.18：中途断流必须在队列排空后抛出。此前只置 ended，
+        // 队列非空时错误被吞成截断文件，校验失败后静默回退 NSIS。
+        streamError = e
+        ended = true
+        opts.signal?.removeEventListener('abort', onBodyAbort)
+        wake()
+      })
       const body = {
         [Symbol.asyncIterator]() {
           return {
             async next() {
-              if (opts.signal?.aborted) throw new Error('已取消更新')
+              if (opts.signal?.aborted && !queue.length) throw new Error('已取消更新')
               res.resume()
               while (!queue.length && !ended) {
-                await new Promise((r, j) => { waiter = (e) => (e ? j(e) : r()) })
+                await new Promise((r) => { waiter = r })
+                if (opts.signal?.aborted && !queue.length) throw new Error('已取消更新')
               }
               if (queue.length) {
-                const c = queue.shift()
-                chunks.push(c)
-                return { value: c, done: false }
+                return { value: queue.shift(), done: false }
               }
+              if (streamError) throw streamError
               return { value: undefined, done: true }
             },
           }
         },
       }
       const collect = async () => {
-        for await (const _c of body) { /* drain into chunks */ }
+        const chunks = []
+        for await (const c of body) chunks.push(c)
         return Buffer.concat(chunks)
       }
       resolve({
         ok: res.statusCode >= 200 && res.statusCode < 300,
         status: res.statusCode,
         body,
+        destroy: () => { try { req.abort() } catch {} },
         json: async () => JSON.parse((await collect()).toString('utf8')),
         text: async () => (await collect()).toString('utf8'),
       })

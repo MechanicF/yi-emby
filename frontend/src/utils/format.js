@@ -52,7 +52,8 @@ export function displaySubtitle(item) {
     const ep = episodeLabel(item)
     return [ep, item.name].filter(Boolean).join(' · ')
   }
-  const parts = [item.year, item.genres?.[0]]
+  const parts = item.matched_episode_count > 0 ? [item.year] : [item.year, item.genres?.[0]]
+  if (item.matched_episode_count > 0) parts.push(`命中 ${item.matched_episode_count} 集`)
   if (item.episode_count != null && item.type === 'Series') parts.push(`全 ${item.episode_count} 集`)
   else if (item.child_count != null && item.type === 'CollectionFolder') parts.push(`${item.child_count} 部`)
   return parts.filter(Boolean).join(' · ')

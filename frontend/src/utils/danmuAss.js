@@ -86,7 +86,7 @@ export function buildDanmuAss(comments, settings) {
   const gapPx = Math.max(60, fontSize * 2) // 同车道前后间距
   // 同屏并发硬上限：滚动默认 24（8 车道*3），顶/底各 = fixedLanes
   const maxScroll = Math.max(12, Math.min(24, lanes * 3))
-  const maxGlobal = maxScroll + fixedLanes
+  const maxGlobal = maxScroll + fixedLanes * 2
   // 放行速率与停留时长匹配：典型弹幕停留 (W+520)/velocity 秒，
   // refill = 上限/停留，保证稳态同屏贴着上限但不超。
   const scrollBucket = tokenBucket(6, (maxScroll * velocity) / (W + 520))

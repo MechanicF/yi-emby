@@ -5,12 +5,15 @@ import { api } from './api/client.js'
 import { useAppStore } from './stores/app.js'
 import { toast } from './utils/toast.js'
 const store = useAppStore()
+const updateStore = useUpdateStore()
 const navigate = store.navigate
 import { setImageCacheMb } from './utils/imageCache.js'
 import { prefersReducedMotion } from './utils/color.js'
 import TopBar from './components/TopBar.vue'
 import WindowControls from './components/WindowControls.vue'
 import Sonner from './components/ui/Sonner.vue'
+import UpdateProgress from './components/UpdateProgress.vue'
+import { useUpdateStore } from './stores/update.js'
 // 命令面板懒加载：cmdk 不进首屏，Ctrl+K 前已 idle 预取
 const CommandPalette = defineAsyncComponent(() => import('./components/CommandPalette.vue'))
 import HomeView from './views/HomeView.vue'
@@ -133,17 +136,12 @@ onMounted(async () => {
   if (!api.isMock) {
     setTimeout(async () => {
       try {
-        const u = await api.checkUpdate()
-        if (u) {
-          try {
-            const n = await import('@tauri-apps/plugin-notification')
-            if (!(await n.isPermissionGranted())) await n.requestPermission()
-            n.sendNotification({ title: '壹Emby 有新版本', body: `版本 ${u.version} 可用` })
-          } catch { /* 静默 */ }
+        const u = await updateStore.checkOnly()
+        if (u?.version) {
+          try { await api.notify('壹Emby 有新版本', `版本 ${u.version} 可用`) } catch { /* 静默 */ }
         }
-        if (u && window.confirm(`壹Emby 有新版本 ${u.version}，现在下载安装并重启吗？`)) {
-          toast('正在下载更新…')
-          await api.installUpdate()
+        if (u?.version && window.confirm(`壹Emby 有新版本 ${u.version}，现在下载安装并重启吗？`)) {
+          await updateStore.install(u.version)
         }
       } catch { /* 静默 */ }
     }, 4000)
@@ -170,10 +168,11 @@ onMounted(async () => {
     else if (qaHash === '#detail-zhonggui') navigate('detail', { itemId: 'mock-zhonggui' }, { replace: true })
     else if (qaHash === '#categories') navigate('categories', {}, { replace: true })
     else if (qaHash === '#library') navigate('library', { parentId: 'view-movie', title: '电影' }, { replace: true })
-    else if (qaHash === '#search') navigate('search', { query: '鬼' }, { replace: true })
+    else if (qaHash === '#search') navigate('search', { query: '繁花' }, { replace: true })
     else if (qaHash === '#favorites') navigate('favorites', {}, { replace: true })
     else if (qaHash === '#continue') navigate('continue', {}, { replace: true })
     else if (qaHash === '#servers') navigate('servers', {}, { replace: true })
+    else if (qaHash === '#update-progress') setTimeout(() => updateStore.checkAndInstall().catch(() => {}), 600)
     else if (qaHash === '#welcome') { store.servers = []; navigate('servers', {}, { replace: true }) }
     else if (qaHash === '#detail-movie') {
       // 真人电影详情（超长音轨名 mock）+ 自动展开音轨下拉
@@ -325,5 +324,6 @@ watch(() => effectiveRoute.value.name, async (name) => {
   <img decoding="async" ref="flyEl" class="shared-fly" alt="" aria-hidden="true" />
 
   <Sonner />
+  <UpdateProgress />
   <CommandPalette />
 </template>

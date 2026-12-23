@@ -1,0 +1,87 @@
+<script setup>
+import { computed } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useUpdateStore } from '../stores/update.js'
+
+const update = useUpdateStore()
+const { visible, busy, failed, cancelled, version, message, progress, determinate, percent } = storeToRefs(update)
+
+const fmtMB = (n) => `${(Number(n || 0) / 1048576).toFixed(1)} MB`
+const speed = computed(() => {
+  const bps = Number(progress.value.bytesPerSecond) || 0
+  return bps > 0 ? `${fmtMB(bps)}/s` : ''
+})
+const title = computed(() => version.value ? `正在更新到 ${version.value}` : '软件更新')
+</script>
+
+<template>
+  <section v-if="visible" class="update-card" role="status" aria-live="polite" data-qa="update-progress">
+    <div class="update-head">
+      <b>{{ title }}</b>
+      <span v-if="determinate" class="update-percent">{{ percent.toFixed(1) }}%</span>
+    </div>
+    <div class="update-stage">{{ message || progress.stage || '正在处理更新…' }}</div>
+    <div class="update-track" :aria-valuenow="determinate ? Math.round(percent) : undefined" aria-valuemin="0" aria-valuemax="100" role="progressbar">
+      <div v-if="determinate" class="update-fill" :style="{ width: percent + '%' }" />
+      <div v-else-if="busy" class="update-fill indeterminate" />
+      <div v-else class="update-fill" :style="{ width: percent + '%' }" />
+    </div>
+    <div v-if="determinate" class="update-meta">
+      {{ fmtMB(progress.transferred) }} / {{ fmtMB(progress.total) }}<template v-if="speed"> · {{ speed }}</template>
+    </div>
+    <div class="update-actions">
+      <button v-if="busy" type="button" @click="update.cancel()">取消更新</button>
+      <template v-else>
+        <button v-if="failed || cancelled" type="button" @click="update.checkAndInstall()">重试更新</button>
+        <button v-if="failed" type="button" @click="update.openManualDownload()">手动下载最新版</button>
+        <button type="button" @click="update.dismiss()">关闭</button>
+      </template>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.update-card {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 1200;
+  width: min(380px, calc(100vw - 32px));
+  box-sizing: border-box;
+  padding: 16px 18px 14px;
+  border: 1px solid var(--border, #d8dee8);
+  border-radius: 16px;
+  background: var(--surface, #fff);
+  color: var(--text, #111827);
+  box-shadow: 0 18px 48px rgba(17, 24, 39, .18);
+}
+.update-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+.update-head b { font-size: 15px; }
+.update-percent { color: var(--accent, #2456e6); font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.update-stage { margin-top: 5px; color: var(--muted, #64748b); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.update-track { height: 8px; margin-top: 12px; overflow: hidden; border-radius: 99px; background: var(--surface-2, #e5eaf2); }
+.update-fill { height: 100%; border-radius: inherit; background: var(--accent, #2456e6); transition: width .25s ease; }
+.update-fill.indeterminate { width: 38%; animation: update-slide 1.15s ease-in-out infinite; }
+.update-meta { margin-top: 7px; color: var(--muted, #64748b); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.update-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.update-actions button {
+  border: 1px solid var(--border, #d8dee8);
+  border-radius: 9px;
+  padding: 6px 11px;
+  background: var(--surface, #fff);
+  color: var(--text, #111827);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+.update-actions button:hover { border-color: var(--accent, #2456e6); color: var(--accent, #2456e6); }
+@keyframes update-slide {
+  0% { transform: translateX(-110%); }
+  55% { transform: translateX(105%); }
+  100% { transform: translateX(270%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-fill { transition: none; }
+  .update-fill.indeterminate { animation: none; width: 100%; opacity: .45; }
+}
+</style>

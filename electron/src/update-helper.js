@@ -43,8 +43,8 @@ async function main() {
     // 未完成项的备份也还原
     for (const f of plan.files) {
       const bak = `${f.target}.bak`
-      if (!done.find((d) => d.target === f.target) && fs.existsSync(bak) && !fs.existsSync(f.target)) {
-        try { fs.renameSync(bak, f.target) } catch { /* 尽力 */ }
+      if (!done.find((d) => d.target === f.target) && fs.existsSync(bak)) {
+        try { fs.rmSync(f.target, { force: true }); fs.renameSync(bak, f.target) } catch { /* 尽力 */ }
       }
     }
   }

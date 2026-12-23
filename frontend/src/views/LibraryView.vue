@@ -59,7 +59,7 @@ const rowVirtualizer = useVirtualizer(computed(() => ({
   estimateSize: () => rowH.value,
   overscan: 3,
   scrollMargin: scrollMargin.value,
-  getItemKey: (i) => i,
+  getItemKey: (i) => items.value[i * cols.value]?.id || `row-${i}`,
 })))
 const virtualRows = computed(() => rowVirtualizer.value.getVirtualItems())
 const totalSize = computed(() => rowVirtualizer.value.getTotalSize())

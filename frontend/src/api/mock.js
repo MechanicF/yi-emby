@@ -360,7 +360,7 @@ function findItem(id) {
 }
 
 // ---- mock player: fake progress so the player UI is demoable ----
-const listeners = { 'player-state': new Set(), 'player-ended': new Set(), 'player-error': new Set() }
+const listeners = { 'player-state': new Set(), 'player-ended': new Set(), 'player-error': new Set(), 'update-progress': new Set() }
 let player = null
 let timer = null
 let mockGen = 0
@@ -486,7 +486,17 @@ export const mock = {
     const q = (query || '').trim().toLowerCase()
     if (!q) return []
     const srv = servers.find((x) => x.id === server_id)
-    return items.filter((i) => i.name.toLowerCase().includes(q)).map((i) => ({ ...pub(i), server_id, server_name: mockDisplayName(srv) }))
+    const matched = items.filter((i) => i.name.toLowerCase().includes(q))
+    const out = matched.map((i) => ({ ...pub(i), server_id, server_name: mockDisplayName(srv) }))
+    // 验收单集折叠：剧集命中时同服再回 3 集单集，前端应只留一张剧集卡。
+    for (const s of matched.filter((i) => i.type === 'Series')) {
+      for (let ep = 1; ep <= 3; ep++) out.push({
+        ...pub(s), id: `${s.id}-search-e${ep}`, name: `第 ${ep} 集`, type: 'Episode',
+        series_name: s.name, series_id: s.id, season_number: 1, episode_number: ep,
+        episode_count: null, server_id, server_name: mockDisplayName(srv),
+      })
+    }
+    return out
   },
   async get_home_all() {
     const h = await this.get_home()
@@ -582,10 +592,29 @@ export const mock = {
     await delay(90)
     const item = items.find((i) => i.id === item_id)
     if (item) item.is_favorite = !!favorite
-    return { item_id, is_favorite: !!favorite }
+    return { item_id, is_favorite: !!favorite, ducklog_status: 'synced', ducklog_message: '已同步 DuckLog 收藏' }
   },
-  async check_update() { await delay(200); return null },
-  async install_update() { await delay(200) },
+  async check_update({ op_id } = {}) {
+    await delay(350)
+    return location.hash === '#update-progress' ? { version: '0.6.18', notes: '增量更新' } : null
+  },
+  async install_update({ op_id } = {}) {
+    if (location.hash !== '#update-progress') { await delay(200); return }
+    const total = 12 * 1048576
+    emit('update-progress', { op_id, stage: '正在检查增量更新', transferred: 0, total: 0, percent: 0 })
+    await delay(450)
+    for (let i = 1; i <= 10; i++) {
+      const transferred = Math.round(total * i / 10)
+      emit('update-progress', {
+        op_id,
+        stage: i === 5 ? '增量下载中断，正在重试（2/3）' : '正在下载增量更新',
+        transferred, total, percent: i * 10, bytesPerSecond: 2.4 * 1048576,
+      })
+      await delay(i === 5 ? 1700 : 420)
+    }
+    emit('update-progress', { op_id, stage: '正在校验增量更新', transferred: total, total, percent: 100, bytesPerSecond: 0 })
+    await delay(500)
+  },
   async get_resume() {
     await delay(140)
     return items.filter((i) => i.progress_pct != null).map(pub)

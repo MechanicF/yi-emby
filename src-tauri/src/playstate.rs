@@ -123,7 +123,7 @@ pub struct PlayMachine {
     /// 最近一次 pause 意图（toggle 按它展开，防快照未回时连点翻错）
     desired_paused: Option<bool>,
     pending_seek: Option<f64>,
-    seek_target: Option<f64>,
+    pub seek_target: Option<f64>,
     seek_since_ms: u64,
     user_seeked: bool,
     resync_done: bool,
@@ -277,7 +277,7 @@ impl PlayMachine {
                     self.loaded_position_seen = true;
                     // 续播回同步：首个真实位置偏离 start 太多且用户
                     // 没 seek、没排队 seek 时纠一次
-                    if !self.resync_done && !self.user_seeked
+                    if self.start_sec > 0.0 && !self.resync_done && !self.user_seeked
                         && self.pending_seek.is_none() && !self.seeking
                         && (pos - self.start_sec).abs() > RESYNC_TOLERANCE_SEC
                     {

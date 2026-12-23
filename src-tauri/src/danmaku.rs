@@ -106,7 +106,7 @@ fn trad_to_simp(c: char) -> char {
 /// 全角->半角、繁->简、小写；只留字母数字（含 CJK/假名），
 /// 日语助词 の/は/を 丢弃（君の名は 与 你的名字靠别名表对齐）。
 pub fn normalize_key(s: &str) -> String {
-    let s = &s.replace('×', "").replace(" x ", " ").replace(" X ", " ");
+    let s = &s.replace('×', "x");
     let mut out = String::new();
     for raw in s.chars() {
         let c = match raw {
@@ -114,7 +114,7 @@ pub fn normalize_key(s: &str) -> String {
             '\u{3000}' => ' ',
             _ => raw,
         };
-        if matches!(c, 'の' | 'は' | 'を' | '・' | '×' | 'x' | 'X') && !c.is_ascii() {
+        if matches!(c, 'の' | 'は' | 'を' | '・') {
             continue;
         }
         let c = trad_to_simp(c);
@@ -502,8 +502,11 @@ pub fn episode_number_from_title(title: &str) -> Option<i64> {
         if ch.is_ascii_digit() {
             current.push(ch);
         } else if !current.is_empty() {
-            if let Ok(n) = current.parse::<i64>() {
-                if (1..=999).contains(&n) { last = Some(n); }
+            // 1080p/720p/4K 等分辨率数字不是集号。
+            if !matches!(ch, 'p' | 'P' | 'i' | 'I' | 'k' | 'K') {
+                if let Ok(n) = current.parse::<i64>() {
+                    if (1..=999).contains(&n) { last = Some(n); }
+                }
             }
             current.clear();
         }

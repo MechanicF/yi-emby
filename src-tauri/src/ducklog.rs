@@ -53,8 +53,8 @@ pub fn build_scrobble_payload(
     let tmdb_id = tmdb_id.filter(|id| *id > 0)?;
     let progress = progress_pct.clamp(0.0, 100.0);
     if is_episode {
-        let season = season_number?;
-        let number = episode_number?;
+        let season = season_number.filter(|n| *n >= 0)?;
+        let number = episode_number.filter(|n| *n > 0)?;
         Some(json!({
             "show": { "ids": { "trakt": tmdb_id } },
             "episode": { "season": season, "number": number },
@@ -66,6 +66,15 @@ pub fn build_scrobble_payload(
             "progress": progress,
         }))
     }
+}
+
+pub fn build_favorite_payload(is_show: bool, tmdb_id: Option<i64>) -> Option<Value> {
+    let tmdb_id = tmdb_id.filter(|id| *id > 0)?;
+    Some(if is_show {
+        json!({ "shows": [{ "ids": { "trakt": tmdb_id } }] })
+    } else {
+        json!({ "movies": [{ "ids": { "trakt": tmdb_id } }] })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -217,6 +226,10 @@ pub fn scrobble(
             .set("Authorization", &format!("Bearer {token}"))
             .send_json(payload.clone())
     };
+    util::log(&format!(
+        "[ducklog] scrobble/{action} episode={is_episode} season={season_number:?} number={episode_number:?} progress={:.1}",
+        progress_pct.clamp(0.0, 100.0)
+    ));
     match send(&access_token) {
         Ok(_) => {}
         Err(ureq::Error::Status(401, _)) => {
@@ -231,6 +244,71 @@ pub fn scrobble(
             }
         }
         Err(e) => eprintln!("[ducklog] scrobble/{action} 失败: {e}"),
+    }
+}
+
+/// 同步收藏到 DuckLog（Trakt 兼容 /sync/favorites[/remove]）。
+/// 返回 (status, message)：synced / skipped / failed；不影响 Emby 收藏结果。
+pub fn sync_favorite(
+    config: &Arc<Mutex<Config>>,
+    config_path: &std::path::Path,
+    favorite: bool,
+    is_show: bool,
+    tmdb_id: Option<i64>,
+) -> (String, String) {
+    let Some(payload) = build_favorite_payload(is_show, tmdb_id) else {
+        return ("skipped".into(), "无 TMDB 编号，DuckLog 未同步".into());
+    };
+    let Some((client_id, access_token)) = usable_token(config, config_path) else {
+        return ("skipped".into(), "DuckLog 未登录，未同步".into());
+    };
+    let url = format!(
+        "{API_BASE}/sync/favorites{}",
+        if favorite { "" } else { "/remove" }
+    );
+    let send = |token: &str| {
+        agent()
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("trakt-api-key", &client_id)
+            .set("trakt-api-version", "2")
+            .set("Authorization", &format!("Bearer {token}"))
+            .send_json(payload.clone())
+    };
+    let result = match send(&access_token) {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(401, _)) => match refresh_tokens(config, config_path) {
+            Ok(new_token) => send(&new_token),
+            Err(e) => {
+                util::log(&format!("[ducklog] favorite token refresh failed: {e}"));
+                return ("failed".into(), "DuckLog 登录已失效，收藏未同步".into());
+            }
+        },
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            util::log(&format!(
+                "[ducklog] favorite sync favorite={favorite} show={is_show} tmdb={tmdb_id:?} resp={}",
+                util::truncate(body.trim(), 200)
+            ));
+            // Trakt 兼容响应含 not_found 时不能报假成功。
+            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                let not_found = v.get("not_found").cloned().unwrap_or(Value::Null);
+                let missing = ["movies", "shows"].iter().any(|k| {
+                    not_found.get(k).and_then(|x| x.as_array()).is_some_and(|a| !a.is_empty())
+                });
+                if missing {
+                    return ("failed".into(), "DuckLog 未找到该条目，收藏未同步".into());
+                }
+            }
+            ("synced".into(), "已同步 DuckLog 收藏".into())
+        }
+        Err(e) => {
+            util::log(&format!("[ducklog] favorite sync failed: {e}"));
+            ("failed".into(), "DuckLog 收藏同步失败".into())
+        }
     }
 }
 
@@ -563,6 +641,12 @@ mod tests {
         // episode 缺季/集号也跳过
         assert!(build_scrobble_payload(true, Some(1), None, Some(1), 10.0).is_none());
         assert!(build_scrobble_payload(true, Some(1), Some(1), None, 10.0).is_none());
+        assert!(build_scrobble_payload(true, Some(1), Some(-1), Some(1), 10.0).is_none());
+        assert!(build_scrobble_payload(true, Some(1), Some(1), Some(0), 10.0).is_none());
+        assert!(build_scrobble_payload(true, Some(1), Some(0), Some(1), 10.0).is_some());
+        assert_eq!(build_favorite_payload(true, Some(1399)).unwrap()["shows"][0]["ids"]["trakt"], 1399);
+        assert_eq!(build_favorite_payload(false, Some(603)).unwrap()["movies"][0]["ids"]["trakt"], 603);
+        assert!(build_favorite_payload(false, None).is_none());
     }
 
     #[test]

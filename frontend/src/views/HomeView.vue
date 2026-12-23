@@ -362,14 +362,14 @@ async function retrySingleWarning(epoch, first) {
 
 // 聚合继续观看（全服并行、最近播放排序）+ TMDB 热门 hero（无 Key 兜底服务器热门）
 
-async function load() {
+async function load(force = false) {
   if (loadInFlight) return
   tmdbItems.value = []
   const epoch = store.homeEpoch
   error.value = ''
   const cached = readHomeCache()
   // 0.5.5 请求合并：60s 内回首页直接用缓存，不重复打五请求
-  if (cached && store.homeCache?.[homeCacheKey()]?.at && Date.now() - store.homeCache[homeCacheKey()].at < 60_000) {
+  if (!force && cached && store.homeCache?.[homeCacheKey()]?.at && Date.now() - store.homeCache[homeCacheKey()].at < 60_000) {
     applyHome(cached)
     loading.value = false
     /* 单服首页：无聚合/TMDB hero */
@@ -454,14 +454,16 @@ const favBusy = ref(false)
 async function toggleHeroFavorite() {
   const h = hero.value
   if (!h || h.is_tmdb || favBusy.value) return
+  const before = !!h.is_favorite
   favBusy.value = true
-  const next = !h.is_favorite
+  const next = !before
   try {
     await ensureServer(h)
-    await api.setFavorite(h.id, next)
-    h.is_favorite = next
-    toast(next ? '已收藏' : '已取消收藏')
-  } catch (e) { toast(e?.message || '收藏失败', 'error') } finally { favBusy.value = false }
+    const res = await api.setFavorite(h.id, next)
+    h.is_favorite = typeof res?.is_favorite === 'boolean' ? res.is_favorite : next
+    const base = h.is_favorite ? '已收藏' : '已取消收藏'
+    toast(res?.ducklog_status === 'synced' ? `${base} · DuckLog 已同步` : `${base} · ${res?.ducklog_message || 'DuckLog 未同步'}`)
+  } catch (e) { h.is_favorite = before; toast(e?.message || '收藏失败', 'error') } finally { favBusy.value = false }
 }
 const isEmpty = computed(() =>
   !loading.value && !error.value &&
@@ -543,11 +545,11 @@ const isEmpty = computed(() =>
             :class="{ on: i === heroIdx }"
             :src="it.backdrop_url || it.poster_url || ''" :alt="it.name"
             :loading="i === 0 ? 'eager' : 'lazy'" :fetchpriority="i === 0 ? 'high' : 'low'"
-            @error="heroImgFailed = new Set(heroImgFailed).add(it.id); $event.target.style.display = 'none'"
+            @error="heroImgFailed = new Set(heroImgFailed).add(it.backdrop_url || it.poster_url || it.id); $event.target.style.display = 'none'"
           />
         </div>
         <div class="shade" />
-        <div v-if="(!hero.backdrop_url && !hero.poster_url) || heroImgFailed.has(hero.id)" class="hero-watermark" aria-hidden="true">{{ hero.name }}</div>
+        <div v-if="(!hero.backdrop_url && !hero.poster_url) || heroImgFailed.has(hero.backdrop_url || hero.poster_url || hero.id)" class="hero-watermark" aria-hidden="true">{{ hero.name }}</div>
         <div :key="hero.id" class="inner hero-inner-anim">
           <div class="kicker">{{ hero.is_tmdb ? 'TMDB 热门' : (hero.progress_pct != null ? '继续观看' : '为你推荐') }}</div>
           <h1>{{ displayTitle(hero) }}</h1>
@@ -562,9 +564,10 @@ const isEmpty = computed(() =>
             <button class="btn primary big" @click.stop="playHero">▶ {{ heroPlayLabel }}</button>
             <button v-if="!hero.is_tmdb" class="btn glass-btn big" @click.stop="openItem(hero)">详情</button>
             <button
-              v-if="!hero.is_tmdb" class="btn glass-btn big" :disabled="favBusy"
+              v-if="!hero.is_tmdb" class="btn glass-btn big" :disabled="favBusy" :aria-busy="favBusy"
               @click.stop="toggleHeroFavorite"
-            >{{ hero.is_favorite ? '♥ 已收藏' : '♡ 收藏' }}</button>
+            >{{ favBusy ? '收藏处理中…' : (hero.is_favorite ? '♥ 已收藏' : '♡ 收藏') }}</button>
+            <button class="btn glass-btn big" :disabled="loading" @click.stop="load(true)">刷新</button>
           </div>
         </div>
         <div v-if="sliverItems.length" class="hero-slivers">

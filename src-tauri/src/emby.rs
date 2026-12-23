@@ -176,6 +176,7 @@ pub struct ItemDto {
     pub progress_pct: Option<f64>,
     pub resume_ticks: i64,
     pub series_name: Option<String>,
+    pub series_id: Option<String>,
     pub season_number: Option<i64>,
     pub episode_number: Option<i64>,
     pub tmdb_id: Option<i64>,
@@ -497,6 +498,7 @@ impl EmbyClient {
             progress_pct,
             resume_ticks,
             series_name: s(v, "SeriesName"),
+            series_id: s(v, "SeriesId"),
             season_number: i(v, "ParentIndexNumber"),
             episode_number: i(v, "IndexNumber"),
             tmdb_id: get_ci(v, "ProviderIds")
@@ -736,6 +738,18 @@ pub fn is_hash_file_name(name: &str) -> bool {
     if stem.len() < 12 || !stem.chars().all(|c| c.is_ascii_alphanumeric()) {
         return false;
     }
+    // S01E12 类季集标识不是哈希名
+    {
+        let b = stem.as_bytes();
+        if b.len() >= 6 && (b[0] == b'S' || b[0] == b's') {
+            if let Some(pos) = stem.find(['E', 'e']) {
+                if stem[1..pos].chars().all(|c| c.is_ascii_digit())
+                    && stem[pos + 1..].chars().all(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+            }
+        }
+    }
     // 随机串数字散布多组；SpiderMan2002 这类标题+年份只有一组数字，不误杀
     let digit_groups = stem
         .chars()
@@ -944,7 +958,7 @@ pub fn decide_sync(src: &WatchState, tgt: &WatchState) -> SyncDecision {
         // 字典序会误判；解析失败才退回字典序
         let newer = match (parse_iso_epoch(td), parse_iso_epoch(sd)) {
             (Some(t), Some(s)) => t > s,
-            _ => td > sd,
+            _ => false,
         };
         if newer {
             return SyncDecision::KeepTarget;
@@ -1708,7 +1722,7 @@ impl EmbyClient {
         let agent = make_agent();
         match agent
             .get(&format!("{address}/System/Info/Public"))
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(5))
             .set("Accept", "application/json")
             .call()
         {
@@ -1827,7 +1841,7 @@ impl EmbyClient {
     /// + ProviderIds（DuckLog tmdb）+ UserData；媒体源由 PlaybackInfo 给，
     /// People/Overview/MediaSources 全不要，慢服务器上快一个量级。
     /// 0.2.0 只新增 Chapters,Trickplay（播放页章节/缩略图随 play 返回）。
-    const PLAY_FIELDS: &'static str = "Genres,ProviderIds,UserData,Chapters,Trickplay";
+    const PLAY_FIELDS: &'static str = "Genres,ProviderIds,UserData,Chapters,Trickplay,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,IndexNumberEnd";
 
     /// {Items:[...]} 形状（Views/Resume/Items/Search 通用）；裸数组也容错。
     pub fn parse_items_envelope(&self, v: &Value) -> Vec<ItemDto> {
@@ -2003,6 +2017,57 @@ impl EmbyClient {
         }
     }
 
+    /// 收藏真实写后回读 UserData.IsFavorite；不一致重试写一次，
+    /// 仍不一致报错并带回读值，禁止前端乐观假成功。
+    pub fn set_favorite_verified(&self, item_id: &str, favorite: bool) -> Result<bool, String> {
+        let mut last_read_err = None;
+        for attempt in 1..=2 {
+            self.set_favorite(item_id, favorite)?;
+            let raw = match self.item_raw_with_policy(item_id, "UserData", "回读收藏状态", POLICY_NORMAL) {
+                Ok(raw) => raw,
+                Err(e) => { last_read_err = Some(e); continue; }
+            };
+            let user_data = get_ci(&raw, "UserData").cloned().unwrap_or(Value::Null);
+            let actual = b(&user_data, "IsFavorite");
+            util::log(&format!("[favorite] write attempt={attempt} desired={favorite} readback={actual}"));
+            if actual == favorite { return Ok(actual); }
+        }
+        Err(if last_read_err.is_some() {
+            "收藏可能已写入，但状态确认失败，请刷新后查看".to_string()
+        } else {
+            "收藏写入后回读状态不一致，请刷新后重试".to_string()
+        })
+    }
+
+    /// DuckLog 收藏身份：电影用自身 TMDB；剧集/单集用剧集 TMDB。
+    pub fn favorite_identity(&self, item_id: &str) -> Result<(bool, Option<i64>), String> {
+        let raw = self.item_raw_with_policy(
+            item_id,
+            "ProviderIds,SeriesId,UserData",
+            "获取收藏信息",
+            POLICY_OPTIONAL,
+        )?;
+        let item = self.map_item(&raw, None);
+        if item.item_type == "Movie" {
+            return Ok((false, item.tmdb_id));
+        }
+        if item.item_type == "Series" {
+            return Ok((true, item.tmdb_id));
+        }
+        if item.item_type == "Episode" {
+            if let Some(series_id) = item.series_id {
+                let series_raw = self.item_raw_with_policy(
+                    &series_id,
+                    "ProviderIds,UserData",
+                    "获取剧集收藏信息",
+                    POLICY_OPTIONAL,
+                )?;
+                return Ok((true, self.map_item(&series_raw, None).tmdb_id));
+            }
+        }
+        Ok((false, None))
+    }
+
     /// 条目观看状态（0.6.17 切服进度同步）：新鲜拉取，不用列表缓存值。
     pub fn watch_state(&self, item_id: &str) -> Result<WatchState, String> {
         let raw = self.item_raw_with_policy(
@@ -2133,12 +2198,16 @@ impl EmbyClient {
             view_ids.len()
         ));
         type JobResult = Result<Vec<Value>, String>;
+        let started = std::time::Instant::now();
         let jobs: Vec<Box<dyn FnOnce() -> JobResult + Send>> = view_ids
             .iter()
             .map(|view_id| {
                 let c = self.clone();
                 let view_id = view_id.clone();
                 Box::new(move || {
+                    if started.elapsed() > Duration::from_secs(8) {
+                        return Err("逐库最近添加超过总截止，已跳过".to_string());
+                    }
                     let path = format!(
                         "/Users/{}/Items/Latest?ParentId={}&Limit={}&Fields={}",
                         c.user_id,
@@ -2356,7 +2425,12 @@ impl EmbyClient {
             None
         };
         let mut out = Vec::new();
+        let started = std::time::Instant::now();
         for (cand, kind) in matched {
+            if started.elapsed() > Duration::from_secs(7) {
+                util::log("[versions] 其他版本详情拉取超过 7s，跳过剩余候选");
+                break;
+            }
             let (src_item, resume_ticks, progress_pct) = match (id.item_type.as_str(), ep_match) {
                 ("Series", Some(ep)) => (ep, ep.resume_ticks, ep.progress_pct),
                 _ => (cand, cand.resume_ticks, cand.progress_pct),
@@ -2655,7 +2729,7 @@ impl EmbyClient {
             "PlayMethod": play_method,
         });
         if let Err(e) = self.post_json("/Sessions/Playing", &body, "上报播放开始") {
-            eprintln!("[emby] {e}");
+            util::log(&format!("[emby] 上报播放开始失败: {e}"));
         }
     }
 
@@ -3032,7 +3106,7 @@ mod tests {
             id: "x".into(), name: name.into(), item_type: ty.into(), year,
             overview: None, poster_url: None, backdrop_url: None, logo_url: None,
             rating: None, runtime_min: None, progress_pct: None, resume_ticks: 0,
-            series_name: None, season_number: None, episode_number: None,
+            series_name: None, series_id: None, season_number: None, episode_number: None,
             tmdb_id: tmdb, genres: vec![], is_anime: false, is_favorite: false,
             played: false, child_count: None, episode_count: None, critic_rating: None,
             official_rating: None, collection_type: None, premiere_date: None,

@@ -289,6 +289,17 @@ fn active_client(st: &AppState) -> Result<EmbyClient, String> {
 }
 
 fn backfill_server_name_for(st: &AppState, server_id: &str, client: &EmbyClient) -> Option<String> {
+    static BACKFILLING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let set = BACKFILLING.get_or_init(Default::default);
+    if !set.lock().unwrap().insert(server_id.to_string()) {
+        return None;
+    }
+    struct Claim<'a>(&'a std::sync::Mutex<std::collections::HashSet<String>>, String);
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
+    }
+    let _claim = Claim(set, server_id.to_string());
     let needs = {
         let cfg = st.config.lock().unwrap();
         cfg.servers
@@ -730,10 +741,22 @@ pub async fn cache_stats(state: State<'_, AppState>) -> Result<CacheStatsDto, St
 
 /// 缓存目录安全校验（全量 DS P1/P2）：拒绝根/过浅/系统/用户文档等目录。
 pub fn ensure_safe_cache_dir(dir: &std::path::Path) -> Result<(), String> {
-    let comps = dir.components().count();
-    let lower = dir.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
-    let bad = ["\\windows", "\\program files", "\\users\\public", "\\documents", "\\desktop", "\\downloads", "\\pictures", "\\music", "\\videos"];
-    if comps < 3 || lower.ends_with(":\\") || bad.iter().any(|b| lower.contains(b) && !lower.contains("cache")) {
+    if dir.is_symlink() {
+        return Err("缓存目录不安全，已拒绝清理".to_string());
+    }
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let comps: Vec<String> = canon.components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let bad = ["windows", "program files", "program files (x86)", "system32"];
+    let user_bad = ["documents", "desktop", "downloads", "pictures", "music", "videos"];
+    let has_cache_marker = comps.iter().any(|c| {
+        c.contains("cache") || c.contains("yiemby") || c.contains("screenshot") || c == "temp" || c == "tmp"
+    });
+    if comps.len() < 3
+        || comps.iter().any(|c| bad.contains(&c.as_str()))
+        || (comps.iter().any(|c| user_bad.contains(&c.as_str())) && !has_cache_marker)
+    {
         return Err("缓存目录不安全，已拒绝清理".to_string());
     }
     Ok(())
@@ -1069,15 +1092,40 @@ pub async fn get_episodes(
     .await
 }
 
-/// 收藏 / 取消收藏（POST/DELETE /Users/{uid}/FavoriteItems/{itemId}）。
+#[derive(Serialize)]
+pub struct FavoriteResultDto {
+    pub item_id: String,
+    pub is_favorite: bool,
+    pub ducklog_status: String,
+    pub ducklog_message: String,
+}
+
+/// 收藏 / 取消收藏：真实写 Emby 后回读确认，再同步 DuckLog 收藏。
 #[tauri::command]
 pub async fn set_favorite(
     state: State<'_, AppState>,
     item_id: String,
     favorite: bool,
-) -> Result<(), String> {
+) -> Result<FavoriteResultDto, String> {
     let st = state.inner().clone();
-    blocking(move || active_client(&st)?.set_favorite(&item_id, favorite)).await
+    blocking(move || {
+        let client = active_client(&st)?;
+        let identity = client.favorite_identity(&item_id).unwrap_or((false, None));
+        let actual = client.set_favorite_verified(&item_id, favorite)?;
+        let (ducklog_status, ducklog_message) = ducklog::sync_favorite(
+            &st.config,
+            &st.config_path,
+            actual,
+            identity.0,
+            identity.1,
+        );
+        Ok(FavoriteResultDto {
+            item_id,
+            is_favorite: actual,
+            ducklog_status,
+            ducklog_message,
+        })
+    }).await
 }
 
 /// 继续观看独立页列表。
@@ -1229,7 +1277,18 @@ pub async fn play(
         let mut duration_sec = resolved.duration_sec;
         let video_width = resolved.video_width;
         if duration_sec <= 0.0 {
-            duration_sec = item.runtime_min.unwrap_or(0) as f64 * 60.0;
+            // DuckLog/Emby 进度同口径：优先条目精确 RunTimeTicks，
+            // runtime_min 是截断分钟，只作最后兜底。
+            duration_sec = raw.get("RunTimeTicks").and_then(|v| v.as_i64())
+                .filter(|t| *t > 0)
+                .map(|t| t as f64 / 10_000_000.0)
+                .unwrap_or_else(|| item.runtime_min.unwrap_or(0) as f64 * 60.0);
+        }
+        if is_episode && (tmdb_id.is_none() || item.season_number.is_none() || item.episode_number.is_none()) {
+            util::log(&format!(
+                "[ducklog] 本集跳过同步：show_tmdb={tmdb_id:?} season={:?} episode={:?}",
+                item.season_number, item.episode_number
+            ));
         }
 
         let (settings_default, cache_mb, a4k_restore, a4k_enhance) = {
@@ -1463,7 +1522,7 @@ pub async fn player_cmd(
                 let target = if cmd == "seek_to" {
                     v
                 } else {
-                    st.player.lock().unwrap().machine.position_sec + v
+                    { let m = &st.player.lock().unwrap().machine; m.seek_target.unwrap_or(m.position_sec) + v }
                 };
                 // SeekIntent 内含钳制/loading 排队/seeking 相位；
                 // action=SeekTo 时 apply_event 已落地发 mpv
@@ -2058,7 +2117,7 @@ fn comment_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, C
 /// 多变体并发搜索（上限 3 线程）+ 合并评分。首轮带集号参数，
 /// 无候选时换口径兜底（去集号 / 电影带 episode=1）。
 fn search_candidates(base: &str, title: &str, episode: Option<i64>) -> Result<Vec<DanmuMatch>, String> {
-    let variants = crate::danmaku::query_variants(title);
+    let mut variants = crate::danmaku::query_variants(title); variants.truncate(6);
     if variants.is_empty() {
         return Ok(Vec::new());
     }
@@ -2072,7 +2131,9 @@ fn search_candidates(base: &str, title: &str, episode: Option<i64>) -> Result<Ve
     let run_round = |ep: Option<i64>| -> (Vec<Value>, Option<String>) {
         let mut resps = Vec::new();
         let mut last_err = None;
+        let started = std::time::Instant::now();
         for chunk in variants.chunks(3) {
+            if started.elapsed() > std::time::Duration::from_secs(10) { break; }
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|v| {

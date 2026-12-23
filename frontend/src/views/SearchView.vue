@@ -5,6 +5,7 @@ import { api } from '../api/client.js'
 import { useAppStore } from '../stores/app.js'
 import { toast } from '../utils/toast.js'
 import { serverDisplayName } from '../utils/serverName.js'
+import { aggregateSearchItems, searchDedupeKey } from '../utils/searchAggregate.js'
 const store = useAppStore()
 const navigate = store.navigate
 const activeServer = () => store.activeServer
@@ -21,13 +22,22 @@ const inputEl = ref(null)
 let timer = null
 let generation = 0
 const anyLoading = computed(() => groups.value.some((g) => g.status === 'loading'))
-const totalCount = computed(() => groups.value.reduce((n, g) => n + g.items.length, 0))
-
-function dedupeKey(it) {
-  if (it.tmdb_id) return `tmdb:${it.tmdb_id}`
-  const name = (it.series_name || it.name || '').trim().toLowerCase().replace(/\s+/g, '')
-  return `name:${name}:${it.year || ''}:${it.type || ''}`
-}
+// 跨服去重按服务器顺序（当前服优先）确定性计算，不按网络返回先后抢结果；
+// 单集先在服内按剧集折叠，再跨服去重。
+const displayGroups = computed(() => {
+  const seen = new Set()
+  return groups.value.map((g) => {
+    const items = []
+    for (const it of g.items) {
+      const key = searchDedupeKey(it)
+      if (seen.has(key)) continue
+      seen.add(key)
+      items.push(it)
+    }
+    return { ...g, items }
+  })
+})
+const totalCount = computed(() => displayGroups.value.reduce((n, g) => n + g.items.length, 0))
 
 async function runSearch(q) {
   const gen = ++generation
@@ -40,19 +50,11 @@ async function runSearch(q) {
   const activeId = activeServer()?.id
   const ordered = [...servers].sort((a, b) => (b.id === activeId) - (a.id === activeId))
   groups.value = ordered.map((server) => ({ server, status: 'loading', items: [], error: '' }))
-  const seen = new Set()
   await Promise.all(ordered.map(async (server, idx) => {
     try {
       const res = await api.searchServer(server.id, q)
       if (gen !== generation) return
-      const items = []
-      for (const it of res || []) {
-        const key = dedupeKey(it)
-        if (seen.has(key)) continue
-        seen.add(key)
-        items.push(it)
-      }
-      groups.value[idx] = { server, status: 'done', items, error: '' }
+      groups.value[idx] = { server, status: 'done', items: aggregateSearchItems(res || []), error: '' }
     } catch (e) {
       if (gen !== generation) return
       groups.value[idx] = { server, status: 'error', items: [], error: e?.message || '搜索失败' }
@@ -94,10 +96,10 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
       <button v-if="query" type="button" class="btn small capsule" @click="clearQuery">清除</button>
     </form>
     <EmptyState v-if="!searched" title="在全部服务器中搜索"
-      desc="输入片名，并行搜索所有已添加的服务器，结果按服务器分组、去重显示。" />
+      desc="输入片名，并行搜索所有已添加的服务器，结果按服务器分组，单集按剧集折叠并去重显示。" />
     <template v-else>
       <p class="sub" style="margin-bottom:18px">找到 {{ totalCount }} 个结果{{ anyLoading ? '，其余服务器搜索中…' : '' }}</p>
-      <section v-for="g in groups" :key="g.server.id" class="search-group">
+      <section v-for="g in displayGroups" :key="g.server.id" class="search-group">
         <div class="search-group-head">
           <h3>{{ serverDisplayName(g.server) }}</h3>
           <span v-if="g.server.active" class="sg-active">当前服务器</span>

@@ -9,8 +9,10 @@ const cleanToastMessage = (message) => String(message || '')
 export function toast(message, kind = 'info') {
   message = cleanToastMessage(message)
   const id = `${kind}:${message}`
-  const count = (toastCounts.get(id) || 0) + 1
-  toastCounts.set(id, count)
+  const now = Date.now()
+  const prev = toastCounts.get(id)
+  const count = prev && now - prev.at < 4000 ? prev.count + 1 : 1
+  toastCounts.set(id, { count, at: now })
   const text = count > 1 ? `${message} ×${count}` : message
   const opts = {
     id, duration: 3800,

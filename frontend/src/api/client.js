@@ -120,8 +120,8 @@ export const api = {
   setSettings: (settings) => call('set_settings', { settings }),
   // 标题栏颜色（light|player，唯一浅色主题），失败静默
   setCaptionColor: (mode) => call('set_caption_color', { mode }).catch(() => {}),
-  checkUpdate: () => call('check_update'),
-  installUpdate: () => call('install_update'),
+  checkUpdate: (opId) => call('check_update', { op_id: opId || '' }),
+  installUpdate: (opId) => call('install_update', { op_id: opId || '' }),
   cancelUpdate: () => call('cancel_update').catch(() => {}),
   testProxy: (proxyUrl) => call('test_proxy', { proxyUrl: proxyUrl || null }),
   pickDirectory: async () => {

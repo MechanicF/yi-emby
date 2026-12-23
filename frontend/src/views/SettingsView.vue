@@ -1,5 +1,7 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useUpdateStore } from '../stores/update.js'
 import { api } from '../api/client.js'
 import { useAppStore } from '../stores/app.js'
 import { toast } from '../utils/toast.js'
@@ -21,42 +23,18 @@ const BUILTIN_DUCKLOG_CLIENT_ID = '1b8d2b871123b5fbdf2bfea3003bb42ff9f7de36e0d3d
 const loading = ref(true)
 const saving = ref(false)
 const duckBusy = ref(false)
-const updateBusy = ref(false)
-const updateMsg = ref('')
-const updateProgress = ref(null) // {stage, transferred, total, percent}
-const updateFailed = ref(false)
-let unlistenUpdate = null
-onMounted(async () => {
-  unlistenUpdate = await api.on('update-progress', ({ payload }) => {
-    if (payload) { updateProgress.value = payload; updateMsg.value = payload.stage || '' }
-  })
-})
-onBeforeUnmount(() => { try { unlistenUpdate?.() } catch {} })
+const updateStore = useUpdateStore()
+const { busy: updateBusy, message: updateMsg, progress: updateProgress, failed: updateFailed } = storeToRefs(updateStore)
 const fmtMB = (n) => `${(n / 1048576).toFixed(1)} MB`
-async function cancelUpdate() { await api.cancelUpdate() }
-function openManualDownload() { window.open('https://github.com/MechanicF/yi-emby/releases/latest', '_blank') }
-// 0.5.5 Tauri notification 插件：发现新版发系统通知（失败静默）
-async function notifyUpdate(version) {
-  if (api.isMock) return
-  try { await api.notify('壹Emby 有新版本', `版本 ${version} 正在下载安装，完成后自动重启`) } catch { /* 静默 */ }
-}
+async function cancelUpdate() { await updateStore.cancel() }
+function openManualDownload() { updateStore.openManualDownload() }
 async function checkUpdate() {
-  if (updateBusy.value) return
-  updateBusy.value = true; updateFailed.value = false
-  updateProgress.value = { stage: '正在检查更新', transferred: 0, total: 0, percent: 0 }
-  updateMsg.value = '正在检查…'
   try {
-    const u = await api.checkUpdate()
-    if (!u || !u.version) { updateMsg.value = u?.notice ? `${u.notice}；已是最新版本` : '已是最新版本'; updateProgress.value = null; return }
-    if (u.notice) toast(u.notice)
-    updateMsg.value = `发现新版本 ${u.version}，正在下载，完成后自动重启…`
-    notifyUpdate(u.version)
-    await api.installUpdate()
-  } catch (e) {
-    updateFailed.value = true
-    updateMsg.value = e.message
-    if (e.message !== '已取消更新') toast(e.message, 'error')
-  } finally { updateBusy.value = false }
+    const u = await updateStore.checkAndInstall()
+    if (u?.version) {
+      try { await api.notify('壹Emby 有新版本', `版本 ${u.version} 正在下载安装，完成后自动重启`) } catch { /* 静默 */ }
+    }
+  } catch { /* 全局进度卡已显示中文错误与重试入口 */ }
 }
 // 0.5.5 Tauri dialog 插件：系统文件夹选择器选截图目录
 async function pickScreenshotDir() {
@@ -175,7 +153,7 @@ async function save(silent = false) {
       screenshot_dir: (form.value.screenshot_dir || '').trim(),
       anime4k_restore: !!form.value.anime4k_restore,
       anime4k_enhance: !!form.value.anime4k_enhance,
-      proxy_mode: form.value.proxy_mode, ignore_ssl: !!form.value.ignore_ssl,
+      proxy_mode: form.value.proxy_mode, proxy_enabled: form.value.proxy_mode === 'custom', ignore_ssl: !!form.value.ignore_ssl,
       hwdec: form.value.hwdec, gpu_adapter: form.value.gpu_adapter, sdr_to_hdr: !!form.value.sdr_to_hdr,
       tmdb_api_key: (form.value.tmdb_api_key || '').trim(),
       sub_style: form.value.sub_style, sub_font: form.value.sub_font, sub_color: form.value.sub_color,
@@ -522,13 +500,13 @@ onMounted(() => { resetAccent(); load() })
           <UiButton v-if="updateFailed && !updateBusy" variant="secondary" @click="openManualDownload">手动下载最新版</UiButton>
           <span v-if="updateMsg" style="color:var(--muted);font-size:13px">{{ updateMsg }}</span>
         </div>
-        <div v-if="updateProgress && (updateBusy || updateFailed)" style="margin-top:12px;max-width:520px">
+        <div v-if="updateProgress && (updateBusy || updateFailed || updateProgress.total)" style="margin-top:12px;max-width:520px">
           <div style="height:8px;border-radius:99px;background:var(--surface-2);overflow:hidden">
             <div :style="{ width: Math.min(100, updateProgress.percent || 0) + '%', height: '100%', background: 'var(--accent, #2456e6)', transition: 'width .25s' }" />
           </div>
           <div style="color:var(--muted);font-size:12.5px;margin-top:6px">
             {{ updateProgress.stage }}
-            <template v-if="updateProgress.total"> · {{ fmtMB(updateProgress.transferred) }} / {{ fmtMB(updateProgress.total) }} · {{ (updateProgress.percent || 0).toFixed(1) }}%</template>
+            <template v-if="updateProgress.total"> · {{ fmtMB(updateProgress.transferred) }} / {{ fmtMB(updateProgress.total) }} · {{ (updateProgress.percent || 0).toFixed(1) }}%<template v-if="updateProgress.bytesPerSecond"> · {{ fmtMB(updateProgress.bytesPerSecond) }}/s</template></template>
           </div>
         </div>
       </section>

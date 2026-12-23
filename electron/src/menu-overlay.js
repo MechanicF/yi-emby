@@ -20,7 +20,7 @@ let menuWindow = null
 let menuBottom = 0
 let menuRight = 0
 let showToken = 0
-let pendingShow = null
+const pendingShows = new Map()
 let pageReady = null
 
 const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
@@ -88,7 +88,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
 
 function hideMenu() {
   showToken++
-  if (pendingShow) { pendingShow.resolve(); pendingShow = null }
+  for (const p of pendingShows.values()) p.resolve(); pendingShows.clear()
   if (menuWindow && !menuWindow.isDestroyed()) menuWindow.hide()
 }
 
@@ -136,7 +136,7 @@ function registerMenuOverlay(getMainWindow, sendEvent) {
     const x = Math.max(content.x + 8 - PAD, Math.round(menuRight - width))
     win.hide()
     win.setBounds({ x, y: Math.round(menuBottom - estHeight), width: Math.round(width), height: Math.round(estHeight) })
-    const shown = new Promise((resolve) => { pendingShow = { token, resolve, t0 } })
+    const shown = new Promise((resolve) => { pendingShows.set(token, { resolve, t0 }) })
     if (pageReady) await pageReady
     if (token !== showToken || win.isDestroyed()) return true
     win.webContents.send('yiemby:menu:model', { model, token })
@@ -159,7 +159,7 @@ function registerMenuOverlay(getMainWindow, sendEvent) {
     if (Math.abs(b.height - height) >= 2) {
       menuWindow.setBounds({ x: b.x, y: Math.round(menuBottom - height), width: b.width, height })
     }
-    if (pendingShow && token === pendingShow.token) { pendingShow.resolve(); pendingShow = null }
+    if (token != null && pendingShows.has(token)) { pendingShows.get(token).resolve(); pendingShows.delete(token) }
   })
 
   ipcMain.on('yiemby:menu:action', (_evt, payload) => {

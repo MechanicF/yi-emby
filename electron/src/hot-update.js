@@ -40,8 +40,8 @@ function verifyManifest(m) {
   } catch { return false }
 }
 
-async function fetchManifest(fetchFn = fetch) {
-  const res = await fetchFn(MANIFEST_URL, { redirect: 'follow' })
+async function fetchManifest(fetchFn = fetch, signal) {
+  const res = await fetchFn(MANIFEST_URL, { redirect: 'follow', signal })
   if (!res.ok) throw new Error(`manifest ${res.status}`)
   const m = await res.json()
   if (!verifyManifest(m)) throw new Error('更新清单验签失败')
@@ -54,8 +54,8 @@ function sha256File(p) {
 
 // 区分「清单可达且无新版」与「清单不可达」：前者调用方直接报已最新，
 // 不再误走全量通道（0.6.11 真机 app-update.yml ENOENT 的触发路径）。
-async function checkDeltaUpdateDetailed(app, fetchFn) {
-  const manifest = await fetchManifest(fetchFn)
+async function checkDeltaUpdateDetailed(app, fetchFn, signal) {
+  const manifest = await fetchManifest(fetchFn, signal)
   return { manifest, hasUpdate: cmpVersion(manifest.version, app.getVersion()) > 0 }
 }
 
@@ -78,44 +78,80 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
   })
   const total = todo.reduce((n, f) => n + (f.size || 0), 0)
   let transferred = 0
+  const startedAt = Date.now()
   const emit = (stageText) => onProgress?.({
     stage: stageText, transferred, total,
     percent: total ? Math.min(100, (transferred / total) * 100) : 0,
+    bytesPerSecond: transferred > 0
+      ? Math.round(transferred / Math.max(0.1, (Date.now() - startedAt) / 1000))
+      : 0,
   })
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   for (const f of todo) {
-    if (signal?.aborted) throw new Error('已取消更新')
     const target = path.join(resources, f.path)
     const staged = path.join(stage, f.path)
     fs.mkdirSync(path.dirname(staged), { recursive: true })
-    emit(`正在下载 ${f.path}`)
-    const res = await (opts.fetchFn || fetch)(f.url, { redirect: 'follow', signal })
-    if (!res.ok) throw new Error(`下载 ${f.path} 失败 ${res.status}`)
-    // 流式落盘报真实字节进度（此前 arrayBuffer 一把梭、无进度）
-    const out = fs.createWriteStream(staged)
-    try {
-      for await (const chunk of res.body) {
-        if (signal?.aborted) throw new Error('已取消更新')
-        transferred += chunk.length
-        if (!out.write(chunk)) {
-          // DS P2：drain 等待也要响应取消，否则取消后永久挂起
-          await new Promise((resolve, reject) => {
-            const onAbort = () => reject(new Error('已取消更新'))
-            signal?.addEventListener('abort', onAbort, { once: true })
-            out.once('drain', () => { signal?.removeEventListener('abort', onAbort); resolve() })
-          })
+    let lastError = null
+    // 单文件最多 3 次：断流/截断/校验失败先重试增量本身，
+    // 不再一次失败就静默回退完整安装包（真机弹 NSIS 根因之一）。
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (signal?.aborted) throw new Error('已取消更新')
+      const before = transferred
+      try {
+        emit(attempt === 1 ? '正在下载增量更新' : `增量下载中断，正在重试（${attempt}/3）`)
+        const res = await (opts.fetchFn || fetch)(f.url, { redirect: 'follow', signal })
+        if (!res.ok) throw new Error(`下载更新文件失败（HTTP ${res.status}）`)
+        const out = fs.createWriteStream(staged)
+        let fileBytes = 0
+        try {
+          for await (const chunk of res.body) {
+            if (signal?.aborted) throw new Error('已取消更新')
+            fileBytes += chunk.length
+            transferred += chunk.length
+            if (!out.write(chunk)) {
+              await new Promise((resolve, reject) => {
+                const cleanup = () => {
+                  signal?.removeEventListener('abort', onAbort)
+                  out.removeListener('drain', onDrain)
+                  out.removeListener('error', onError)
+                }
+                const onAbort = () => { cleanup(); reject(new Error('已取消更新')) }
+                const onDrain = () => { cleanup(); resolve() }
+                const onError = (e) => { cleanup(); reject(e) } // DS P2：磁盘错误不得挂死等 drain
+                signal?.addEventListener('abort', onAbort, { once: true })
+                out.once('drain', onDrain)
+                out.once('error', onError)
+              })
+            }
+            emit('正在下载增量更新')
+          }
+        } catch (e) {
+          out.destroy()
+          throw e
+        } finally {
+          if (!out.destroyed && !out.writableEnded) {
+            await new Promise((resolve) => { out.once('finish', resolve); out.once('error', resolve); out.end() })
+          }
         }
-        emit(`正在下载 ${f.path}`)
+        if (fileBytes !== f.size) throw new Error(`更新文件不完整（${fileBytes}/${f.size} 字节）`)
+        emit('正在校验增量更新')
+        if (sha256File(staged) !== f.sha256) throw new Error('更新文件校验失败')
+        lastError = null
+        break
+      } catch (e) {
+        transferred = before
+        lastError = e
+        try { fs.rmSync(staged, { force: true }) } catch {}
+        if (signal?.aborted || e?.message === '已取消更新') throw new Error('已取消更新')
+        opts.log?.(`[update] delta file ${f.path} attempt ${attempt}/3 failed: ${e?.message || e}`)
+        if (attempt < 3) await sleep(700 * attempt)
       }
-    } finally {
-      // DS P2：等 finish 落盘再校验 sha256，防读到半截文件
-      await new Promise((resolve) => { out.once('finish', resolve); out.once('error', resolve); out.end() })
     }
-    emit(`正在校验 ${f.path}`)
-    if (sha256File(staged) !== f.sha256) throw new Error(`${f.path} 校验失败`)
+    if (lastError) throw lastError
     plan.push({ target, staged, sha256: f.sha256 })
   }
   emit('正在准备重启替换')
-  if (!plan.length) return false // DS P3：无差异=已最新，不回退全量
+  if (!plan.length) return false
   const planPath = path.join(stage, 'plan.json')
   fs.writeFileSync(planPath, JSON.stringify({
     pid: opts.pid || process.pid, exe: opts.exe || process.execPath, files: plan,
@@ -125,6 +161,11 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
   const child = spawn(process.execPath, [helperDst, planPath], {
     detached: true, stdio: 'ignore',
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  })
+  // DS P2：helper 真启动才算成功，spawn 失败抛错走完整包回退并提示原因。
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve)
+    child.once('error', reject)
   })
   child.unref()
   return true

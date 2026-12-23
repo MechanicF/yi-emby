@@ -387,6 +387,16 @@ impl Config {
             if failed {
                 let backup = path.with_extension(format!("json.enc-backup-{}", util::now_nanos()));
                 let _ = std::fs::copy(path, &backup);
+                if let Some(parent) = path.parent() {
+                    let mut backups: Vec<_> = std::fs::read_dir(parent).into_iter().flatten().flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(".enc-backup-")))
+                        .collect();
+                    backups.sort();
+                    while backups.len() > 3 {
+                        let _ = std::fs::remove_file(backups.remove(0));
+                    }
+                }
                 eprintln!("[config] 部分凭据解密失败（可能换了 Windows 用户），原配置已备份，密文保留，需重新登录");
             }
             if plain_found {
@@ -655,8 +665,10 @@ impl Config {
             self.settings.proxy_enabled = enabled;
         }
         if let Some(url) = &dto.proxy_url {
-            if url.trim().len() <= 512 {
-                self.settings.proxy_url = url.trim().to_string();
+            match util::validate_proxy_url(url) {
+                Ok(Some(valid)) => self.settings.proxy_url = valid,
+                Ok(None) => self.settings.proxy_url = String::new(),
+                Err(_) => {} // 非法代理保留旧值，不假成功落盘
             }
         }
         if let Some(v) = dto.anime4k_restore {

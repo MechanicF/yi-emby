@@ -72,7 +72,7 @@ function open(v) {
         :title="v.name" @click="open(v)"
       >
         <span class="cat-cover">
-          <FallbackImg v-if="(v.backdrop_url || v.poster_url) && !imgFailed.has(v.id)" :srcs="[v.backdrop_url, v.poster_url]" alt="" @fail="imgFailed = new Set(imgFailed).add(v.id)" />
+          <FallbackImg v-if="(v.backdrop_url || v.poster_url) && !imgFailed.has(v.id)" :srcs="[v.backdrop_url, v.poster_url]" alt="" @fail="imgFailed.add(v.id)" />
           <span class="cat-name">{{ v.name }}</span>
         </span>
         <span class="cat-meta">

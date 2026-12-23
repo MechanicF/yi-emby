@@ -207,8 +207,9 @@ pub fn request_progress_report(state: &AppState, reason: &str, ducklog_paused: O
                 if let Some(s) = player.session.clone() {
                     if !s.stopped_reported {
                         let pos = player.machine.position_sec;
+                        let dur = actual_duration(&s, player.machine.duration_sec);
                         drop(player);
-                        spawn_ducklog(state, &s, pos, p);
+                        spawn_ducklog(state, &s, pos, dur, p);
                     }
                 }
             }
@@ -217,13 +218,13 @@ pub fn request_progress_report(state: &AppState, reason: &str, ducklog_paused: O
         match player.session.clone() {
             Some(s) if !s.stopped_reported => {
                 player.machine.mark_reported(now_ms());
-                Some((s, player.machine.position_sec, player.machine.paused))
+                Some((s.clone(), player.machine.position_sec, player.machine.paused, actual_duration(&s, player.machine.duration_sec)))
             }
             _ => None,
         }
     };
-    if let Some((session, pos, paused)) = snapshot {
-        spawn_progress_report(state, session, pos, paused, reason, ducklog_paused);
+    if let Some((session, pos, paused, dur)) = snapshot {
+        spawn_progress_report(state, session, pos, paused, dur, reason, ducklog_paused);
     }
 }
 
@@ -246,23 +247,23 @@ fn tick_progress_report(state: &AppState, generation: u64) -> bool {
         player.sync_snapshot();
         if due {
             player.machine.mark_reported(now_ms());
-            player.session.clone().map(|s| (s, player.machine.position_sec, player.machine.paused))
+            player.session.clone().map(|s| { let d = actual_duration(&s, player.machine.duration_sec); (s, player.machine.position_sec, player.machine.paused, d) })
         } else {
             None
         }
     };
-    if let Some((session, pos, paused)) = snapshot {
-        spawn_progress_report(state, session, pos, paused, "tick", None);
+    if let Some((session, pos, paused, dur)) = snapshot {
+        spawn_progress_report(state, session, pos, paused, dur, "tick", None);
     }
     true
 }
 
-fn spawn_ducklog(state: &AppState, session: &SessionInfo, position_sec: f64, paused: bool) {
+fn spawn_ducklog(state: &AppState, session: &SessionInfo, position_sec: f64, duration_sec: f64, paused: bool) {
     let config = state.config.clone();
     let config_path = state.config_path.clone();
     let (is_ep, tmdb, sn, en, dur) = (
         session.is_episode, session.tmdb_id,
-        session.season_number, session.episode_number, session.duration_sec,
+        session.season_number, session.episode_number, duration_sec,
     );
     std::thread::spawn(move || {
         ducklog::scrobble(
@@ -279,6 +280,7 @@ fn spawn_progress_report(
     session: SessionInfo,
     position_sec: f64,
     paused: bool,
+    duration_sec: f64,
     reason: &str,
     ducklog_paused: Option<bool>,
 ) {
@@ -307,7 +309,7 @@ fn spawn_progress_report(
                 session.tmdb_id,
                 session.season_number,
                 session.episode_number,
-                progress_pct(position_sec, session.duration_sec),
+                progress_pct(position_sec, duration_sec),
             );
         }
     });
@@ -316,6 +318,12 @@ fn spawn_progress_report(
 // ---------------------------------------------------------------------------
 // 停止 / 结束处理（Emby 上报 + DuckLog + 杀进程）
 // ---------------------------------------------------------------------------
+
+/// DuckLog 百分比与播放器进度条同口径：mpv 实测片长优先，
+/// Emby 会话片长兜底（两边片长不一致时旧口径会误判 80% 已看线）。
+fn actual_duration(session: &SessionInfo, machine_duration_sec: f64) -> f64 {
+    if machine_duration_sec > 0.0 { machine_duration_sec } else { session.duration_sec }
+}
 
 fn progress_pct(position_sec: f64, duration_sec: f64) -> f64 {
     if duration_sec > 0.0 {
@@ -338,7 +346,7 @@ pub fn finalize_session(
     emit_ended: bool,
 ) -> bool {
     // 1) 锁内摘出会话与进程句柄，标记已上报，避免重复
-    let (session, position_sec, child, job, mpv_hwnd) = {
+    let (session, position_sec, duration_sec, child, job, mpv_hwnd) = {
         let mut player = state.player.lock().unwrap();
         let Some(session) = player.session.clone() else {
             return false;
@@ -364,11 +372,12 @@ pub fn finalize_session(
         );
         player.sync_snapshot();
         let position = final_position_sec.unwrap_or(player.machine.position_sec);
+        let duration = actual_duration(&session, player.machine.duration_sec);
         let child = player.child.take();
         let job = player.job_handle.take();
         let mpv_hwnd = player.mpv_hwnd.take();
         player.ipc_writer = None;
-        (session, position, child, job, mpv_hwnd)
+        (session, position, duration, child, job, mpv_hwnd)
     };
 
     // 2) 先发 ended 事件，前端可立即决定下一集（上报在后台不阻塞）
@@ -400,14 +409,15 @@ pub fn finalize_session(
         );
         let (is_ep, tmdb, sn, en, dur) = (
             session.is_episode, session.tmdb_id,
-            session.season_number, session.episode_number, session.duration_sec,
+            session.season_number, session.episode_number, duration_sec,
         );
         std::thread::spawn(move || {
             let client = EmbyClient::from_server(&server, &device_id);
             client.report_stopped(&item_id, msid.as_deref(), psid.as_deref(),
                 (position_sec * 10_000_000.0) as i64);
-            ducklog::scrobble(&config, &config_path, "stop", is_ep, tmdb, sn, en,
-                progress_pct(position_sec, dur));
+            // 自然播完固定 100%，不因 Emby/mpv 片长差卡在 80% 线下。
+            let pct = if emit_ended { 100.0 } else { progress_pct(position_sec, dur) };
+            ducklog::scrobble(&config, &config_path, "stop", is_ep, tmdb, sn, en, pct);
         });
     }
 
@@ -1374,6 +1384,8 @@ pub fn start(
             send_command(state, loadfile_command(&first_candidate.url, req.start_sec))
         {
             util::log(&format!("[mpv] loadfile 发送失败: {e}"));
+            finalize_session(state, Some(app), Some(generation), None, false);
+            return Err("播放器加载命令发送失败，请重试".to_string());
         }
         {
             let app = app.clone();
@@ -1605,6 +1617,10 @@ fn ipc_reader_loop(
                             }).and_then(|t| t.get("id")).and_then(|x| x.as_i64())
                         });
                         if let Some(id) = found {
+                            // DS P2：与弹幕/副字幕命令共用 danmu_lock，
+                            // 读 wanted 到下发 secondary-sid 原子化。
+                            let danmu_lock = state.player.lock().unwrap().danmu_lock.clone();
+                            let _danmu_guard = danmu_lock.lock().unwrap();
                             let wanted = {
                                 let mut player = state.player.lock().unwrap();
                                 if player.danmu_track_id != Some(id) {
@@ -1671,11 +1687,11 @@ fn ipc_reader_loop(
                     let _ = app.emit("player-state", &event);
                     let duration = {
                         let player = state.player.lock().unwrap();
-                        player
-                            .session
-                            .as_ref()
-                            .map(|s| s.duration_sec)
-                            .unwrap_or(player.state.duration_sec)
+                        if player.machine.duration_sec > 0.0 {
+                            player.machine.duration_sec
+                        } else {
+                            player.session.as_ref().map(|s| s.duration_sec).unwrap_or(player.state.duration_sec)
+                        }
                     };
                     let app2 = app.clone();
                     let state2 = state.clone();

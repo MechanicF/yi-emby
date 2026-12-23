@@ -22,6 +22,7 @@ export function rememberImage(url) {
   if (!url || cache.has(url)) return
   const img = new Image()
   img.decoding = 'async'
+  img.onerror = () => cache.delete(url)
   img.src = url
   cache.set(url, img)
 }

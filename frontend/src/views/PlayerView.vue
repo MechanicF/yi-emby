@@ -345,10 +345,11 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
 async function cmd(c, value = null) {
   // 加载期（mpv 未 file-loaded）操作排队静默等待，不再反复 toast
   // 「播放器未运行」；seek 只保留最新一次，loaded 后顺序执行。
-  if (starting.value && c !== 'fullscreen') {
+  if (starting.value) {
     if (c === 'seek_to' || c === 'seek_by') {
       cmdQueue = cmdQueue.filter(([q]) => q !== 'seek_to' && q !== 'seek_by')
     }
+    if (c === 'fullscreen') cmdQueue = cmdQueue.filter(([q]) => q !== 'fullscreen')
     cmdQueue.push([c, value])
     return
   }
@@ -1060,6 +1061,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true
+  clearTimeout(pendingPauseTimer); pendingPause = null
   if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
   api.setCaptionColor('light')
   document.removeEventListener('pointerdown', onDocPointerDown)
