@@ -169,7 +169,7 @@ crashReporter.start({ uploadToServer: false, compress: true })
 let powerBlockerId = null
 let updateAbort = null
 let updateCancelToken = null
-let updateInstalling = false // DS P2：更新并发互斥，防取消令牌被覆盖
+let updateBusy = false // DS P2：check/install 全局互斥，防取消令牌被覆盖、updater 单例被并发重设
 function createWindow() {
   const state = loadWindowState(app.getPath('userData'), screen)
   const win = new BrowserWindow({
@@ -179,7 +179,7 @@ function createWindow() {
     height: state.height,
     minWidth: 960,
     minHeight: 600,
-    title: APP_NAME,
+    title: `${APP_NAME} v${app.getVersion()}`,
     icon: windowIcon(),
     frame: false, // self-drawn titlebar/window controls in the frontend
     backgroundColor: '#eef1f5', // matches Tauri build, avoids white flash
@@ -191,6 +191,7 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
+      additionalArguments: [`--yiemby-version=${app.getVersion()}`],
     },
   })
   mainWindow = win
@@ -263,17 +264,27 @@ function registerIpc() {
       // 0.6.12：清单可达且无新版时直接返回，不再误走全量检查；
       // 全量通道显式 setFeedURL，不依赖 resources/app-update.yml 是否存在
       // （手动 NSIS 打包曾漏掉该文件，真机 ENOENT）；原始错误只进日志。
-      if (cmd === 'install_update') {
-        if (updateInstalling) throw new Error('更新正在进行中，请稍候')
-        updateInstalling = true
-      }
+      if (updateBusy) throw new Error('更新正在进行中，请稍候')
+      updateBusy = true
       try {
       const hot = require('./hot-update')
       const { friendlyUpdateError, isCancelled } = require('./update-error')
       const getAutoUpdater = () => {
         const { autoUpdater, CancellationToken } = require('electron-updater')
         autoUpdater.autoDownload = false
-        // DS P2：setFeedURL 失败不能静默退化为读 app-update.yml（旧包缺文件会再 ENOENT）
+        // 0.6.16 自愈：全量下载时 updater 仍读 app-update.yml 取缓存目录名，
+        // 旧包缺文件会 ENOENT。先生成 userData 副本并指向它，再写死源，
+        // 安装目录缺文件/只读都不再影响更新（顺序不可换：updateConfigPath
+        // setter 会重置 clientPromise，setFeedURL 必须在其后）。
+        const { ensureUpdateConfig } = require('./update-config')
+        const configPath = ensureUpdateConfig({
+          resourcesPath: process.resourcesPath,
+          userDataPath: app.getPath('userData'),
+          tempPath: app.getPath('temp'),
+          log: (m) => log.info(m),
+        })
+        if (configPath) autoUpdater.updateConfigPath = configPath
+        else log.error('[update] update config unavailable everywhere, full download may fail')
         autoUpdater.setFeedURL({ provider: 'github', owner: 'MechanicF', repo: 'yi-emby' })
         return { autoUpdater, CancellationToken }
       }
@@ -357,11 +368,14 @@ function registerIpc() {
           /* 增量失败回退全量 */
         } finally { updateAbort = null }
       }
-      const { autoUpdater, CancellationToken } = getAutoUpdater()
-      // DS P2：关 autoDownload，token 先建再下载，取消全程有效
-      updateCancelToken = new CancellationToken()
-      sendEvent('update-progress', { stage: '正在检查全量更新包', transferred: 0, total: 0, percent: 0 })
+      let autoUpdater
       try {
+        // DS P2：getAutoUpdater 也进 try，配置自愈等异常走 friendly 净化
+        const got = getAutoUpdater()
+        autoUpdater = got.autoUpdater
+        // 关 autoDownload，token 先建再下载，取消全程有效
+        updateCancelToken = new got.CancellationToken()
+        sendEvent('update-progress', { stage: '正在检查全量更新包', transferred: 0, total: 0, percent: 0 })
         const r = await withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken))
         const v = r?.updateInfo?.version
         // DS P2：增量已失败时不能误报已最新，掩盖真实失败
@@ -378,7 +392,7 @@ function registerIpc() {
           autoUpdater.removeListener('download-progress', onProgress)
         }
       } catch (e) {
-        if (updateCancelToken.cancelled || isCancelled(e)) {
+        if (updateCancelToken?.cancelled || isCancelled(e)) {
           sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
           throw new Error('已取消更新')
         }
@@ -392,7 +406,7 @@ function registerIpc() {
       autoUpdater.quitAndInstall()
       return null
       } finally {
-        if (cmd === 'install_update') updateInstalling = false
+        updateBusy = false
       }
     }
     // powerSaveBlocker：播放中防息屏，暂停/停播释放

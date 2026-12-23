@@ -106,6 +106,7 @@ watch(() => store.route?.name, (name) => {
 })
 
 onMounted(async () => {
+  document.title = api.appVersion ? `壹Emby v${api.appVersion}` : '壹Emby'
   applyLightTheme()
   try {
     store.servers = await api.listServers()

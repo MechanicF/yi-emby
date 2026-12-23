@@ -80,7 +80,7 @@ function onServerMenuSelect(it) {
 <template>
   <header class="topbar" data-tauri-drag-region>
     <button class="top-logo" title="壹Emby 首页" aria-label="壹Emby 首页" @click="navigate('home')">
-      壹<em>Emby</em>
+      壹<em>Emby</em><span v-if="api.appVersion" class="top-version">v{{ api.appVersion }}</span>
     </button>
 
     <!-- 服务器切换下拉：shadcn-vue DropdownMenu -->

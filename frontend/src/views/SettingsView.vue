@@ -508,6 +508,10 @@ onMounted(() => { resetAccent(); load() })
       </section>
 
       <section v-if="activeCat === 'set-about'" id="set-about" class="setting-block glass">
+        <div class="about-version">
+          <div class="about-name">壹Emby</div>
+          <div class="about-ver">{{ api.appVersion ? `v${api.appVersion}` : (api.isMock ? '演示模式' : '版本未知') }}</div>
+        </div>
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">

@@ -65,6 +65,8 @@ async function call(cmd, args, mockArgs) {
 
 export const api = {
   isMock: !isTauri && !isElectron,
+  // 真实版本号（Electron 主进程注入）；浏览器演示模式无版本号
+  appVersion: (typeof window !== 'undefined' && window.yiemby?.appVersion) || null,
   listServers: () => call('list_servers'),
   addServer: ({ name, address, username, password }) =>
     call('add_server', { name, address, username, password }),

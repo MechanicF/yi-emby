@@ -104,6 +104,9 @@ contextBridge.exposeInMainWorld('yiemby', {
   closeWindow: windowControls.close,
   isMaximized: windowControls.isMaximized,
   platform: process.platform,
+  // 主进程经 additionalArguments 注入的真实版本号（关于页/顶栏/标题同源）
+  appVersion: (process.argv.find((a) => a.startsWith('--yiemby-version=')) || '')
+    .slice('--yiemby-version='.length) || null,
   versions: {
     electron: process.versions.electron,
     chrome: process.versions.chrome,
