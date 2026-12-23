@@ -198,6 +198,7 @@ pub fn run() {
             commands::add_server,
             commands::remove_server,
             commands::set_active_server,
+            commands::rename_server,
             commands::get_home,
             commands::get_home_all,
             commands::get_items,

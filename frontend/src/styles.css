@@ -1084,6 +1084,15 @@ button.ov-row:disabled { opacity: 0.6; cursor: default; }
 }
 .chapter-chip:hover { border-color: var(--accent-line); }
 .chapter-chip img { width: 100%; aspect-ratio: 16 / 7; object-fit: cover; display: block; }
+.chapter-chip.compact {
+  width: auto; min-height: 0; align-self: flex-start; border-radius: 999px;
+  background: var(--surface-2);
+}
+.chapter-chip.compact .ch-info {
+  display: flex; align-items: baseline; gap: 8px; padding: 8px 14px; white-space: nowrap;
+}
+.chapter-chip.compact .ch-info b { display: inline; font-size: 13px; }
+.chapter-chip.compact .ch-info small { display: inline; margin-top: 0; }
 .chapter-ph {
   display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 7;
   background: linear-gradient(135deg,
@@ -1132,6 +1141,7 @@ button.ov-row:disabled { opacity: 0.6; cursor: default; }
 }
 .server-row.active { border-color: var(--accent-line); box-shadow: inset 3px 0 0 var(--accent); }
 .server-row .info { flex: 1; min-width: 0; }
+.server-row .rename-input { width: 150px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); color: var(--ink); font: inherit; }
 .server-row .nm {
   font-weight: 600; font-size: 14.5px; display: flex; align-items: center; gap: 10px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

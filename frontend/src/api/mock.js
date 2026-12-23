@@ -106,7 +106,8 @@ const items = NAMES.map(([name, type, year, genres, rating, runtime, isAnime, ch
     // 0.2.0 ItemDto 新增
     is_favorite: FAVORITE_IDX.has(i),
     played: PLAYED_IDX.has(i),
-    child_count: childCount,
+    child_count: type === 'Series' ? 1 : childCount,
+    episode_count: type === 'Series' ? childCount : null,
     critic_rating: critic,
     official_rating: official,
     collection_type: null,
@@ -133,9 +134,10 @@ const views = [
 }))
 
 let servers = [
-  { id: 'srv-1', name: 'emos-NEPNEP', server_name: 'emos-NEPNEP', address: 'https://video.1e.lol', username: 'nepnep', active: true },
-  { id: 'srv-2', name: '家里 NAS', server_name: 'SimonNAS', address: 'http://192.168.1.10:8096', username: 'simon', active: false },
+  { id: 'srv-1', name: 'emos-NEPNEP', custom_name: null, display_name: 'emos-NEPNEP', server_name: 'emos-NEPNEP', address: 'https://video.1e.lol', username: 'nepnep', active: true },
+  { id: 'srv-2', name: '家里 NAS', custom_name: '家里 NAS', display_name: '家里 NAS', server_name: 'SimonNAS', address: 'http://192.168.1.10:8096', username: 'simon', active: false },
 ]
+const mockDisplayName = (srv) => srv?.custom_name || srv?.server_name || (() => { try { return new URL(srv.address).hostname } catch { return 'Emby 服务器' } })()
 export const DEFAULT_HOME_LAYOUT = JSON.stringify([
   { id: 'resume', visible: true },
   { id: 'favorites', visible: true },
@@ -179,7 +181,7 @@ const FRIEREN_EP_NAMES = {
 }
 
 function episodesFor(series, seasonNum) {
-  const total = seasonNum === 1 && series.child_count ? series.child_count : 8 + (seasonNum * 3) % 6
+  const total = seasonNum === 1 && series.episode_count ? series.episode_count : 8 + (seasonNum * 3) % 6
   const count = Math.min(total, 30)
   const isFrieren = series.id === 'mock-1' && seasonNum === 1
   return Array.from({ length: count }, (_, i) => {
@@ -199,7 +201,7 @@ function episodesFor(series, seasonNum) {
       resume_ticks: progress != null ? Math.round(series.runtime_min * 60 * (progress / 100)) * 10_000_000 : 0,
       series_name: series.name, series_id: series.id, season_number: seasonNum, episode_number: epNo,
       tmdb_id: series.tmdb_id, genres: series.genres, is_anime: series.is_anime,
-      is_favorite: false, played, child_count: null,
+      is_favorite: false, played, child_count: null, episode_count: null,
       critic_rating: series.critic_rating, official_rating: series.official_rating,
       collection_type: null,
       premiere_date: new Date(Date.now() - (count - epNo) * 7 * 86_400_000).toISOString(),
@@ -331,7 +333,7 @@ function upcomingList() {
       runtime_min: s.runtime_min, progress_pct: null, resume_ticks: 0,
       series_name: s.name, series_id: s.id, season_number: 1, episode_number: epNo,
       tmdb_id: s.tmdb_id, genres: s.genres, is_anime: s.is_anime,
-      is_favorite: s.is_favorite, played: false, child_count: null,
+      is_favorite: s.is_favorite, played: false, child_count: null, episode_count: null,
       critic_rating: s.critic_rating, official_rating: s.official_rating,
       collection_type: null, premiere_date: d.toISOString(),
     }
@@ -409,7 +411,9 @@ export const mock = {
   async add_server({ name, address, username }) {
     await delay(350)
     if (!/^https?:\/\//i.test(address || '')) throw new Error('服务器地址需以 http:// 或 https:// 开头')
-    const srv = { id: `srv-${Date.now()}`, name: name || address, server_name: name || address, address, username, active: servers.length === 0 }
+    const host = (() => { try { return new URL(address).hostname } catch { return 'Emby 服务器' } })()
+    const custom = String(name || '').trim() && !/^https?:\/\//i.test(name.trim()) ? name.trim() : null
+    const srv = { id: `srv-${Date.now()}`, name: custom || host, custom_name: custom, display_name: custom || host, server_name: host, address, username, active: servers.length === 0 }
     servers.push(srv)
     return clone(srv)
   },
@@ -422,6 +426,17 @@ export const mock = {
   async set_active_server({ id }) {
     await delay()
     servers.forEach((s) => { s.active = s.id === id })
+  },
+  async rename_server({ id, name }) {
+    await delay()
+    const srv = servers.find((s) => s.id === id)
+    if (!srv) throw new Error('服务器不存在')
+    const trimmed = String(name || '').trim()
+    if (/^https?:\/\//i.test(trimmed)) throw new Error('显示名不能填网址，填个好认的名字就行')
+    srv.custom_name = trimmed || null
+    srv.display_name = mockDisplayName(srv)
+    srv.name = srv.display_name
+    return clone(srv)
   },
   async get_home() {
     await delay(180)
@@ -471,13 +486,13 @@ export const mock = {
     const q = (query || '').trim().toLowerCase()
     if (!q) return []
     const srv = servers.find((x) => x.id === server_id)
-    return items.filter((i) => i.name.toLowerCase().includes(q)).map((i) => ({ ...pub(i), server_id, server_name: srv?.server_name || srv?.name }))
+    return items.filter((i) => i.name.toLowerCase().includes(q)).map((i) => ({ ...pub(i), server_id, server_name: mockDisplayName(srv) }))
   },
   async get_home_all() {
     const h = await this.get_home()
     const tag = (list) => list.map((i, idx) => ({ ...i,
       server_id: servers[idx % servers.length]?.id,
-      server_name: servers[idx % servers.length]?.server_name || servers[idx % servers.length]?.name }))
+      server_name: mockDisplayName(servers[idx % servers.length]) }))
     return { ...h, views: tag(h.views), active_views: h.views,
       resume: tag(h.resume), latest: tag(h.latest),
       favorites: tag(h.favorites), upcoming: tag(h.upcoming) }
@@ -486,7 +501,7 @@ export const mock = {
     await delay(200)
     return items.filter((i) => i.progress_pct != null).slice(0, 12).map((i, idx) => ({
       ...pub(i), server_id: servers[idx % servers.length]?.id,
-      server_name: servers[idx % servers.length]?.server_name || servers[idx % servers.length]?.name,
+      server_name: mockDisplayName(servers[idx % servers.length]),
       last_played_date: new Date(Date.now() - idx * 3600e3).toISOString(),
     }))
   },
@@ -511,6 +526,7 @@ export const mock = {
         name, role: roles[i],
         poster_url: isZhonggui ? null : svgURI(300, 300, ((item._hue ?? 172) + i * 36) % 360, ((item._hue ?? 172) + 60 + i * 36) % 360, name.slice(0, 2), ''),
       })),
+      head_poster_url: base.poster_url || base.backdrop_url,
       media_sources: item.type === 'Series' ? [] : mediaSources(base),
       chapters: chaptersFor(base),
       trickplay: trickplayFor(base),
@@ -526,7 +542,7 @@ export const mock = {
     const srcItem = item_type === 'Movie' ? item : { ...item, type: 'Episode', series_name: item.name, season_number: season_number ?? 1, episode_number: episode_number ?? 1 }
     return {
       versions: [{
-        server_id: other.id, server_name: other.server_name || other.name,
+        server_id: other.id, server_name: mockDisplayName(other),
         item_id: item.id, name: item.name, type: item.type, year: item.year,
         match_kind: tmdb_id && item.tmdb_id === tmdb_id ? 'tmdb' : 'title',
         season_number: season_number ?? null, episode_number: episode_number ?? null,
@@ -547,7 +563,7 @@ export const mock = {
       rating: null, runtime_min: null, progress_pct: null, resume_ticks: 0,
       series_name: series.name, season_number: n, episode_number: null,
       tmdb_id: series.tmdb_id, genres: series.genres, is_anime: series.is_anime,
-      is_favorite: false, played: false, child_count: n === 1 ? series.child_count : 12,
+      is_favorite: false, played: false, child_count: n === 1 ? series.episode_count : 12, episode_count: null,
       critic_rating: null, official_rating: null, collection_type: null, premiere_date: null,
     }))
   },

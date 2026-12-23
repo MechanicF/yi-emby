@@ -7,6 +7,28 @@
 import { mock } from './mock.js'
 import { parseDanmuCandidates, parseDanmuComments } from '../utils/schemas.js'
 
+// 错误提示净化：剥掉 Electron IPC / invoke 包装前缀，只给用户看人话。
+export function cleanErrorMessage(error) {
+  let message = typeof error === 'string' ? error : error?.message || '操作失败'
+  message = String(message).trim()
+  let strippedIpc = false
+  for (let i = 0; i < 4; i++) {
+    const next = message
+      .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+      .replace(/^Error invoking remote method "[^"]+":\s*/i, '')
+      .replace(/^(?:\[?IPC\]?|invoke|sidecar invoke)\s*[:：-]\s*/i, '')
+      .replace(strippedIpc ? /^Error:\s*/i : /^$/, '')
+      .trim()
+    if (next === message) break
+    strippedIpc = true
+    message = next
+  }
+  if (/sidecar invoke timed out|invoke timed out/i.test(message)) return '操作超时，请重试'
+  if (/sidecar exited|sidecar.*not running/i.test(message)) return '后台服务已退出，请重试'
+  if (/cmd must be a non-empty string|args must be a plain object/i.test(message)) return '操作失败，请重试'
+  return message || '操作失败'
+}
+
 export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 export const isElectron = typeof window !== 'undefined' && !!window.yiemby?.invoke
 
@@ -25,14 +47,14 @@ async function tauri() {
 async function call(cmd, args, mockArgs) {
   if (isElectron) {
     try { return await window.yiemby.invoke(cmd, args ?? {}) }
-    catch (e) { throw new Error(typeof e === 'string' ? e : e?.message || '操作失败') }
+    catch (e) { throw new Error(cleanErrorMessage(e)) }
   }
   if (!isTauri) return mock[cmd](mockArgs ?? args ?? {})
   const { invoke } = await tauri()
   try {
     return await invoke(cmd, args)
   } catch (e) {
-    throw new Error(typeof e === 'string' ? e : e?.message || '操作失败')
+    throw new Error(cleanErrorMessage(e))
   }
 }
 
@@ -43,6 +65,7 @@ export const api = {
     call('add_server', { name, address, username, password }),
   removeServer: (id) => call('remove_server', { id }),
   setActiveServer: (id) => call('set_active_server', { id }),
+  renameServer: (id, name) => call('rename_server', { id, name }),
   getHome: () => call('get_home'),
   getHomeAll: () => call('get_home_all'),
   getItems: ({ parentId, start = 0, limit = 60, sort = 'name', collectionType = null }) =>

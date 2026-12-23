@@ -2,7 +2,7 @@
 import { vListAnimate } from '../utils/autoAnimate.js'
 import { ref, computed, watch, onMounted } from 'vue'
 import { api } from '../api/client.js'
-import { navigate, toast, store, activeServer } from '../store.js'
+import { navigate, toast, store, activeServer, serverDisplayName } from '../store.js'
 import { resetAccent } from '../utils/color.js'
 import PosterCard from '../components/PosterCard.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
@@ -70,7 +70,7 @@ async function openResult(group, item) {
       store.servers = store.servers.map((s) => ({ ...s, active: s.id === sid }))
       store.views = []; store.resumeCount = null; store.favoritesCount = null
       store.homeEpoch++; store.homeCache = null
-      toast(`已切换到 ${group.server.server_name || group.server.name}`)
+      toast(`已切换到 ${serverDisplayName(group.server)}`)
     } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
   }
   navigate('detail', { itemId: item.id })
@@ -95,7 +95,7 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
       <p class="sub" style="margin-bottom:18px">找到 {{ totalCount }} 个结果{{ anyLoading ? '，其余服务器搜索中…' : '' }}</p>
       <section v-for="g in groups" :key="g.server.id" class="search-group">
         <div class="search-group-head">
-          <h3>{{ g.server.server_name || g.server.name }}</h3>
+          <h3>{{ serverDisplayName(g.server) }}</h3>
           <span v-if="g.server.active" class="sg-active">当前服务器</span>
           <span v-if="g.status === 'loading'" class="sg-loading">搜索中…</span>
           <span v-else-if="g.status === 'error'" class="sg-err">{{ g.error }}</span>

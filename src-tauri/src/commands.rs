@@ -36,20 +36,74 @@ fn gv(v: &Value, key: &str) -> Option<String> {
 // 服务器管理
 // ---------------------------------------------------------------------------
 
+fn server_custom_name(server: &StoredServer) -> Option<String> {
+    emby::legacy_custom_name(
+        server.custom_name.as_deref(),
+        &server.name,
+        server.server_name.as_deref(),
+        &server.username,
+        &server.address,
+    )
+}
+
+fn server_display_name(server: &StoredServer) -> String {
+    emby::stored_server_display_name(
+        server.custom_name.as_deref(),
+        &server.name,
+        server.server_name.as_deref(),
+        &server.username,
+        &server.address,
+    )
+}
+
+fn server_dto(server: &StoredServer, active: bool) -> ServerDto {
+    let display_name = server_display_name(server);
+    ServerDto {
+        id: server.id.clone(),
+        name: display_name.clone(),
+        custom_name: server_custom_name(server),
+        display_name,
+        server_name: emby::clean_display_name(server.server_name.as_deref()),
+        address: server.address.clone(),
+        username: server.username.clone(),
+        active,
+    }
+}
+
 #[tauri::command]
 pub fn list_servers(state: State<'_, AppState>) -> Vec<ServerDto> {
-    let cfg = state.config.lock().unwrap();
-    let active_id = cfg.active_server_id.clone();
-    cfg.servers
+    let st = state.inner().clone();
+    let (servers, active_id) = {
+        let cfg = st.config.lock().unwrap();
+        (cfg.servers.clone(), cfg.active_server_id.clone())
+    };
+    // 非当前服以前从不补 ServerName，版本列表只能落到旧 name。
+    // 列表返回不等待网络，后台并行补齐并落盘；本次显示先用主机名兜底。
+    let missing: Vec<_> = servers
         .iter()
-        .map(|s| ServerDto {
-            id: s.id.clone(),
-            name: s.name.clone(),
-            server_name: s.server_name.clone(),
-            address: s.address.clone(),
-            username: s.username.clone(),
-            active: active_id.as_deref() == Some(s.id.as_str()),
-        })
+        .filter(|s| emby::clean_display_name(s.server_name.as_deref()).is_none())
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        std::thread::spawn(move || {
+            for server in missing {
+                // DS P2：前端多次 listServers 不重复打 /System/Info
+                static BACKFILLING: std::sync::OnceLock<
+                    std::sync::Mutex<std::collections::HashSet<String>>,
+                > = std::sync::OnceLock::new();
+                let set = BACKFILLING.get_or_init(Default::default);
+                if !set.lock().unwrap().insert(server.id.clone()) {
+                    continue;
+                }
+                let client = EmbyClient::from_server(&server, &st.device_id());
+                backfill_server_name_for(&st, &server.id, &client);
+                set.lock().unwrap().remove(&server.id);
+            }
+        });
+    }
+    servers
+        .iter()
+        .map(|s| server_dto(s, active_id.as_deref() == Some(s.id.as_str())))
         .collect()
 }
 
@@ -83,21 +137,9 @@ pub async fn add_server(
             st.device_id(),
         )
         .server_name();
-        let host = normalized
-            .split("://")
-            .nth(1)
-            .unwrap_or(&normalized)
-            .split('/')
-            .next()
-            .unwrap_or(&normalized)
-            .to_string();
-        // 命名优先级：用户填写 > ServerName > 用户名 @ 主机
-        let display_name = emby::resolve_display_name(
-            &name,
-            fetched_server_name.as_deref(),
-            &format!("{username} @ {host}"),
-        );
-
+        // 命名优先级：用户自定义 > ServerName > 主机名。
+        // 地址形态的 name 是旧前端误传，绝不算自定义名。
+        let requested_custom = emby::clean_display_name(Some(&name));
         let server_id = {
             let mut cfg = st.config.lock().unwrap();
             // 同地址+同用户已存在则更新 token/名称，不重复添加
@@ -106,40 +148,47 @@ pub async fn add_server(
                 .iter_mut()
                 .find(|s| s.address == normalized && s.username == username)
             {
-                existing.name = display_name.clone();
+                if requested_custom.is_some() {
+                    existing.custom_name = requested_custom.clone();
+                } else if existing.custom_name.is_none() {
+                    // 把旧 name 里的真备注迁移到 custom_name；URL 自动名丢弃
+                    existing.custom_name = server_custom_name(existing);
+                }
                 existing.token = token;
                 existing.user_id = user_id;
                 if fetched_server_name.is_some() {
                     existing.server_name = fetched_server_name.clone();
                 }
+                existing.name = server_display_name(existing);
                 existing.id.clone()
             } else {
                 let id = util::random_hex(8);
-                cfg.servers.push(StoredServer {
+                let mut server = StoredServer {
                     id: id.clone(),
-                    name: display_name.clone(),
+                    name: String::new(),
                     address: normalized.clone(),
                     username: username.clone(),
                     user_id,
                     token,
                     server_name: fetched_server_name.clone(),
-                });
+                    custom_name: requested_custom.clone(),
+                };
+                server.name = server_display_name(&server);
+                cfg.servers.push(server);
                 id
             }
         };
-        {
+        let dto = {
             let mut cfg = st.config.lock().unwrap();
             cfg.active_server_id = Some(server_id.clone());
-        }
+            cfg.servers
+                .iter()
+                .find(|s| s.id == server_id)
+                .map(|s| server_dto(s, true))
+                .ok_or_else(|| "服务器不存在".to_string())?
+        };
         st.save_config();
-        Ok(ServerDto {
-            id: server_id,
-            name: display_name,
-            server_name: fetched_server_name,
-            address: normalized,
-            username,
-            active: true,
-        })
+        Ok(dto)
     })
     .await
 }
@@ -174,6 +223,40 @@ pub fn set_active_server(state: State<'_, AppState>, id: String) -> Result<(), S
     Ok(())
 }
 
+/// 修改服务器显示名。空字符串 = 清除自定义名，回到 ServerName/主机名。
+#[tauri::command]
+pub fn rename_server(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<ServerDto, String> {
+    let trimmed = name.trim();
+    if trimmed.chars().count() > 64 {
+        return Err("显示名太长了，最多 64 个字".to_string());
+    }
+    if emby::is_url_like_name(trimmed) {
+        return Err("显示名不能填网址，填个好认的名字就行".to_string());
+    }
+    let dto = {
+        let mut cfg = state.config.lock().unwrap();
+        let active = cfg.active_server_id.as_deref() == Some(id.as_str());
+        let server = cfg
+            .servers
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "服务器不存在".to_string())?;
+        server.custom_name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        server.name = server_display_name(server);
+        server_dto(server, active)
+    };
+    state.save_config();
+    Ok(dto)
+}
+
 // ---------------------------------------------------------------------------
 // 浏览
 // ---------------------------------------------------------------------------
@@ -205,29 +288,33 @@ fn active_client(st: &AppState) -> Result<EmbyClient, String> {
     Ok(EmbyClient::from_server(&server, &st.device_id()))
 }
 
-fn backfill_server_name(st: &AppState, client: &EmbyClient) {
+fn backfill_server_name_for(st: &AppState, server_id: &str, client: &EmbyClient) -> Option<String> {
     let needs = {
         let cfg = st.config.lock().unwrap();
-        cfg.active_server()
-            .map(|s| s.server_name.is_none())
+        cfg.servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .map(|s| emby::clean_display_name(s.server_name.as_deref()).is_none())
             .unwrap_or(false)
     };
     if !needs {
-        return;
+        return None;
     }
-    let Some(server_name) = client.server_name() else {
-        return;
-    };
+    let server_name = emby::clean_display_name(client.server_name().as_deref())?;
     let mut changed = false;
     {
         let mut cfg = st.config.lock().unwrap();
-        if let Some(active_id) = cfg.active_server_id.clone() {
-            if let Some(srv) = cfg.servers.iter_mut().find(|s| s.id == active_id) {
-                if emby::is_auto_generated_name(&srv.name, &srv.username, &srv.address) {
-                    util::log(&format!("[server] 自动补名：{} -> {server_name}", srv.name));
-                    srv.name = server_name.clone();
+        if let Some(srv) = cfg.servers.iter_mut().find(|s| s.id == server_id) {
+            if emby::clean_display_name(srv.server_name.as_deref()).is_none() {
+                util::log(&format!(
+                    "[server] 自动补名：{} -> {server_name}",
+                    server_display_name(srv)
+                ));
+                srv.server_name = Some(server_name.clone());
+                if srv.custom_name.is_none() {
+                    srv.custom_name = server_custom_name(srv);
                 }
-                srv.server_name = Some(server_name);
+                srv.name = server_display_name(srv);
                 changed = true;
             }
         }
@@ -235,6 +322,28 @@ fn backfill_server_name(st: &AppState, client: &EmbyClient) {
     if changed {
         st.save_config();
     }
+    Some(server_name)
+}
+
+fn backfill_server_name(st: &AppState, client: &EmbyClient) {
+    if let Ok(server) = st.active_server() {
+        backfill_server_name_for(st, &server.id, client);
+    }
+}
+
+/// 查询某台非当前服前确保 ServerName 已补齐，并返回统一显示名。
+/// 只在缺失时多发一次 /System/Info，成功后落盘，后续零额外请求。
+fn ensure_server_display_name(
+    st: &AppState,
+    server: &mut StoredServer,
+    client: &EmbyClient,
+) -> String {
+    if emby::clean_display_name(server.server_name.as_deref()).is_none() {
+        if let Some(name) = backfill_server_name_for(st, &server.id, client) {
+            server.server_name = Some(name);
+        }
+    }
+    server_display_name(server)
 }
 
 #[tauri::command]
@@ -304,13 +413,15 @@ pub async fn get_home_all(state: State<'_, AppState>) -> Result<HomeDto, String>
         ordered.sort_by_key(|sv| if Some(&sv.id) == active_id.as_ref() { 0 } else { 1 });
         let (tx, rx) = std::sync::mpsc::channel();
         let total_servers = ordered.len();
-        for server in ordered {
+        for mut server in ordered {
             let device_id = device_id.clone();
             let is_active = Some(&server.id) == active_id.as_ref();
             let tx = tx.clone();
+            let st = st.clone();
             std::thread::spawn(move || {
-                let name = server.server_name.clone().unwrap_or_else(|| server.name.clone());
-                let mut home = EmbyClient::from_server(&server, &device_id).home();
+                let client = EmbyClient::from_server(&server, &device_id);
+                let name = ensure_server_display_name(&st, &mut server, &client);
+                let mut home = client.home();
                 for list in [&mut home.views, &mut home.resume, &mut home.latest,
                              &mut home.favorites, &mut home.upcoming] {
                     for it in list.iter_mut() {
@@ -450,15 +561,17 @@ pub async fn search_server(
     blocking(move || {
         let query = query.trim().to_string();
         if query.is_empty() { return Ok(Vec::new()); }
-        let server = {
+        let mut server = {
             let cfg = st.config.lock().unwrap();
             cfg.servers.iter().find(|sv| sv.id == server_id).cloned()
                 .ok_or_else(|| "服务器不存在".to_string())?
         };
-        let mut items = EmbyClient::from_server(&server, &st.device_id()).search(&query)?;
+        let client = EmbyClient::from_server(&server, &st.device_id());
+        let display = ensure_server_display_name(&st, &mut server, &client);
+        let mut items = client.search(&query)?;
         for it in &mut items {
             it.server_id = Some(server.id.clone());
-            it.server_name = Some(server.server_name.clone().unwrap_or_else(|| server.name.clone()));
+            it.server_name = Some(display.clone());
         }
         Ok(items)
     }).await
@@ -525,11 +638,13 @@ pub async fn get_resume_all(state: State<'_, AppState>) -> Result<Vec<ItemDto>, 
         let servers = { st.config.lock().unwrap().servers.clone() };
         let device_id = st.device_id();
         let mut handles = Vec::new();
-        for server in servers {
+        for mut server in servers {
             let device_id = device_id.clone();
+            let st = st.clone();
             handles.push(std::thread::spawn(move || {
-                let name = server.server_name.clone().unwrap_or_else(|| server.name.clone());
-                match EmbyClient::from_server(&server, &device_id).resume() {
+                let client = EmbyClient::from_server(&server, &device_id);
+                let name = ensure_server_display_name(&st, &mut server, &client);
+                match client.resume() {
                     Ok(mut items) => {
                         for it in &mut items {
                             it.server_id = Some(server.id.clone());
@@ -724,27 +839,16 @@ pub async fn get_other_versions(
         let (tx, rx) = std::sync::mpsc::channel();
         for server in &others {
             let tx = tx.clone();
-            let server = server.clone();
+            let mut server = server.clone();
             let identity = identity.clone();
             let device_id = device_id.clone();
+            let st = st.clone();
             std::thread::spawn(move || {
-                // DS P2：显示名优先级与全站一致（用户填写 > 自报 > 用户名@主机）
-                let host = server
-                    .address
-                    .split("://")
-                    .nth(1)
-                    .unwrap_or(&server.address)
-                    .split('/')
-                    .next()
-                    .unwrap_or(&server.address)
-                    .to_string();
-                let display = emby::resolve_display_name(
-                    &server.name,
-                    server.server_name.as_deref(),
-                    &format!("{} @ {}", server.username, host),
-                );
-                let r = EmbyClient::from_server(&server, &device_id)
-                    .other_versions(&server.id, &display, &identity);
+                // 显示名全站统一：自定义 > ServerName > 主机名。
+                // 非当前服缺 ServerName 时先补齐再查版本，旧 URL name 不再冒充备注。
+                let client = EmbyClient::from_server(&server, &device_id);
+                let display = ensure_server_display_name(&st, &mut server, &client);
+                let r = client.other_versions(&server.id, &display, &identity);
                 // DS P2：回传 server.id 去重，重名服不互相吞降级标注
                 let _ = tx.send((server.id.clone(), display, r));
             });
@@ -781,20 +885,15 @@ pub async fn get_other_versions(
         }
         for server in &others {
             if !answered.contains(&server.id) {
-                let host = server
-                    .address
-                    .split("://")
-                    .nth(1)
-                    .unwrap_or(&server.address)
-                    .split('/')
-                    .next()
-                    .unwrap_or(&server.address)
-                    .to_string();
-                let display = emby::resolve_display_name(
-                    &server.name,
-                    server.server_name.as_deref(),
-                    &format!("{} @ {}", server.username, host),
-                );
+                // 超时服可能已在线程里补到 ServerName，优先读最新配置
+                let latest = {
+                    let cfg = st.config.lock().unwrap();
+                    cfg.servers.iter().find(|s| s.id == server.id).cloned()
+                };
+                let display = latest
+                    .as_ref()
+                    .map(server_display_name)
+                    .unwrap_or_else(|| server_display_name(server));
                 util::log(&format!("[versions] {display} 超过总截止，已跳过"));
                 failed.push(FailedServerDto {
                     server_name: display,

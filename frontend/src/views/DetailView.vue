@@ -5,12 +5,11 @@ import { store, navigate, goBack, toast, activeServer, serverDisplayName } from 
 import { applyAccentFromImage } from '../utils/color.js'
 import {
   fmtRuntime, fmtClock, ticksToSec, episodeShort, epTitle,
-  sourceBadges, ANIME4K_OPTIONS, fmtPremiere, cleanOverview, placeholderHue,
+  sourceBadges, fmtPremiere, cleanOverview, placeholderHue, displayFileName,
   resolutionLabel, codecLabel, fmtBitrate, fmtBytes, remainingLabel,
 } from '../utils/format.js'
 import Badges from '../components/Badges.vue'
 import TrackSelect from '../components/TrackSelect.vue'
-import Anime4kPicker from '../components/Anime4kPicker.vue'
 import FallbackImg from '../components/FallbackImg.vue'
 import EmptyState from '../components/EmptyState.vue'
 
@@ -27,6 +26,7 @@ const seasons = ref([])
 const seasonId = ref(null)
 const episodes = ref([])
 const episodesLoading = ref(false)
+const episodesError = ref('')
 const favBusy = ref(false)
 const overviewOpen = ref(false)
 const chapterImgFailed = ref(new Set()) // 章节图加载失败 -> 渐变占位，不裂图
@@ -36,14 +36,13 @@ const logoFailed = ref(false)
 const castImgFailed = ref(new Set())
 
 // 资源卡：电影/单集用 detail 自身；剧集用 mainTarget 那一集的详情
-// （懒加载，不阻塞首屏）。预选轨道/Anime4K 从这里带入播放页。
+// （懒加载，不阻塞首屏）。预选轨道从这里带入播放页；Anime4K 只用设置默认，播放中在菜单切换。
 const resourceItem = ref(null) // 含 media_sources 的条目
 const resourceLoading = ref(false)
 const mediaSourceId = ref(null)
 const preAudio = ref(null)
 const preSubtitle = ref(null)
 const preSecondary = ref(-1)
-const preAnime4k = ref('auto')
 let resourceForId = null
 
 const isSeries = computed(() => detail.value?.type === 'Series')
@@ -87,7 +86,7 @@ const ratingCards = computed(() => {
   if (d.runtime_min) {
     cards.push({
       label: '时长', text: fmtRuntime(d.runtime_min),
-      sub: remainingLabel(d) || (isSeries.value && d.child_count != null ? `全 ${d.child_count} 集` : ''),
+      sub: remainingLabel(d) || (isSeries.value && d.episode_count != null ? `全 ${d.episode_count} 集` : ''),
     })
   }
   const src = selectedSource.value
@@ -116,15 +115,35 @@ function animateRatings() { /* 保留调用点，无动画 */ }
 
 let episodesGeneration = 0
 const episodeSeriesId = ref(null) // 剧集=自身；单集=series_id（有才加载选集）
+const isRetryableEpisodeError = (e) =>
+  /超时|timed out|timeout|无法连接|网络|连接.*失败|服务器繁忙|502|503|504/i.test(e?.message || '')
+async function fetchEpisodesWithRetry(seriesId, season, gen) {
+  let lastError = null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await api.getEpisodes(seriesId, season)
+    } catch (e) {
+      lastError = e
+      if (!isRetryableEpisodeError(e) || attempt === 2 || gen !== episodesGeneration) throw e
+      await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 800 : 1600))
+      if (gen !== episodesGeneration) throw e
+    }
+  }
+  throw lastError
+}
 async function loadEpisodes() {
   const gen = ++episodesGeneration
-  if (!seasonId.value || !episodeSeriesId.value) { episodes.value = []; return }
+  if (!seasonId.value || !episodeSeriesId.value) { episodes.value = []; episodesError.value = ''; return }
   episodesLoading.value = true
+  episodesError.value = ''
   try {
-    const eps = await api.getEpisodes(episodeSeriesId.value, seasonId.value)
+    const eps = await fetchEpisodesWithRetry(episodeSeriesId.value, seasonId.value, gen)
     if (gen === episodesGeneration) episodes.value = eps
   } catch (e) {
-    if (gen === episodesGeneration) toast(e.message, 'error')
+    if (gen === episodesGeneration) {
+      episodesError.value = e.message || '集列表加载失败'
+      toast(episodesError.value, 'error')
+    }
   } finally {
     if (gen === episodesGeneration) episodesLoading.value = false
   }
@@ -172,7 +191,6 @@ function saveDetailCache() {
     detail: detail.value, seasons: seasons.value, seasonId: seasonId.value,
     episodes: episodes.value, episodeSeriesId: episodeSeriesId.value,
     resourceItem: resourceItem.value, mediaSourceId: mediaSourceId.value,
-    preAnime4k: preAnime4k.value,
     scroll: document.querySelector('.main')?.scrollTop || 0,
     at: Date.now(),
   }
@@ -210,7 +228,6 @@ async function load() {
     resourceItem.value = cached.resourceItem || null
     mediaSourceId.value = cached.mediaSourceId ?? null
     resourceForId = cached.resourceItem?.id || null
-    preAnime4k.value = cached.preAnime4k || 'auto'
     suppressSeasonWatch = true
     seasonId.value = cached.seasonId ?? null
     loading.value = false
@@ -230,7 +247,6 @@ async function load() {
   resourceItem.value = null
   resourceForId = null
   overviewOpen.value = false
-  preAnime4k.value = 'auto'
   try {
     const d = await api.getDetail(itemId)
     if (gen !== loadGeneration || itemId !== props.itemId) return
@@ -269,7 +285,7 @@ async function refreshDetail(gen, itemId) {
     if (gen !== loadGeneration || itemId !== props.itemId) return
     detail.value = fresh
     if (seasonId.value && episodeSeriesId.value) {
-      const eps = await api.getEpisodes(episodeSeriesId.value, seasonId.value)
+      const eps = await fetchEpisodesWithRetry(episodeSeriesId.value, seasonId.value, episodesGeneration)
       if (gen === loadGeneration && itemId === props.itemId) episodes.value = eps
     }
     saveDetailCache()
@@ -330,7 +346,7 @@ function playItem(item, { fromStart = false, startTicks = null } = {}) {
     item,
     mediaSourceId: isResourceTarget ? mediaSourceId.value : null,
     startTicks: startTicks ?? (fromStart ? 0 : (item.resume_ticks || 0)),
-    anime4k: preAnime4k.value,
+    anime4k: 'auto',
     playlist,
     playlistIndex,
     // 预选轨道只对资源卡对应的那一集/电影有意义，其余用播放页默认
@@ -341,17 +357,20 @@ function playItem(item, { fromStart = false, startTicks = null } = {}) {
 }
 
 const chapters = computed(() => detail.value?.chapters || resourceItem.value?.chapters || [])
+function onChapterImgLoad(i, event) {
+  const img = event?.target
+  // 个别服务器无图时回 1x1/空占位图：不当真图，降级紧凑胶囊
+  if (img && (img.naturalWidth <= 2 || img.naturalHeight <= 2)) {
+    chapterImgFailed.value = new Set(chapterImgFailed.value).add(i)
+  }
+}
 function playChapter(ch) {
   const target = mainTarget.value
   if (!target) return
   playItem(target, { startTicks: Math.round((ch.start_sec || 0) * 10_000_000) })
 }
 
-const resourceBadges = computed(() =>
-  sourceBadges(selectedSource.value, {
-    anime4k: preAnime4k.value !== 'off' && preAnime4k.value !== 'auto'
-      ? ANIME4K_OPTIONS.find((a) => a.v === preAnime4k.value)?.label : '',
-  }))
+const resourceBadges = computed(() => sourceBadges(selectedSource.value))
 
 // ---- 其他服务器版本（0.6.10）：异步查全服同资源，不阻塞详情首屏 ----
 const otherVersions = ref([])
@@ -363,6 +382,7 @@ const versionIdentity = computed(() => {
   const d = detail.value
   if (!d || !['Movie', 'Series', 'Episode'].includes(d.type)) return null
   const target = mainTarget.value
+  if (d.type === 'Series' && episodesLoading.value && !target) return null
   return {
     name: d.type === 'Episode' ? (d.series_name || d.name) : d.name,
     seriesName: d.series_name || null,
@@ -377,7 +397,8 @@ const versionIdentity = computed(() => {
 async function loadOtherVersions() {
   const identity = versionIdentity.value
   const gen = ++otherGeneration
-  if (!identity || (store.servers?.length || 0) < 2) {
+  if (!identity) return // 集列表加载中 identity 暂空：保留旧列表不闪烁
+  if ((store.servers?.length || 0) < 2) {
     otherVersions.value = []
     otherFailed.value = []
     otherLoading.value = false
@@ -485,7 +506,7 @@ async function switchVersion(v) {
         <!-- 底部信息带：海报 / 标题评分简介操作 / 资源面板 -->
         <div class="detail-band">
           <div class="detail-poster" data-shared-target>
-            <FallbackImg v-if="(detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.poster_url, detail.backdrop_url]" :alt="detail.name" @fail="posterFailed = true" />
+            <FallbackImg v-if="(detail.head_poster_url || detail.poster_url || detail.backdrop_url) && !posterFailed" :srcs="[detail.head_poster_url, detail.poster_url, detail.backdrop_url]" :alt="detail.name" @fail="posterFailed = true" />
             <div
               v-else class="poster-empty"
               :style="{ '--ph-hue': placeholderHue(detail.name) }"
@@ -529,7 +550,7 @@ async function switchVersion(v) {
               <span v-if="detail.year">{{ detail.year }}</span>
               <span v-if="detail.premiere_date && !detail.year">{{ fmtPremiere(detail.premiere_date) }}</span>
               <span v-if="detail.runtime_min">{{ fmtRuntime(detail.runtime_min) }}</span>
-              <span v-if="detail.child_count != null && isSeries">全 {{ detail.child_count }} 集</span>
+              <span v-if="detail.episode_count != null && isSeries">全 {{ detail.episode_count }} 集</span>
               <span v-if="detail.played" class="chip accent-chip">✓ 已看</span>
               <span v-for="g in detail.genres || []" :key="g" class="chip">{{ g }}</span>
             </div>
@@ -577,16 +598,10 @@ async function switchVersion(v) {
             </template>
             <template v-else-if="selectedSource">
               <div
-                v-if="selectedSource.file_name" class="file-name"
-                :title="selectedSource.file_name"
-              >{{ selectedSource.file_name }}</div>
+                v-if="displayFileName(selectedSource.file_name)" class="file-name"
+                :title="displayFileName(selectedSource.file_name)"
+              >{{ displayFileName(selectedSource.file_name) }}</div>
               <Badges :badges="resourceBadges" />
-
-              <div v-if="resourceItem.media_sources?.length > 1" class="pre-group">
-                <div class="pre-label">版本</div>
-                <Anime4kPicker v-model="preAnime4k" show-auto />
-                <p class="pre-hint">自动 = 按设置档位，动漫开启、真人关闭；播放中可随时切换。</p>
-              </div>
             </template>
             <p v-else class="resource-empty">
               暂无资源信息（服务器未返回媒体源），仍可直接播放，轨道在播放页选择。
@@ -662,6 +677,9 @@ async function switchVersion(v) {
               <div class="skel-line" style="width:70%;margin:12px" />
             </div>
           </div>
+          <EmptyState v-else-if="episodesError" title="集列表加载失败" :desc="episodesError">
+            <button class="btn small" @click="loadEpisodes">重试</button>
+          </EmptyState>
           <EmptyState v-else-if="!episodes.length" title="暂无剧集" desc="这一季还没有入库的集数。" />
           <div v-else class="ep-row">
             <article
@@ -710,15 +728,17 @@ async function switchVersion(v) {
         <section v-if="chapters.length" class="row-section reveal">
           <div class="row-head"><h2>章节</h2><span class="row-sub">点击从该章节播放</span></div>
           <div class="chapter-row">
-            <button v-for="(ch, i) in chapters" :key="i" class="chapter-chip" :title="ch.name || `章节 ${i + 1}`" @click="playChapter(ch)">
-              <img decoding="async"
-                v-if="ch.image_url && !chapterImgFailed.has(i)" :src="ch.image_url" alt="" loading="lazy"
-                @error="chapterImgFailed = new Set(chapterImgFailed).add(i)"
+            <button
+              v-for="(ch, i) in chapters" :key="i"
+              class="chapter-chip" :class="{ compact: !ch.image_url || chapterImgFailed.has(i) }"
+              :title="ch.name || `章节 ${i + 1}`" @click="playChapter(ch)"
+            >
+              <FallbackImg
+                v-if="ch.image_url && !chapterImgFailed.has(i)"
+                :srcs="[ch.image_url]" alt=""
+                @fail="chapterImgFailed = new Set(chapterImgFailed).add(i)"
+                @load="onChapterImgLoad(i, $event)"
               />
-              <span
-                v-else class="chapter-ph"
-                :style="{ '--ph-hue': placeholderHue(detail?.name || '') }"
-              ><span>{{ fmtClock(ch.start_sec || 0) }}</span></span>
               <span class="ch-info">
                 <b>{{ ch.name || `章节 ${i + 1}` }}</b>
                 <small>{{ fmtClock(ch.start_sec || 0) }}</small>

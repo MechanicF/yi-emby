@@ -33,6 +33,6 @@ function onError() {
 <template>
   <img
     v-if="src" decoding="async" :src="src" :alt="alt" loading="lazy"
-    @error="onError" @load="emit('load')"
+    @error="onError" @load="emit('load', $event)"
   />
 </template>

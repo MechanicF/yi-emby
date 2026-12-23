@@ -9,6 +9,8 @@ const form = ref({ name: '', address: '', username: '', password: '' })
 const adding = ref(false)
 const busyId = ref(null)
 const confirmRemoveId = ref(null)
+const renamingId = ref(null)
+const renameText = ref('')
 const isWelcome = computed(() => store.serversLoaded && store.servers.length === 0)
 
 async function refresh() {
@@ -29,7 +31,8 @@ async function add() {
   adding.value = true
   try {
     const srv = await api.addServer({
-      name: name.trim() || address.trim(),
+      // 留空必须传空：后端据此用 ServerName，地址绝不能冒充自定义名
+      name: name.trim(),
       address: addr,
       username: username.trim(),
       password,
@@ -92,6 +95,24 @@ async function remove(srv) {
   }
 }
 
+function startRename(srv) {
+  renamingId.value = srv.id
+  renameText.value = srv.custom_name || ''
+}
+async function saveRename(srv) {
+  busyId.value = srv.id
+  try {
+    const updated = await api.renameServer(srv.id, renameText.value.trim())
+    store.servers = store.servers.map((s) => (s.id === srv.id ? { ...s, ...updated } : s))
+    renamingId.value = null
+    toast(`显示名已改为「${serverDisplayName(updated)}」`)
+  } catch (e) {
+    toast(e.message, 'error')
+  } finally {
+    busyId.value = null
+  }
+}
+
 onMounted(async () => {
   resetAccent()
   if (!store.serversLoaded) {
@@ -137,9 +158,19 @@ onMounted(async () => {
               <div class="nm" :title="serverDisplayName(srv)">{{ serverDisplayName(srv) }}<span v-if="srv.active" class="tag">使用中</span></div>
               <div class="ad" :title="`${srv.username} · ${srv.address}`">
                 {{ srv.username }} · {{ srv.address }}
-                <template v-if="srv.name && srv.server_name && srv.name !== srv.server_name"> · 备注名 {{ srv.name }}</template>
+                <template v-if="srv.server_name && srv.server_name !== serverDisplayName(srv)"> · 服务器名 {{ srv.server_name }}</template>
               </div>
             </div>
+            <template v-if="renamingId === srv.id">
+              <input
+                v-model="renameText" class="rename-input" maxlength="64"
+                placeholder="留空用服务器名" aria-label="服务器显示名"
+                @keydown.enter.prevent="saveRename(srv)" @keydown.esc="renamingId = null"
+              />
+              <button class="btn small capsule" :disabled="busyId === srv.id" @click="saveRename(srv)">保存</button>
+              <button class="btn small capsule" :disabled="busyId === srv.id" @click="renamingId = null">取消</button>
+            </template>
+            <button v-else class="btn small capsule" :disabled="busyId === srv.id" @click="startRename(srv)">改名</button>
             <button v-if="!srv.active" class="btn small capsule" :disabled="busyId === srv.id" @click="activate(srv)">切换</button>
             <button
               class="btn small capsule danger" :disabled="busyId === srv.id"

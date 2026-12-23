@@ -53,7 +53,7 @@ export function displaySubtitle(item) {
     return [ep, item.name].filter(Boolean).join(' · ')
   }
   const parts = [item.year, item.genres?.[0]]
-  if (item.child_count != null && item.type === 'Series') parts.push(`全 ${item.child_count} 集`)
+  if (item.episode_count != null && item.type === 'Series') parts.push(`全 ${item.episode_count} 集`)
   else if (item.child_count != null && item.type === 'CollectionFolder') parts.push(`${item.child_count} 部`)
   return parts.filter(Boolean).join(' · ')
 }
@@ -96,6 +96,21 @@ const CODEC_LABELS = {
 export const codecLabel = (c) => (c ? CODEC_LABELS[String(c).toLowerCase()] || String(c).toUpperCase() : '')
 
 // MediaSource -> badge list [{label, kind}] kind: res|hdr|codec|plain|accent|gold
+// 哈希/随机串文件名没有信息量，详情页不显示；正常片名、发布名保留。
+export function isHashFileName(name) {
+  const base = String(name || '').trim().split(/[\\/]/).pop() || ''
+  const stem = base.replace(/\.[a-z0-9]{2,5}$/i, '')
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stem)) return true
+  if (/^[0-9a-f]{16,}$/i.test(stem)) return true
+  // 无分隔符的长字母数字混合串（如 9mnkqg5kmn2r）按随机名处理；
+  // 带点/空格/中文/连字符的正常发布名不误杀。
+  if (stem.length < 12 || !/^[a-z0-9]+$/i.test(stem)) return false
+  const digitGroups = (stem.match(/\d+/g) || []).length
+  const digitCount = (stem.match(/\d/g) || []).length
+  return digitGroups >= 3 || (digitGroups >= 2 && digitCount >= 3 && !/[A-Z]/.test(stem))
+}
+export const displayFileName = (name) => (name && !isHashFileName(name) ? name : '')
+
 export function sourceBadges(s, { anime4k = '' } = {}) {
   if (!s) return []
   const out = []

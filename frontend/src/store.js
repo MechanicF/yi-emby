@@ -32,7 +32,11 @@ export const store = reactive({
 // id 固定为 kind+文案，重复调用更新同一条并重置计时。
 import { toast as sonnerToast } from 'vue-sonner'
 const toastCounts = new Map()
+const cleanToastMessage = (message) => String(message || '')
+  .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+  .replace(/^(?:\[?IPC\]?|invoke)\s*[:：-]\s*/i, '')
 export function toast(message, kind = 'info') {
+  message = cleanToastMessage(message)
   const id = `${kind}:${message}`
   const count = (toastCounts.get(id) || 0) + 1
   toastCounts.set(id, count)
@@ -67,7 +71,27 @@ export function goBack(fallback = 'home') {
 }
 
 export const activeServer = () => store.servers.find((s) => s.active) || null
-export const serverDisplayName = (s) => (s ? s.server_name || s.name || 'Emby 服务器' : '')
+const isUrlLikeName = (v) => /^(https?:\/\/|www\.)/i.test(String(v || '').trim()) || String(v || '').includes('://')
+const cleanServerName = (v) => {
+  const name = String(v || '').trim()
+  return name && !isUrlLikeName(name) ? name : ''
+}
+export const serverHostname = (address) => {
+  try { return new URL(address).hostname } catch {
+    return String(address || '').replace(/^[^/]+:\/\//, '').split(/[/:?#]/)[0].split('@').pop() || ''
+  }
+}
+// 全站统一：自定义名 > Emby ServerName > 纯主机名，永不显示完整 URL。
+// display_name 是后端解析结果；其余分支兼容旧 DTO/mock 与存量 URL name。
+export const serverDisplayName = (s) => {
+  if (!s) return ''
+  return cleanServerName(s.display_name)
+    || cleanServerName(s.custom_name)
+    || cleanServerName(s.server_name)
+    || cleanServerName(s.name)
+    || serverHostname(s.address)
+    || 'Emby 服务器'
+}
 
 // Capture the clicked poster's geometry for the detail-page FLIP.
 // Called by PosterCard / hero / episode cards before navigating.

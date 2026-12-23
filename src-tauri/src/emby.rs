@@ -147,7 +147,12 @@ pub fn join_server_url(base: &str, rel: &str) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerDto {
     pub id: String,
+    /// 兼容旧前端的显示名（已按自定义 > ServerName > 主机名解析，永不为 URL）
     pub name: String,
+    /// 用户自定义显示名；None 表示未设置
+    pub custom_name: Option<String>,
+    /// 全站统一显示名（自定义 > ServerName > 主机名）
+    pub display_name: String,
     /// Emby 服务器自报的名字（/System/Info 的 ServerName），取不到为 None
     pub server_name: Option<String>,
     pub address: String,
@@ -182,6 +187,9 @@ pub struct ItemDto {
     pub played: bool,
     /// ChildCount：库内条目数 / 剧集季数 / 季集数（服务器不给时 None）
     pub child_count: Option<i64>,
+    /// 剧集总集数：只认 EpisodeCount，或 RecursiveItemCount-SeasonCount；
+    /// 只有 ChildCount（季数）时为 None，前端不显示，杜绝假「全 1 集」
+    pub episode_count: Option<i64>,
     /// CriticRating（烂番茄等影评人评分，0-100）
     pub critic_rating: Option<f64>,
     /// OfficialRating（如 "PG-13" / "TV-MA"）
@@ -289,6 +297,8 @@ pub struct TrickplayDto {
 pub struct DetailDto {
     #[serde(flatten)]
     pub item: ItemDto,
+    /// 详情头图：单集优先剧集海报，不用分集剧照；无海报才退剧照/背景
+    pub head_poster_url: Option<String>,
     pub cast: Vec<CastDto>,
     pub media_sources: Vec<MediaSourceDto>,
     pub chapters: Vec<ChapterDto>,
@@ -492,6 +502,18 @@ impl EmbyClient {
             is_favorite: b(&user_data, "IsFavorite"),
             played: b(&user_data, "Played"),
             child_count: i(v, "ChildCount"),
+            episode_count: if s(v, "Type").as_deref() == Some("Series") {
+                i(v, "EpisodeCount").filter(|n| *n > 0).or_else(|| {
+                    match (i(v, "RecursiveItemCount"), i(v, "SeasonCount")) {
+                        (Some(total), Some(seasons)) if total > seasons && seasons >= 0 => {
+                            Some(total - seasons)
+                        }
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            },
             critic_rating: f(v, "CriticRating"),
             official_rating: s(v, "OfficialRating"),
             collection_type: s(v, "CollectionType"),
@@ -510,21 +532,23 @@ impl EmbyClient {
             .iter()
             .enumerate()
             .map(|(idx, ch)| {
-                // 章节图必须带 tag（与海报 image_url 一致）：emos 等服
-                // 无 tag 回空图，0.5.1 真机章节封面全裂即此因。
-                let image_url = if let (Some(tag), false) =
-                    (s(ch, "ImageTag"), item_id.is_empty())
-                {
+                // 接口有图必显：有 ImageTag 带 tag；没 tag 也给章节图端点，
+                // 个别服务器不回 tag 但端点有图。真无图时图片代理/前端
+                // 加载失败后降级紧凑胶囊，不裂图、不占大块。
+                let image_url = if item_id.is_empty() {
+                    None
+                } else {
+                    let tag_part = s(ch, "ImageTag")
+                        .map(|tag| format!("&tag={}", url_encode(&tag)))
+                        .unwrap_or_default();
                     Some(crate::imgproxy::rewrite(&format!(
-                        "{}/Items/{}/Images/Chapter/{}?maxWidth=480&quality=85&tag={}&api_key={}",
+                        "{}/Items/{}/Images/Chapter/{}?maxWidth=480&quality=85{}&api_key={}",
                         self.base,
                         url_encode(&item_id),
                         idx,
-                        url_encode(&tag),
+                        tag_part,
                         self.token
                     )))
-                } else {
-                    None
                 };
                 ChapterDto {
                     name: s(ch, "Name"),
@@ -588,6 +612,20 @@ impl EmbyClient {
 
     pub fn map_detail(&self, v: &Value) -> DetailDto {
         let item = self.map_item(v, None);
+        let head_poster_url = if item.item_type == "Episode" {
+            match s(v, "SeriesId") {
+                // 无 tag 也先试剧集海报端点，失败由前端 FallbackImg 退剧照
+                Some(series_id) => Some(self.image_url(
+                    &series_id,
+                    "Primary",
+                    720,
+                    s(v, "SeriesPrimaryImageTag").as_deref(),
+                )),
+                None => item.poster_url.clone().or_else(|| item.backdrop_url.clone()),
+            }
+        } else {
+            item.poster_url.clone().or_else(|| item.backdrop_url.clone())
+        };
         let cast = arr(v, "People")
             .iter()
             .filter(|p| matches!(s(p, "Type").as_deref(), Some("Actor") | Some("Director") | None))
@@ -614,6 +652,7 @@ impl EmbyClient {
             .collect();
         DetailDto {
             item,
+            head_poster_url,
             cast,
             media_sources,
             chapters: self.map_chapters(v),
@@ -681,6 +720,35 @@ fn parse_trickplay_tiles(v: &Value) -> Option<TrickplayDto> {
 
 /// 取路径/URL 的文件名部分（/ 与 \ 都认，去 query/fragment）。
 /// 只回文件名，完整服务器路径绝不外泄到前端。
+/// 哈希/随机串文件名没有信息量，详情页不显示。
+pub fn is_hash_file_name(name: &str) -> bool {
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name).trim();
+    let uuid = stem.len() == 36 && stem.chars().enumerate().all(|(i, c)| {
+        if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() }
+    });
+    if uuid { return true; }
+    if stem.len() >= 16 && stem.chars().all(|c| c.is_ascii_hexdigit()) { return true; }
+    if stem.len() < 12 || !stem.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // 随机串数字散布多组；SpiderMan2002 这类标题+年份只有一组数字，不误杀
+    let digit_groups = stem
+        .chars()
+        .fold((0usize, false), |(groups, in_digit), c| {
+            if c.is_ascii_digit() {
+                (groups + usize::from(!in_digit), true)
+            } else {
+                (groups, false)
+            }
+        })
+        .0;
+    let digit_count = stem.chars().filter(|c| c.is_ascii_digit()).count();
+    digit_groups >= 3
+        || (digit_groups >= 2
+            && digit_count >= 3
+            && !stem.chars().any(|c| c.is_ascii_uppercase()))
+}
+
 pub fn file_name_of(path_or_name: &str) -> Option<String> {
     let trimmed = path_or_name.trim();
     if trimmed.is_empty() {
@@ -693,7 +761,7 @@ pub fn file_name_of(path_or_name: &str) -> Option<String> {
         .next()
         .unwrap_or("")
         .trim();
-    if base.is_empty() {
+    if base.is_empty() || is_hash_file_name(base) {
         None
     } else {
         Some(base.to_string())
@@ -759,9 +827,11 @@ pub fn map_media_source(ms: &Value) -> MediaSourceDto {
         audio_tracks,
         subtitle_tracks,
         // Path 优先、Name 兜底，都只取文件名（不暴露服务器目录结构）
-        file_name: s(ms, "Path")
-            .and_then(|p| file_name_of(&p))
-            .or_else(|| s(ms, "Name").and_then(|n| file_name_of(&n))),
+        // Path 是哈希名时不回退 Name（多为片名重复显示）；无 Path 才用 Name
+        file_name: match s(ms, "Path") {
+            Some(path) => file_name_of(&path),
+            None => s(ms, "Name").and_then(|n| file_name_of(&n)),
+        },
         size_bytes: i(ms, "Size").filter(|n| *n > 0),
         bitrate: i(ms, "Bitrate")
             .or_else(|| i(ms, "BitRate"))
@@ -857,33 +927,122 @@ pub fn episode_matches_identity(id: &VersionIdentity, cand: &ItemDto) -> bool {
 // 服务器命名
 // ---------------------------------------------------------------------------
 
-/// 显示名优先级：用户填写 > 服务器自报 ServerName > 回退名（用户名 @ 主机）。
+/// 从服务器地址提取纯主机名：去掉协议、账号、端口、路径。
+/// 显示名兜底只允许到这一级，永不把完整 URL 塞进界面。
+pub fn hostname_of(address: &str) -> String {
+    let mut rest = address.trim();
+    if let Some((_, after)) = rest.split_once("://") {
+        rest = after;
+    }
+    rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if let Some((_, after)) = rest.rsplit_once('@') {
+        rest = after;
+    }
+    if let Some(stripped) = rest.strip_prefix('[') {
+        if let Some((host, _)) = stripped.split_once(']') {
+            return host.to_string();
+        }
+    }
+    rest.split(':').next().unwrap_or(rest).trim().to_string()
+}
+
+/// 判断一段文字是不是网址/地址形态。旧版本添加服务器时名称留空，
+/// 前端曾把地址当 name 传给后端，存量配置里因此有 URL 冒充备注名。
+pub fn is_url_like_name(value: &str) -> bool {
+    let v = value.trim();
+    let lower = v.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || v.contains("://")
+}
+
+/// 清洗候选显示名：空白和网址形态都不算名字。
+pub fn clean_display_name(value: Option<&str>) -> Option<String> {
+    let v = value?.trim();
+    if v.is_empty() || is_url_like_name(v) {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// 显示名优先级：用户自定义 > 服务器自报 ServerName > 主机名。
+/// fallback 即使误传 URL/用户名@主机，也在这里收敛成纯主机名。
 pub fn resolve_display_name(
     user_input: &str,
     server_name: Option<&str>,
     fallback: &str,
 ) -> String {
-    let user = user_input.trim();
-    if !user.is_empty() {
-        return user.to_string();
+    if let Some(name) = clean_display_name(Some(user_input)) {
+        return name;
     }
-    if let Some(name) = server_name.map(|n| n.trim()).filter(|n| !n.is_empty()) {
-        return name.to_string();
+    if let Some(name) = clean_display_name(server_name) {
+        return name;
     }
-    fallback.to_string()
+    let host = hostname_of(fallback);
+    if host.is_empty() {
+        "Emby 服务器".to_string()
+    } else {
+        host
+    }
 }
 
-/// 旧服务器自动补名判断：当前名字是自动生成的（用户名 @ 主机 / 地址 / 主机名）
-/// 才允许被 ServerName 覆盖；用户手动改过的名字不动。
+/// 旧服务器自动生成名判断：URL、地址、主机、主机:端口、用户名 @ 主机
+/// 都不是用户备注名，允许被 ServerName 覆盖；真备注名不动。
 pub fn is_auto_generated_name(name: &str, username: &str, address: &str) -> bool {
-    let host = address
+    let name = name.trim();
+    if name.is_empty() || is_url_like_name(name) {
+        return true;
+    }
+    let host = hostname_of(address);
+    let authority = address
         .split("://")
         .nth(1)
         .unwrap_or(address)
         .split('/')
         .next()
         .unwrap_or(address);
-    name == format!("{username} @ {host}") || name == address || name == host
+    name == address
+        || name == address.trim_end_matches('/')
+        || name == authority
+        || name == host
+        || name == format!("{username} @ {host}")
+        || name == format!("{username} @ {authority}")
+}
+
+/// 从存量字段识别真自定义名。新字段优先；旧 name 只有在不是自动名、
+/// 不是 ServerName 本身时才算用户备注。
+pub fn legacy_custom_name(
+    custom_name: Option<&str>,
+    legacy_name: &str,
+    server_name: Option<&str>,
+    username: &str,
+    address: &str,
+) -> Option<String> {
+    if let Some(name) = clean_display_name(custom_name) {
+        return Some(name);
+    }
+    let legacy = clean_display_name(Some(legacy_name))?;
+    if is_auto_generated_name(&legacy, username, address) {
+        return None;
+    }
+    if clean_display_name(server_name).as_deref() == Some(legacy.as_str()) {
+        return None;
+    }
+    Some(legacy)
+}
+
+/// 已存服务器的全站统一显示名。
+pub fn stored_server_display_name(
+    custom_name: Option<&str>,
+    legacy_name: &str,
+    server_name: Option<&str>,
+    username: &str,
+    address: &str,
+) -> String {
+    let custom = legacy_custom_name(custom_name, legacy_name, server_name, username, address);
+    resolve_display_name(custom.as_deref().unwrap_or(""), server_name, address)
 }
 
 // ---------------------------------------------------------------------------
@@ -2683,7 +2842,7 @@ mod tests {
             rating: None, runtime_min: None, progress_pct: None, resume_ticks: 0,
             series_name: None, season_number: None, episode_number: None,
             tmdb_id: tmdb, genres: vec![], is_anime: false, is_favorite: false,
-            played: false, child_count: None, critic_rating: None,
+            played: false, child_count: None, episode_count: None, critic_rating: None,
             official_rating: None, collection_type: None, premiere_date: None,
             last_played_date: None, server_id: None, server_name: None,
         };
@@ -2830,21 +2989,33 @@ mod tests {
 
     #[test]
     fn display_name_priority() {
-        // 用户填写最优先
-        assert_eq!(resolve_display_name("家里 NAS", Some("EMOS"), "simon @ host"), "家里 NAS");
+        // 用户自定义最优先
+        assert_eq!(resolve_display_name("家里 NAS", Some("EMOS"), "https://video.example.com:8443/emby"), "家里 NAS");
         // 没填用服务器自报名
-        assert_eq!(resolve_display_name("", Some("EMOS"), "simon @ host"), "EMOS");
-        assert_eq!(resolve_display_name("  ", Some(" EMOS "), "simon @ host"), "EMOS");
-        // 取不到服务器名回退
-        assert_eq!(resolve_display_name("", None, "simon @ host"), "simon @ host");
-        assert_eq!(resolve_display_name("", Some(""), "simon @ host"), "simon @ host");
+        assert_eq!(resolve_display_name("", Some("EMOS"), "https://video.example.com/emby"), "EMOS");
+        assert_eq!(resolve_display_name("  ", Some(" EMOS "), "https://video.example.com/emby"), "EMOS");
+        // 旧 bug：地址被当用户填写名时不能压过 ServerName
+        assert_eq!(
+            resolve_display_name("https://emby.example.com:8443/emby", Some("Bangumi"), "https://emby.example.com:8443/emby"),
+            "Bangumi"
+        );
+        // ServerName 也取不到时只显示主机名，不带协议/端口/路径
+        assert_eq!(
+            resolve_display_name("https://emby.example.com:8443/emby", None, "https://emby.example.com:8443/emby"),
+            "emby.example.com"
+        );
+        assert_eq!(hostname_of("http://user:pass@192.168.1.10:8096/emby"), "192.168.1.10");
+        assert_eq!(hostname_of("http://[::1]:8096/emby"), "::1");
     }
 
     #[test]
     fn auto_generated_name_detection() {
-        let addr = "https://video.example.com/emby";
+        let addr = "https://video.example.com:8443/emby";
         assert!(is_auto_generated_name("simon @ video.example.com", "simon", addr));
+        assert!(is_auto_generated_name("simon @ video.example.com:8443", "simon", addr));
         assert!(is_auto_generated_name(addr, "simon", addr));
+        assert!(is_auto_generated_name("https://video.example.com", "simon", addr));
+        assert!(is_auto_generated_name("video.example.com:8443", "simon", addr));
         assert!(is_auto_generated_name("video.example.com", "simon", addr));
         // 用户手动改过的名字不算自动生成，不会被 ServerName 覆盖
         assert!(!is_auto_generated_name("我的影院", "simon", addr));
@@ -2852,9 +3023,37 @@ mod tests {
     }
 
     #[test]
+    fn stored_display_name_migrates_legacy_url_name() {
+        // 存量配置：name=完整地址、server_name 已取到 -> 显示 ServerName
+        assert_eq!(
+            stored_server_display_name(None, "https://emby.example.com:8443/emby", Some("Bangumi"), "simon", "https://emby.example.com:8443/emby"),
+            "Bangumi"
+        );
+        // 存量配置：name=完整地址、server_name 缺失 -> 只显示主机名
+        assert_eq!(
+            stored_server_display_name(None, "https://emby.example.com:8443/emby", None, "simon", "https://emby.example.com:8443/emby"),
+            "emby.example.com"
+        );
+        // 旧 name 是真备注 -> 自定义优先于 ServerName
+        assert_eq!(
+            stored_server_display_name(None, "家里 NAS", Some("SimonNAS"), "simon", "http://192.168.1.10:8096/emby"),
+            "家里 NAS"
+        );
+        // 新 custom_name 优先；清空后回 ServerName
+        assert_eq!(
+            stored_server_display_name(Some("客厅"), "旧名", Some("SimonNAS"), "simon", "http://192.168.1.10:8096/emby"),
+            "客厅"
+        );
+        assert_eq!(
+            legacy_custom_name(None, "SimonNAS", Some("SimonNAS"), "simon", "http://192.168.1.10:8096/emby"),
+            None
+        );
+    }
+
+    #[test]
     fn item_favorite_played_child_count_mapping() {
         let v: Value = serde_json::from_str(r#"{"Items":[
-            {"Id":"s1","Name":"某剧","Type":"Series","ChildCount":3,
+            {"Id":"s1","Name":"某剧","Type":"Series","ChildCount":1,"SeasonCount":1,"RecursiveItemCount":13,
              "CriticRating":92,"OfficialRating":"TV-MA",
              "PremiereDate":"2024-03-01T00:00:00.0000000Z",
              "UserData":{"IsFavorite":true,"Played":false}},
@@ -2866,7 +3065,8 @@ mod tests {
         let items = test_client().parse_items_envelope(&v);
         assert!(items[0].is_favorite);
         assert!(!items[0].played);
-        assert_eq!(items[0].child_count, Some(3));
+        assert_eq!(items[0].child_count, Some(1));
+        assert_eq!(items[0].episode_count, Some(12));
         assert_eq!(items[0].critic_rating, Some(92.0));
         assert_eq!(items[0].official_rating.as_deref(), Some("TV-MA"));
         assert_eq!(
@@ -2921,6 +3121,26 @@ mod tests {
         );
         assert_eq!(file_name_of(""), None);
         assert_eq!(file_name_of("/"), None);
+        assert_eq!(file_name_of("/media/9mnkqg5kmn2r.mkv"), None);
+        assert_eq!(file_name_of("/media/SpiderMan2002.mkv").as_deref(), Some("SpiderMan2002.mkv"));
+        assert_eq!(file_name_of("/media/0123456789abcdef0123456789abcdef.mkv"), None);
+        assert_eq!(file_name_of("/media/飞驰人生.2019.2160p.WEB-DL.mkv").as_deref(), Some("飞驰人生.2019.2160p.WEB-DL.mkv"));
+    }
+
+    #[test]
+    fn episode_detail_head_poster_prefers_series_poster() {
+        let v: Value = serde_json::from_str(r#"{
+            "Id":"e1","Name":"第一集","Type":"Episode","SeriesId":"s1",
+            "SeriesPrimaryImageTag":"series-tag",
+            "ImageTags":{"Primary":"episode-still-tag"},
+            "BackdropImageTags":["episode-backdrop-tag"]
+        }"#).unwrap();
+        let d = test_client().map_detail(&v);
+        let head = d.head_poster_url.as_deref().unwrap();
+        assert!(head.contains("/Items/s1/Images/Primary"), "{head}");
+        assert!(head.contains("tag=series-tag"), "{head}");
+        // 集列表仍用分集剧照，不被头图优先级污染
+        assert!(d.item.poster_url.as_deref().unwrap().contains("/Items/e1/Images/Primary"));
     }
 
     #[test]
@@ -2940,8 +3160,10 @@ mod tests {
         let url0 = chapters[0].image_url.as_deref().unwrap();
         assert!(url0.contains("/Items/m1/Images/Chapter/0?maxWidth=480&quality=85&tag=tag0&api_key="), "{url0}");
         assert_eq!(chapters[1].start_sec, 754.0);
-        // 无 ImageTag 不给图片 URL
-        assert_eq!(chapters[1].image_url, None);
+        // 无 ImageTag 也给端点：接口有图必显，真无图由前端降级胶囊
+        let url1 = chapters[1].image_url.as_deref().unwrap();
+        assert!(url1.contains("/Items/m1/Images/Chapter/1?maxWidth=480&quality=85&api_key="), "{url1}");
+        assert!(!url1.contains("&tag="), "{url1}");
         assert_eq!(chapters[2].name, None);
         assert!(chapters[2]
             .image_url

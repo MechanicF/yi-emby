@@ -22,6 +22,10 @@ pub struct StoredServer {
     /// 下次成功请求时自动补（见 commands::get_home）。
     #[serde(default)]
     pub server_name: Option<String>,
+    /// 用户自定义显示名（0.6.11 起与 legacy name 分开存，避免地址被误当备注名）。
+    /// 旧配置无此字段时，从 legacy name 里识别真备注名；URL/主机/自动名不算。
+    #[serde(default)]
+    pub custom_name: Option<String>,
 }
 
 /// 内置 DuckLog 应用「壹emby」的 client_id（公开客户端 PKCE，无 secret，

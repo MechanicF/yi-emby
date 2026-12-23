@@ -18,6 +18,26 @@
 
 const { contextBridge, ipcRenderer } = require('electron')
 
+// 错误提示净化：Electron 会给 invoke 失败加
+// "Error invoking remote method '...': Error:" 前缀，渲染层只看人话。
+function cleanIpcError(error) {
+  let message = String(error?.message || error || '操作失败').trim()
+  let strippedIpc = false
+  for (let i = 0; i < 4; i++) {
+    const next = message
+      .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+      .replace(/^(?:\[?IPC\]?|invoke)\s*[:：-]\s*/i, '')
+      .replace(strippedIpc ? /^Error:\s*/i : /^$/, '')
+      .trim()
+    if (next === message) break
+    strippedIpc = true
+    message = next
+  }
+  return new Error(message || '操作失败')
+}
+const invokeClean = (channel, ...args) =>
+  ipcRenderer.invoke(channel, ...args).catch((e) => { throw cleanIpcError(e) })
+
 const listeners = new Map() // event -> Set<cb>
 
 // Single IPC channel for all pushed events; fan out locally by name.
@@ -50,14 +70,14 @@ function on(event, cb) {
 }
 
 const windowControls = {
-  minimize: () => ipcRenderer.invoke('yiemby:window:minimize'),
-  toggleMaximize: () => ipcRenderer.invoke('yiemby:window:toggle-maximize'),
-  close: () => ipcRenderer.invoke('yiemby:window:close'),
-  isMaximized: () => ipcRenderer.invoke('yiemby:window:is-maximized'),
+  minimize: () => invokeClean('yiemby:window:minimize'),
+  toggleMaximize: () => invokeClean('yiemby:window:toggle-maximize'),
+  close: () => invokeClean('yiemby:window:close'),
+  isMaximized: () => invokeClean('yiemby:window:is-maximized'),
   /** -> { maximized, fullscreen, focused, bounds, scaleFactor } */
-  getState: () => ipcRenderer.invoke('yiemby:window:get-state'),
+  getState: () => invokeClean('yiemby:window:get-state'),
   /** -> HWND as a decimal string (for mpv --wid in the sidecar), or null. */
-  getNativeHandle: () => ipcRenderer.invoke('yiemby:window:get-native-handle'),
+  getNativeHandle: () => invokeClean('yiemby:window:get-native-handle'),
   /** cb(state) on maximize/fullscreen/focus/resize changes. */
   onStateChanged: (cb) => on('window-state', cb),
 }
@@ -68,13 +88,13 @@ contextBridge.exposeInMainWorld('yiemby', {
    * invoke('get_items', { parentId, start: 0, limit: 60 }).
    * Resolves with the sidecar's `result`, rejects with Error(error).
    */
-  invoke: (cmd, args) => ipcRenderer.invoke('yiemby:invoke', cmd, args ?? {}),
-  pickDirectory: () => ipcRenderer.invoke('yiemby:pick-directory'),
-  notify: (title, body) => ipcRenderer.invoke('yiemby:notify', title, body),
+  invoke: (cmd, args) => invokeClean('yiemby:invoke', cmd, args ?? {}),
+  pickDirectory: () => invokeClean('yiemby:pick-directory'),
+  notify: (title, body) => invokeClean('yiemby:notify', title, body),
   // 播放菜单浮层窗口（覆盖 mpv，不挤压 video rect）
   menu: {
-    show: (model) => ipcRenderer.invoke('yiemby:menu:show', model),
-    hide: () => ipcRenderer.invoke('yiemby:menu:hide'),
+    show: (model) => invokeClean('yiemby:menu:show', model),
+    hide: () => invokeClean('yiemby:menu:hide'),
   },
   on,
   window: windowControls,

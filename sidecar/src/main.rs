@@ -94,6 +94,7 @@ fn dispatch(st: &AppState, cmd: &str, args: &Value) -> Result<Value, String> {
         "add_server" => ok!(block_on(commands::add_server(state, s(args, "name", "name"), s(args, "address", "address"), s(args, "username", "username"), s(args, "password", "password")))?),
         "remove_server" => ok!(commands::remove_server(state, s(args, "id", "id"))?),
         "set_active_server" => ok!(commands::set_active_server(state, s(args, "id", "id"))?),
+        "rename_server" => ok!(commands::rename_server(state, s(args, "id", "id"), s(args, "name", "name"))?),
         "get_home" => ok!(block_on(commands::get_home(state))?),
         "get_home_all" => ok!(block_on(commands::get_home_all(state))?),
         "get_items" => ok!(block_on(commands::get_items(state, s(args, "parentId", "parent_id"), i(args, "start", "start"), i(args, "limit", "limit"), so(args, "sort", "sort"), so(args, "collectionType", "collection_type")))?),

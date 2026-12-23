@@ -106,6 +106,14 @@ onMounted(async () => {
   applyLightTheme()
   try {
     store.servers = await api.listServers()
+    // 存量服务器可能还没回填 ServerName：后台回填后刷新几次，
+    // 顶栏/列表从主机名自动变成服务器名，不用重启或切页。
+    if (store.servers.some((s) => !s.server_name)) {
+      ;[1200, 3000, 6000, 12000, 20000].forEach((delay) => setTimeout(async () => {
+        if (!store.servers.some((s) => !s.server_name)) return
+        try { store.servers = await api.listServers() } catch { /* 静默 */ }
+      }, delay))
+    }
   } catch (e) {
     toast(e.message, 'error')
   } finally {

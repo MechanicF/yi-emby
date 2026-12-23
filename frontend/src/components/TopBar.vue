@@ -20,7 +20,7 @@ const is = (name, params) =>
 
 
 function hostOf(address) {
-  try { return new URL(address).host } catch { return address || '' }
+  try { return new URL(address).hostname } catch { return '' }
 }
 
 // 切服整栏换分类：先清空旧 views/counts，homeEpoch++ 让 HomeView
