@@ -44,7 +44,8 @@ async function checkUpdate() {
   updateMsg.value = '正在检查…'
   try {
     const u = await api.checkUpdate()
-    if (!u) { updateMsg.value = '已是最新版本'; updateProgress.value = null; return }
+    if (!u || !u.version) { updateMsg.value = u?.notice ? `${u.notice}；已是最新版本` : '已是最新版本'; updateProgress.value = null; return }
+    if (u.notice) toast(u.notice)
     updateMsg.value = `发现新版本 ${u.version}，正在下载，完成后自动重启…`
     notifyUpdate(u.version)
     await api.installUpdate()

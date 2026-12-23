@@ -32,6 +32,8 @@ mod imgproxy;
 mod mpv;
 #[path = "../../src-tauri/src/playstate.rs"]
 mod playstate;
+#[path = "../../src-tauri/src/secret.rs"]
+mod secret;
 #[path = "../../src-tauri/src/state.rs"]
 mod state;
 #[path = "../../src-tauri/src/util.rs"]

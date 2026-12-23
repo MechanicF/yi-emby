@@ -352,6 +352,47 @@ impl Config {
             Err(_) => Config::default(),
         };
         let mut dirty = false;
+        // 凭据解密（0.6.13 DPAPI）：内存里恒明文，落盘恒密文。
+        // 老明文 -> 标记 dirty，启动即回写迁移；解密失败（换用户/换机
+        // 拷配置）先备份原文件再清空该字段，用户重新登录即可，不崩。
+        {
+            let mut failed = false;
+            let mut plain_found = false;
+            let mut dec = |v: &mut String| {
+                if v.is_empty() {
+                    return;
+                }
+                if crate::secret::is_encrypted(v) {
+                    match crate::secret::decrypt_field(v) {
+                        Some(p) => *v = p,
+                        None => {
+                            // 保留密文原样：保存时 is_encrypted 直通，
+                            // 不会被覆盖为空凭据；重新登录后自然替换。
+                            failed = true;
+                        }
+                    }
+                } else {
+                    plain_found = true;
+                }
+            };
+            for s in cfg.servers.iter_mut() {
+                dec(&mut s.token);
+            }
+            if let Some(d) = cfg.ducklog.as_mut() {
+                dec(&mut d.access_token);
+                dec(&mut d.refresh_token);
+            }
+            dec(&mut cfg.settings.proxy_url);
+            dec(&mut cfg.settings.tmdb_api_key);
+            if failed {
+                let backup = path.with_extension(format!("json.enc-backup-{}", util::now_nanos()));
+                let _ = std::fs::copy(path, &backup);
+                eprintln!("[config] 部分凭据解密失败（可能换了 Windows 用户），原配置已备份，密文保留，需重新登录");
+            }
+            if plain_found {
+                dirty = true; // 老明文迁移：回写时加密
+            }
+        }
         // 旧配置缺图片缓存字段时 serde default 给 0（真机日志上限 0MB）：
         // 加载即规范化回默认并落盘，启动 imgproxy 不再拿到 0。
         if cfg.settings.image_cache_mb <= 0 {
@@ -381,7 +422,34 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
         }
-        let text = serde_json::to_string_pretty(self)
+        // 落盘前加密凭据（内存副本不动）。Windows 上加密失败拒绝落盘，
+        // 绝不把明文写回去；非 Windows 开发环境无 DPAPI，保持明文。
+        let mut disk = self.clone();
+        {
+            let mut enc = |v: &mut String| -> Result<(), String> {
+                if v.is_empty() || crate::secret::is_encrypted(v) {
+                    return Ok(());
+                }
+                match crate::secret::encrypt_field(v) {
+                    Some(e) => {
+                        *v = e;
+                        Ok(())
+                    }
+                    None if cfg!(windows) => Err("凭据加密失败，已取消保存".to_string()),
+                    None => Ok(()),
+                }
+            };
+            for s in disk.servers.iter_mut() {
+                enc(&mut s.token)?;
+            }
+            if let Some(d) = disk.ducklog.as_mut() {
+                enc(&mut d.access_token)?;
+                enc(&mut d.refresh_token)?;
+            }
+            enc(&mut disk.settings.proxy_url)?;
+            enc(&mut disk.settings.tmdb_api_key)?;
+        }
+        let text = serde_json::to_string_pretty(&disk)
             .map_err(|e| format!("序列化配置失败: {e}"))?;
         let tmp: PathBuf = path.with_extension("json.tmp");
         std::fs::write(&tmp, text).map_err(|e| format!("写配置失败: {e}"))?;
@@ -871,5 +939,41 @@ mod tests {
         assert_eq!(cfg.settings.danmu_api_url, "");
         assert!(normalize_danmu_api_url("").starts_with("https://"));
         assert_eq!(cfg.settings_dto().danmu_api_url.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn secret_migration_plain_load_dirty_and_bad_cipher_cleared() {
+        let dir = std::env::temp_dir().join(format!("yiemby-cfg-test-{}", util::now_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // 老明文：加载保留明文且 dirty（启动回写迁移加密）
+        std::fs::write(&path, r#"{"servers":[{"id":"s1","name":"a","address":"https://h/emby","username":"u","user_id":"1","token":"plain-token"}],
+            "settings":{"anime4k_default":"a-fast","cache_mb":1024,"ducklog_client_id":"x","proxy_url":"http://user:pw@127.0.0.1:7890","tmdb_api_key":"tmdbkey"},
+            "ducklog":{"access_token":"at","refresh_token":"rt","expires_at":0,"username":null},"device_id":"d1"}"#).unwrap();
+        let (cfg, dirty) = Config::load(&path);
+        assert!(dirty);
+        assert_eq!(cfg.servers[0].token, "plain-token");
+        assert_eq!(cfg.settings.proxy_url, "http://user:pw@127.0.0.1:7890");
+        // 保存后重读：值不丢（Windows 上落盘为密文，非 Windows 明文）
+        cfg.save(&path).unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap();
+        #[cfg(windows)]
+        {
+            assert!(!disk.contains("plain-token"));
+            assert!(!disk.contains("user:pw"));
+            assert!(disk.contains(crate::secret::PREFIX));
+        }
+        let (cfg2, _) = Config::load(&path);
+        assert_eq!(cfg2.servers[0].token, "plain-token");
+        assert_eq!(cfg2.ducklog.as_ref().unwrap().refresh_token, "rt");
+        // 坏密文：清空字段 + 备份原文件，不崩
+        std::fs::write(&path, r#"{"servers":[{"id":"s1","name":"a","address":"https://h/emby","username":"u","user_id":"1","token":"enc:dpapi:v1:AAAA"}],
+            "settings":{"anime4k_default":"a-fast","cache_mb":1024,"ducklog_client_id":"x"},"device_id":"d1"}"#).unwrap();
+        let (cfg3, _dirty3) = Config::load(&path);
+        // 解密失败保留密文，不覆盖为空凭据（DS P2）
+        assert_eq!(cfg3.servers[0].token, "enc:dpapi:v1:AAAA");
+        assert!(std::fs::read_dir(&dir).unwrap().flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("enc-backup")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

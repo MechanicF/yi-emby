@@ -277,17 +277,58 @@ function registerIpc() {
         autoUpdater.setFeedURL({ provider: 'github', owner: 'MechanicF', repo: 'yi-emby' })
         return { autoUpdater, CancellationToken }
       }
+      // 0.6.13：更新清单/下载按设置代理走（Electron net + session），
+      // 代理失效回退直连一次并中文提示。设置经 sidecar 取（代理地址
+      // 落盘已加密，主进程不读 config 明文）。
+      const { proxyConfigFromSettings, createUpdateFetch, applyProxyToSession } = require('./update-net')
+      let settings = null
+      try { settings = await sidecar.invoke('get_settings', {}) } catch (e) { log.error('[update] get_settings failed, use system proxy:', e) }
+      const proxyCfg = proxyConfigFromSettings(settings)
+      let updateNotice = null
+      let updateFetch = null
+      try {
+        await applyProxyToSession(session.defaultSession, proxyCfg, (m) => log.info(m))
+        const directSession = session.fromPartition('yiemby-update-direct')
+        await directSession.setProxy({ mode: 'direct' })
+        updateFetch = createUpdateFetch({
+          session: session.defaultSession, directSession, proxyCfg,
+          log: (m) => log.error(m),
+          onNotice: (m) => { updateNotice = m; sendEvent('update-progress', { stage: m, transferred: 0, total: 0, percent: 0 }) },
+        })
+      } catch (e) {
+        log.error('[update] apply proxy failed, fallback to direct fetch:', e)
+        updateFetch = null
+      }
+      // 全量通道同理：代理网络失败时切直连重试一次，事后恢复设置代理
+      const withDirectFallback = async (fn) => {
+        try { return await fn() } catch (e) {
+          const cancelled = !!updateCancelToken?.cancelled
+          if (cancelled || !proxyCfg || proxyCfg.mode === 'direct') throw e
+          log.error('[update] full channel via proxy failed, retry direct once:', e)
+          if (!updateNotice) {
+            updateNotice = '代理连接更新服务器失败，已改用直连重试'
+            sendEvent('update-progress', { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
+          }
+          await session.defaultSession.setProxy({ mode: 'direct' })
+          try { return await fn() } finally {
+            try { await applyProxyToSession(session.defaultSession, proxyCfg, null) } catch {}
+          }
+        }
+      }
       let delta = null
-      try { delta = await hot.checkDeltaUpdateDetailed(app) }
+      try { delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined) }
       catch (e) { log.error('[update] manifest check failed, fallback to full:', e) }
       if (cmd === 'check_update') {
-        if (delta?.hasUpdate) return { version: delta.manifest.version, notes: '增量更新' }
-        if (delta) return null // 清单可达且已是最新，不碰全量通道
+        if (delta?.hasUpdate) return { version: delta.manifest.version, notes: '增量更新', notice: updateNotice }
+        if (delta) return updateNotice ? { version: null, notice: updateNotice } : null // 清单可达且已是最新，不碰全量通道
         try {
-          const { autoUpdater } = getAutoUpdater()
-          const r = await autoUpdater.checkForUpdates()
+          const { autoUpdater, CancellationToken } = getAutoUpdater()
+          updateCancelToken = new CancellationToken()
+          let r
+          try { r = await withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken)) }
+          finally { updateCancelToken = null }
           const v = r?.updateInfo?.version
-          return v && v !== app.getVersion() ? { version: v, notes: null } : null
+          return v && v !== app.getVersion() ? { version: v, notes: null, notice: updateNotice } : (updateNotice ? { version: null, notice: updateNotice } : null)
         } catch (e) {
           log.error('[update] full check failed:', e)
           throw new Error(friendlyUpdateError(e, 'check'))
@@ -300,7 +341,8 @@ function registerIpc() {
         try {
           sendEvent('update-progress', { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
           const deltaDone = await hot.installDeltaUpdate(app, delta.manifest,
-            (pr) => sendEvent('update-progress', pr), updateAbort.signal)
+            (pr) => sendEvent('update-progress', pr), updateAbort.signal,
+            { fetchFn: updateFetch || undefined })
           if (!deltaDone) throw new Error('增量文件无变化')
           sendEvent('update-progress', { stage: '下载完成，正在重启', transferred: 0, total: 0, percent: 100 })
           setTimeout(() => app.quit(), 300)
@@ -320,7 +362,7 @@ function registerIpc() {
       updateCancelToken = new CancellationToken()
       sendEvent('update-progress', { stage: '正在检查全量更新包', transferred: 0, total: 0, percent: 0 })
       try {
-        const r = await autoUpdater.checkForUpdates(updateCancelToken)
+        const r = await withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken))
         const v = r?.updateInfo?.version
         // DS P2：增量已失败时不能误报已最新，掩盖真实失败
         if (!v || v === app.getVersion()) throw new Error(deltaFailed ? '更新失败，请重试；仍失败请手动下载最新版安装' : '已是最新版本')
@@ -331,7 +373,7 @@ function registerIpc() {
         })
         autoUpdater.on('download-progress', onProgress)
         try {
-          await autoUpdater.downloadUpdate(updateCancelToken)
+          await withDirectFallback(() => autoUpdater.downloadUpdate(updateCancelToken))
         } finally {
           autoUpdater.removeListener('download-progress', onProgress)
         }

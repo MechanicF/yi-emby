@@ -7,6 +7,7 @@ mod imgproxy;
 mod emby;
 mod mpv;
 mod playstate;
+mod secret;
 mod state;
 mod util;
 
@@ -34,11 +35,11 @@ fn apply_webview_proxy_env() {
                 let enabled = st.get("proxy_enabled").and_then(|x| x.as_bool()).unwrap_or(false);
                 match mode {
                     "custom" => st.get("proxy_url").and_then(|x| x.as_str())
-                        .and_then(|u| crate::util::validate_proxy_url(u).ok().flatten()),
+                        .and_then(|u| crate::secret::decrypt_field(u)).and_then(|u| crate::util::validate_proxy_url(&u).ok().flatten()),
                     "direct" => None,
                     "system" => crate::util::system_proxy(),
                     _ if enabled => st.get("proxy_url").and_then(|x| x.as_str())
-                        .and_then(|u| crate::util::validate_proxy_url(u).ok().flatten()),
+                        .and_then(|u| crate::secret::decrypt_field(u)).and_then(|u| crate::util::validate_proxy_url(&u).ok().flatten()),
                     _ => crate::util::system_proxy(), // 默认系统代理
                 }
             })

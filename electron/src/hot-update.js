@@ -40,8 +40,8 @@ function verifyManifest(m) {
   } catch { return false }
 }
 
-async function fetchManifest() {
-  const res = await fetch(MANIFEST_URL, { redirect: 'follow' })
+async function fetchManifest(fetchFn = fetch) {
+  const res = await fetchFn(MANIFEST_URL, { redirect: 'follow' })
   if (!res.ok) throw new Error(`manifest ${res.status}`)
   const m = await res.json()
   if (!verifyManifest(m)) throw new Error('更新清单验签失败')
@@ -54,13 +54,13 @@ function sha256File(p) {
 
 // 区分「清单可达且无新版」与「清单不可达」：前者调用方直接报已最新，
 // 不再误走全量通道（0.6.11 真机 app-update.yml ENOENT 的触发路径）。
-async function checkDeltaUpdateDetailed(app) {
-  const manifest = await fetchManifest()
+async function checkDeltaUpdateDetailed(app, fetchFn) {
+  const manifest = await fetchManifest(fetchFn)
   return { manifest, hasUpdate: cmpVersion(manifest.version, app.getVersion()) > 0 }
 }
 
-async function checkDeltaUpdate(app) {
-  const { manifest, hasUpdate } = await checkDeltaUpdateDetailed(app)
+async function checkDeltaUpdate(app, fetchFn) {
+  const { manifest, hasUpdate } = await checkDeltaUpdateDetailed(app, fetchFn)
   return hasUpdate ? manifest : null
 }
 
@@ -88,7 +88,7 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
     const staged = path.join(stage, f.path)
     fs.mkdirSync(path.dirname(staged), { recursive: true })
     emit(`正在下载 ${f.path}`)
-    const res = await fetch(f.url, { redirect: 'follow', signal })
+    const res = await (opts.fetchFn || fetch)(f.url, { redirect: 'follow', signal })
     if (!res.ok) throw new Error(`下载 ${f.path} 失败 ${res.status}`)
     // 流式落盘报真实字节进度（此前 arrayBuffer 一把梭、无进度）
     const out = fs.createWriteStream(staged)
