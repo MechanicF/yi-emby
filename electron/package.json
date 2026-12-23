@@ -1,6 +1,6 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.6.11",
+  "version": "0.6.12",
   "private": true,
   "description": "壹Emby Electron shell (Vue frontend + Rust sidecar over JSON Lines)",
   "main": "src/main.js",
@@ -28,6 +28,10 @@
       "output": "dist-electron"
     },
     "extraResources": [
+      {
+        "from": "app-update.yml",
+        "to": "app-update.yml"
+      },
       {
         "from": "../src-tauri/icons/icon.ico",
         "to": "icon.ico"

@@ -31,6 +31,7 @@ onMounted(async () => {
 onBeforeUnmount(() => { try { unlistenUpdate?.() } catch {} })
 const fmtMB = (n) => `${(n / 1048576).toFixed(1)} MB`
 async function cancelUpdate() { await api.cancelUpdate() }
+function openManualDownload() { window.open('https://github.com/MechanicF/yi-emby/releases/latest', '_blank') }
 // 0.5.5 Tauri notification 插件：发现新版发系统通知（失败静默）
 async function notifyUpdate(version) {
   if (api.isMock) return
@@ -510,6 +511,7 @@ onMounted(() => { resetAccent(); load() })
             {{ updateBusy ? '处理中…' : (updateFailed ? '重试更新' : '检查更新') }}
           </UiButton>
           <UiButton v-if="updateBusy" variant="secondary" @click="cancelUpdate">取消更新</UiButton>
+          <UiButton v-if="updateFailed && !updateBusy" variant="secondary" @click="openManualDownload">手动下载最新版</UiButton>
           <span v-if="updateMsg" style="color:var(--muted);font-size:13px">{{ updateMsg }}</span>
         </div>
         <div v-if="updateProgress && (updateBusy || updateFailed)" style="margin-top:12px;max-width:520px">

@@ -169,6 +169,7 @@ crashReporter.start({ uploadToServer: false, compress: true })
 let powerBlockerId = null
 let updateAbort = null
 let updateCancelToken = null
+let updateInstalling = false // DS P2：更新并发互斥，防取消令牌被覆盖
 function createWindow() {
   const state = loadWindowState(app.getPath('userData'), screen)
   const win = new BrowserWindow({
@@ -258,65 +259,99 @@ function registerIpc() {
       return null
     }
     if (cmd === 'check_update' || cmd === 'install_update') {
-      // 0.6.2：先签名清单增量（文件替换），失败回退全量安装包
-      const hot = require('./hot-update')
-      let manifest = null
-      try { manifest = await hot.checkDeltaUpdate(app) } catch { /* 回退全量 */ }
-      if (cmd === 'check_update') {
-        if (manifest) return { version: manifest.version, notes: '增量更新' }
-        const { autoUpdater } = require('electron-updater')
-        autoUpdater.autoDownload = false
-        const r = await autoUpdater.checkForUpdates()
-        const v = r?.updateInfo?.version
-        return v && v !== app.getVersion() ? { version: v, notes: null } : null
+      // 0.6.2 起先签名清单增量（文件替换），失败回退全量安装包。
+      // 0.6.12：清单可达且无新版时直接返回，不再误走全量检查；
+      // 全量通道显式 setFeedURL，不依赖 resources/app-update.yml 是否存在
+      // （手动 NSIS 打包曾漏掉该文件，真机 ENOENT）；原始错误只进日志。
+      if (cmd === 'install_update') {
+        if (updateInstalling) throw new Error('更新正在进行中，请稍候')
+        updateInstalling = true
       }
-      if (manifest) {
+      try {
+      const hot = require('./hot-update')
+      const { friendlyUpdateError, isCancelled } = require('./update-error')
+      const getAutoUpdater = () => {
+        const { autoUpdater, CancellationToken } = require('electron-updater')
+        autoUpdater.autoDownload = false
+        // DS P2：setFeedURL 失败不能静默退化为读 app-update.yml（旧包缺文件会再 ENOENT）
+        autoUpdater.setFeedURL({ provider: 'github', owner: 'MechanicF', repo: 'yi-emby' })
+        return { autoUpdater, CancellationToken }
+      }
+      let delta = null
+      try { delta = await hot.checkDeltaUpdateDetailed(app) }
+      catch (e) { log.error('[update] manifest check failed, fallback to full:', e) }
+      if (cmd === 'check_update') {
+        if (delta?.hasUpdate) return { version: delta.manifest.version, notes: '增量更新' }
+        if (delta) return null // 清单可达且已是最新，不碰全量通道
+        try {
+          const { autoUpdater } = getAutoUpdater()
+          const r = await autoUpdater.checkForUpdates()
+          const v = r?.updateInfo?.version
+          return v && v !== app.getVersion() ? { version: v, notes: null } : null
+        } catch (e) {
+          log.error('[update] full check failed:', e)
+          throw new Error(friendlyUpdateError(e, 'check'))
+        }
+      }
+      if (delta && !delta.hasUpdate) throw new Error('已是最新版本')
+      let deltaFailed = false
+      if (delta?.hasUpdate) {
         updateAbort = new AbortController()
         try {
           sendEvent('update-progress', { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
-          const deltaDone = await hot.installDeltaUpdate(app, manifest,
+          const deltaDone = await hot.installDeltaUpdate(app, delta.manifest,
             (pr) => sendEvent('update-progress', pr), updateAbort.signal)
-          if (!deltaDone) throw new Error('已是最新版本')
+          if (!deltaDone) throw new Error('增量文件无变化')
           sendEvent('update-progress', { stage: '下载完成，正在重启', transferred: 0, total: 0, percent: 100 })
           setTimeout(() => app.quit(), 300)
           return null
         } catch (e) {
-          if (updateAbort.signal.aborted) {
+          if (updateAbort.signal.aborted || isCancelled(e)) {
             sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
             throw new Error('已取消更新')
           }
+          deltaFailed = true
+          log.error('[update] delta install failed, fallback to full:', e)
           /* 增量失败回退全量 */
         } finally { updateAbort = null }
       }
-      const { autoUpdater, CancellationToken } = require('electron-updater')
+      const { autoUpdater, CancellationToken } = getAutoUpdater()
       // DS P2：关 autoDownload，token 先建再下载，取消全程有效
-      autoUpdater.autoDownload = false
       updateCancelToken = new CancellationToken()
       sendEvent('update-progress', { stage: '正在检查全量更新包', transferred: 0, total: 0, percent: 0 })
-      const r = await autoUpdater.checkForUpdates()
-      const v = r?.updateInfo?.version
-      if (!v || v === app.getVersion()) throw new Error('已是最新版本')
-      const onProgress = (pr) => sendEvent('update-progress', {
-        stage: '正在下载全量更新包',
-        transferred: pr.transferred || 0, total: pr.total || 0,
-        percent: pr.percent || 0, bytesPerSecond: pr.bytesPerSecond || 0,
-      })
-      autoUpdater.on('download-progress', onProgress)
       try {
-        await autoUpdater.downloadUpdate(updateCancelToken)
+        const r = await autoUpdater.checkForUpdates(updateCancelToken)
+        const v = r?.updateInfo?.version
+        // DS P2：增量已失败时不能误报已最新，掩盖真实失败
+        if (!v || v === app.getVersion()) throw new Error(deltaFailed ? '更新失败，请重试；仍失败请手动下载最新版安装' : '已是最新版本')
+        const onProgress = (pr) => sendEvent('update-progress', {
+          stage: '正在下载全量更新包',
+          transferred: pr.transferred || 0, total: pr.total || 0,
+          percent: pr.percent || 0, bytesPerSecond: pr.bytesPerSecond || 0,
+        })
+        autoUpdater.on('download-progress', onProgress)
+        try {
+          await autoUpdater.downloadUpdate(updateCancelToken)
+        } finally {
+          autoUpdater.removeListener('download-progress', onProgress)
+        }
       } catch (e) {
-        if (updateCancelToken.cancelled) {
+        if (updateCancelToken.cancelled || isCancelled(e)) {
           sendEvent('update-progress', { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
           throw new Error('已取消更新')
         }
-        throw e
+        if (e?.message === '已是最新版本') throw e
+        log.error('[update] full install failed:', e)
+        throw new Error(friendlyUpdateError(e, 'install'))
       } finally {
-        autoUpdater.removeListener('download-progress', onProgress)
         updateCancelToken = null
       }
       sendEvent('update-progress', { stage: '下载完成，正在重启安装', transferred: 0, total: 0, percent: 100 })
       autoUpdater.quitAndInstall()
       return null
+      } finally {
+        if (cmd === 'install_update') updateInstalling = false
+      }
     }
     // powerSaveBlocker：播放中防息屏，暂停/停播释放
     if (cmd === 'play' || (cmd === 'player_cmd' && args?.cmd === 'resume')) {

@@ -7,7 +7,8 @@ const path = require('path')
 const crypto = require('crypto')
 const { spawn } = require('child_process')
 
-const MANIFEST_URL = 'https://github.com/MechanicF/yi-emby/releases/latest/download/manifest.json'
+// 环境变量仅供验收注入本地清单，正常运行走 GitHub latest
+const MANIFEST_URL = process.env.YIEMBY_MANIFEST_URL || 'https://github.com/MechanicF/yi-emby/releases/latest/download/manifest.json'
 const PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAGcbfT+3GhnraZIakJ2JgQitqGOy7xb2dabx2OHrooVY=
 -----END PUBLIC KEY-----`
@@ -51,15 +52,22 @@ function sha256File(p) {
   return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')
 }
 
+// 区分「清单可达且无新版」与「清单不可达」：前者调用方直接报已最新，
+// 不再误走全量通道（0.6.11 真机 app-update.yml ENOENT 的触发路径）。
+async function checkDeltaUpdateDetailed(app) {
+  const manifest = await fetchManifest()
+  return { manifest, hasUpdate: cmpVersion(manifest.version, app.getVersion()) > 0 }
+}
+
 async function checkDeltaUpdate(app) {
-  const m = await fetchManifest()
-  return cmpVersion(m.version, app.getVersion()) > 0 ? m : null
+  const { manifest, hasUpdate } = await checkDeltaUpdateDetailed(app)
+  return hasUpdate ? manifest : null
 }
 
 // 下载增量并启动 helper 替换；成功返回 true（随后应 quit），
 // 任何失败抛错由调用方回退全量安装包。
-async function installDeltaUpdate(app, manifest, onProgress, signal) {
-  const resources = process.resourcesPath
+async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) {
+  const resources = opts.resourcesPath || process.resourcesPath
   const stage = path.join(app.getPath('userData'), 'update-stage')
   fs.rmSync(stage, { recursive: true, force: true })
   fs.mkdirSync(stage, { recursive: true })
@@ -110,7 +118,7 @@ async function installDeltaUpdate(app, manifest, onProgress, signal) {
   if (!plan.length) return false // DS P3：无差异=已最新，不回退全量
   const planPath = path.join(stage, 'plan.json')
   fs.writeFileSync(planPath, JSON.stringify({
-    pid: process.pid, exe: process.execPath, files: plan,
+    pid: opts.pid || process.pid, exe: opts.exe || process.execPath, files: plan,
   }))
   const helperDst = path.join(stage, 'update-helper.js')
   fs.copyFileSync(path.join(__dirname, 'update-helper.js'), helperDst)
@@ -122,4 +130,4 @@ async function installDeltaUpdate(app, manifest, onProgress, signal) {
   return true
 }
 
-module.exports = { checkDeltaUpdate, installDeltaUpdate, verifyManifest, cmpVersion }
+module.exports = { checkDeltaUpdate, checkDeltaUpdateDetailed, installDeltaUpdate, verifyManifest, cmpVersion }

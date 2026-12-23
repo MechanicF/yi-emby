@@ -10,6 +10,17 @@ DIST=dist-electron
 ICO="$(pwd)/../src-tauri/icons/icon.ico"
 test -f "$ICO"
 find "$DIST/win-unpacked/locales" -type f ! -name 'zh-CN.pak' ! -name 'en-US.pak' -delete
+# app-update.yml：electron-updater 全量通道的配置。手动 NSIS 打包绕过
+# electron-builder 的 publish 流程时它不会自动生成（0.6.11 真机 ENOENT
+# 根因），这里强制补齐并断言，缺了直接打包失败不许出包。
+if [ ! -f "$DIST/win-unpacked/resources/app-update.yml" ]; then
+  cp app-update.yml "$DIST/win-unpacked/resources/app-update.yml"
+fi
+test -f "$DIST/win-unpacked/resources/app-update.yml"
+grep -Eq '^provider:[[:space:]]*github' "$DIST/win-unpacked/resources/app-update.yml"
+grep -Eq '^owner:[[:space:]]*MechanicF' "$DIST/win-unpacked/resources/app-update.yml"
+grep -Eq '^repo:[[:space:]]*yi-emby' "$DIST/win-unpacked/resources/app-update.yml"
+echo "resources 清单:"; ls "$DIST/win-unpacked/resources"
 cat > "$DIST/installer.nsi" <<NSI
 Unicode True
 !include "MUI2.nsh"
@@ -60,8 +71,11 @@ open(f"{dist}/latest.yml", "w").write(
     f"sha512: {sha}\nreleaseDate: '{datetime.datetime.utcnow().isoformat()}Z'\n")
 # 增量 manifest：app.asar + sidecar，私钥只在构建机
 files = []
+# app-update.yml 一并进增量清单：旧版安装目录缺这个文件，增量更新时
+# 顺带补上，全量回退通道才有配置可用。
 for name, src in [("app.asar", f"{dist}/win-unpacked/resources/app.asar"),
-                  ("yiemby-sidecar.exe", f"{dist}/win-unpacked/resources/yiemby-sidecar.exe")]:
+                  ("yiemby-sidecar.exe", f"{dist}/win-unpacked/resources/yiemby-sidecar.exe"),
+                  ("app-update.yml", f"{dist}/win-unpacked/resources/app-update.yml")]:
     d = open(src, "rb").read()
     open(f"{dist}/{name}", "wb").write(d)
     files.append({"path": name,
@@ -79,5 +93,5 @@ json.dump({"version": ver, "files": files,
           open(f"{dist}/manifest.json", "w"), indent=2)
 print("manifest", ver, [f["size"] for f in files])
 PY
-ls -la "$DIST/YiEmby_${VER}_x64-setup.exe" "$DIST/YiEmby_${VER}_portable.zip" "$DIST/latest.yml" "$DIST/manifest.json"
+ls -la "$DIST/YiEmby_${VER}_x64-setup.exe" "$DIST/YiEmby_${VER}_portable.zip" "$DIST/latest.yml" "$DIST/manifest.json" "$DIST/app-update.yml"
 sha256sum "$DIST/YiEmby_${VER}_x64-setup.exe" "$DIST/YiEmby_${VER}_portable.zip"

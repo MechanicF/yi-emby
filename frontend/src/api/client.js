@@ -23,9 +23,14 @@ export function cleanErrorMessage(error) {
     strippedIpc = true
     message = next
   }
+  // 更新类原始错误不许裸露（0.6.11 设置页 ENOENT 路径真机实锤）
+  if (/app-update\.yml|ENOENT/i.test(message)) return '更新配置不完整，自动更新暂时不可用，请手动下载最新版安装'
+  if (/ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|fetch failed/i.test(message)) return '连接服务器失败，请检查网络或代理后重试'
   if (/sidecar invoke timed out|invoke timed out/i.test(message)) return '操作超时，请重试'
   if (/sidecar exited|sidecar.*not running/i.test(message)) return '后台服务已退出，请重试'
   if (/cmd must be a non-empty string|args must be a plain object/i.test(message)) return '操作失败，请重试'
+  message = message.replace(/^Error:\s*/i, '').trim() // DS P3：无 IPC 包装时也剥 Error: 前缀
+  if (message && !/[\u4e00-\u9fff]/.test(message) && /Error|ENOENT|EACCES|EPERM|\\|\/[a-z]+\//i.test(message)) return '操作失败，请重试'
   return message || '操作失败'
 }
 

@@ -1,0 +1,4 @@
+provider: github
+owner: MechanicF
+repo: yi-emby
+updaterCacheDirName: yi-emby-updater
