@@ -28,3 +28,11 @@ config.json
 *.key
 *.pem
 credentials*
+
+# internal reports (local only)
+DS-*.md
+SETTINGS-AUDIT-*.md
+GITHUB-FUSION-SURVEY.md
+PROGRESS.md
+CONTRACT.md
+SLINT-EVAL.md
