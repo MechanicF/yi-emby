@@ -208,6 +208,7 @@ pub fn run() {
             commands::cache_stats,
             commands::clear_cache,
             commands::get_detail,
+            commands::get_other_versions,
             commands::get_seasons,
             commands::get_episodes,
             commands::set_favorite,

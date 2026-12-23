@@ -73,6 +73,9 @@ fn i(args: &Value, camel: &str, snake: &str) -> i64 {
 fn f(args: &Value, camel: &str, snake: &str) -> f64 {
     arg(args, camel, snake).and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
+fn io(args: &Value, camel: &str, snake: &str) -> Option<i64> {
+    arg(args, camel, snake).and_then(|v| v.as_i64())
+}
 fn b(args: &Value, camel: &str, snake: &str) -> bool {
     arg(args, camel, snake).and_then(|v| v.as_bool()).unwrap_or(false)
 }
@@ -101,6 +104,7 @@ fn dispatch(st: &AppState, cmd: &str, args: &Value) -> Result<Value, String> {
         "cache_stats" => ok!(block_on(commands::cache_stats(state))?),
         "clear_cache" => ok!(block_on(commands::clear_cache(state, s(args, "kind", "kind")))?),
         "get_detail" => ok!(block_on(commands::get_detail(state, s(args, "itemId", "item_id")))?),
+        "get_other_versions" => ok!(block_on(commands::get_other_versions(state, s(args, "name", "name"), so(args, "seriesName", "series_name"), s(args, "itemType", "item_type"), io(args, "year", "year"), io(args, "tmdbId", "tmdb_id"), io(args, "seasonNumber", "season_number"), io(args, "episodeNumber", "episode_number"), so(args, "currentServerId", "current_server_id")))?),
         "get_seasons" => ok!(block_on(commands::get_seasons(state, s(args, "seriesId", "series_id")))?),
         "get_episodes" => ok!(block_on(commands::get_episodes(state, s(args, "seriesId", "series_id"), s(args, "seasonId", "season_id")))?),
         "set_favorite" => ok!(block_on(commands::set_favorite(state, s(args, "itemId", "item_id"), b(args, "favorite", "favorite")))?),

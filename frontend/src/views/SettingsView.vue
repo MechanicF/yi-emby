@@ -34,11 +34,7 @@ async function cancelUpdate() { await api.cancelUpdate() }
 // 0.5.5 Tauri notification 插件：发现新版发系统通知（失败静默）
 async function notifyUpdate(version) {
   if (api.isMock) return
-  try {
-    const n = await import('@tauri-apps/plugin-notification')
-    if (!(await n.isPermissionGranted())) await n.requestPermission()
-    n.sendNotification({ title: '壹Emby 有新版本', body: `版本 ${version} 正在下载安装，完成后自动重启` })
-  } catch { /* 静默 */ }
+  try { await api.notify('壹Emby 有新版本', `版本 ${version} 正在下载安装，完成后自动重启`) } catch { /* 静默 */ }
 }
 async function checkUpdate() {
   if (updateBusy.value) return
@@ -61,12 +57,10 @@ async function checkUpdate() {
 async function pickScreenshotDir() {
   if (api.isMock) { toast('演示模式不可选目录'); return }
   try {
-    const { open } = await import('@tauri-apps/plugin-dialog')
-    const dir = await open({ directory: true, multiple: false, title: '选择截图保存目录' })
-    if (typeof dir === 'string' && dir) form.value.screenshot_dir = dir
+    const dir = await api.pickDirectory()
+    if (dir) form.value.screenshot_dir = dir
   } catch (e) { toast(e.message || '选择目录失败', 'error') }
 }
-const duckAdvanced = ref(false)
 // 高级区输入框草稿：自定义时回填自定义值，用内置时为空（不回显内置值）。
 // 保存发送草稿：填了=覆盖，清空=后端恢复内置默认（原有逻辑保留）。
 const duckIdDraft = ref('')
@@ -90,7 +84,6 @@ const form = ref({
   proxy_mode: 'system', ignore_ssl: false,
   hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false, tmdb_api_key: '',
   sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
-  sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
   danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',
   danmu_force_override: false, danmu_line_height: 1.3,
   image_cache_mb: 512, image_cache_refresh_days: 7,
@@ -122,7 +115,6 @@ function normalize() {
   f.hwdec = ['auto','d3d11-copy','d3d11','no'].includes(f.hwdec) ? f.hwdec : 'auto'
   f.gpu_adapter = f.gpu_adapter || ''; f.sdr_to_hdr = !!f.sdr_to_hdr; f.tmdb_api_key = f.tmdb_api_key || ''
   f.sub_style = f.sub_style || 'outline'; f.sub_font = f.sub_font || 'Microsoft YaHei UI'; f.sub_color = f.sub_color || '#FFFFFF'
-  f.sub2_style = f.sub2_style || 'outline'; f.sub2_font = f.sub2_font || 'Microsoft YaHei UI'; f.sub2_color = f.sub2_color || '#FFE9A8'
   f.danmu_style = f.danmu_style || 'scroll'; f.danmu_font = f.danmu_font || 'Microsoft YaHei UI'; f.danmu_color = f.danmu_color || '#FFFFFF'
   f.danmu_force_override = !!f.danmu_force_override; f.danmu_line_height = clamp(f.danmu_line_height, 1, 2.5, 1.3)
   f.image_cache_mb = clamp(f.image_cache_mb, 64, 8192, 512); f.image_cache_refresh_days = clamp(f.image_cache_refresh_days, 1, 90, 7)
@@ -267,9 +259,9 @@ async function clearCacheKind(kind, label) {
   try { const freed = await api.clearCache(kind); toast(`已清理${label}，释放 ${fmtBytes(freed)}`); await loadCacheStats() }
   catch (e) { toast(`清理失败：${e?.message || e}`, 'error') }
 }
-const subPreviewStyle = (which) => {
-  const st = which === 2 ? form.value.sub2_style : form.value.sub_style
-  const base = { fontFamily: (which === 2 ? form.value.sub2_font : form.value.sub_font) || 'sans-serif', color: which === 2 ? form.value.sub2_color : form.value.sub_color }
+const subPreviewStyle = () => {
+  const st = form.value.sub_style
+  const base = { fontFamily: form.value.sub_font || 'sans-serif', color: form.value.sub_color }
   if (st === 'box') return { ...base, background: 'rgba(0,0,0,.6)', padding: '2px 10px', borderRadius: '4px' }
   if (st === 'outline') return { ...base, textShadow: '1px 0 2px #000,-1px 0 2px #000,0 1px 2px #000,0 -1px 2px #000' }
   return base
@@ -282,8 +274,9 @@ const SETTING_CATS = [
 ]
 const activeCat = ref('set-general')
 function goCat(id) {
+  if (activeCat.value === id) return
   activeCat.value = id
-  document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  document.querySelector('.main')?.scrollTo({ top: 0, behavior: 'instant' })
 }
 onMounted(() => { resetAccent(); load() })
 </script>
@@ -303,7 +296,7 @@ onMounted(() => { resetAccent(); load() })
         >{{ c.label }}</button>
       </nav>
       <div class="settings-main">
-      <section id="set-general" class="setting-block glass">
+      <section v-if="activeCat === 'set-general'" id="set-general" class="setting-block glass">
         <h3>外观</h3>
         <div class="setting-row">
           <div class="sr-info"><b>媒体库虚拟滚动</b><small>大媒体库只渲染可见行，滚动更顺；关闭回退普通网格</small></div>
@@ -315,13 +308,13 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <section class="setting-block glass">
+      <section v-if="activeCat === 'set-general'" class="setting-block glass">
         <h3>首页栏目</h3>
         <p>继续观看 / 收藏 / 我的栏目 / 最新入库 / 媒体库的顺序与显隐，在首页编辑模式里拖动编排。</p>
         <UiButton variant="secondary" @click="navigate('home', { editNonce: Date.now() })">✎ 编辑首页栏目</UiButton>
       </section>
 
-      <section class="setting-block glass">
+      <section v-if="activeCat === 'set-general'" class="setting-block glass">
         <h3>DuckLog 观看记录</h3>
         <p>登录后播放记录会同步到 DuckLog，点登录打开系统浏览器授权即可。</p>
         <div class="duck-status-row">
@@ -336,7 +329,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <section id="set-network" class="setting-block glass">
+      <section v-if="activeCat === 'set-network'" id="set-network" class="setting-block glass">
         <h3>网络设置</h3>
         <p>开启后所有网络请求都走代理：服务器、图片、弹幕、观看记录与播放流，没有例外。默认使用系统代理，保存后立即生效。</p>
         <div class="setting-row">
@@ -346,7 +339,7 @@ onMounted(() => { resetAccent(); load() })
         <div class="setting-row" :class="{ off: form.proxy_mode !== 'custom' }">
           <div class="sr-info"><b>代理地址</b><small>http:// 或 socks5://，可带账号密码</small></div>
           <div class="field" style="flex:1;min-width:260px;max-width:480px;margin-bottom:0">
-            <UiInput v-model="form.proxy_url" class="max-w-72" type="password" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false" aria-label="代理地址" :disabled="form.proxy_mode !== 'custom'" />
+            <UiInput v-model="form.proxy_url" class="max-w-72" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" spellcheck="false" aria-label="代理地址" :disabled="form.proxy_mode !== 'custom'" />
           </div>
           <UiButton variant="ghost" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试连接' }}</UiButton>
         </div>
@@ -362,7 +355,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <section id="set-video" class="setting-block glass">
+      <section v-if="activeCat === 'set-video'" id="set-video" class="setting-block glass">
         <h3>Anime4K 默认档位</h3>
         <p>开始播放时默认应用的超分档位（详情页预选「自动」时生效）；播放中按 A 键可随时切换。动漫内容建议开启。</p>
         <Anime4kPicker
@@ -374,7 +367,7 @@ onMounted(() => { resetAccent(); load() })
         <p>播放器内手动切换的档位与开关会被记住，下次自动沿用。</p>
       </section>
 
-      <section class="setting-block glass">
+      <section v-if="activeCat === 'set-video'" class="setting-block glass">
         <h3>视频设置</h3>
         <p>硬件解码与输出选项，下次播放生效。</p>
         <div class="setting-row">
@@ -391,7 +384,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <section id="set-subtitle" class="setting-block glass">
+      <section v-if="activeCat === 'set-subtitle'" id="set-subtitle" class="setting-block glass">
         <h3>字幕样式</h3>
         <p>字幕样式下次播放生效（主/副字幕共用同一套样式）。</p>
         <div class="setting-row">
@@ -401,12 +394,12 @@ onMounted(() => { resetAccent(); load() })
           <input v-model="form.sub_color" type="color" class="set-color" aria-label="主字幕颜色" />
         </div>
         <div class="style-preview sub-preview" aria-hidden="true">
-          <span :style="subPreviewStyle(1)">主字幕预览：这是一句台词</span>
-          <span :style="subPreviewStyle(1)">Secondary subtitle preview</span>
+          <span :style="subPreviewStyle()">主字幕预览：这是一句台词</span>
+          <span :style="subPreviewStyle()">Secondary subtitle preview</span>
         </div>
       </section>
 
-      <section id="set-danmu" class="setting-block glass">
+      <section v-if="activeCat === 'set-danmu'" id="set-danmu" class="setting-block glass">
         <h3>弹幕</h3>
         <p>播放时从弹幕接口拉取并滚动显示。接口地址留空使用内置默认，也可填自定义地址。</p>
         <div class="setting-row">
@@ -475,7 +468,7 @@ onMounted(() => { resetAccent(); load() })
         <p class="compat-note">兼容弹幕 API：内置默认（留空）或任意 danmu-api 兼容服务根地址，填入上方「接口地址」即可。</p>
       </section>
 
-<section id="set-cache" class="setting-block glass">
+<section v-if="activeCat === 'set-cache'" id="set-cache" class="setting-block glass">
         <h3>储存与缓存</h3>
         <p>已用空间为真实目录统计；清理只删缓存文件，不动账号与配置。</p>
         <div class="setting-row">
@@ -509,7 +502,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <section id="set-about" class="setting-block glass">
+      <section v-if="activeCat === 'set-about'" id="set-about" class="setting-block glass">
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
         <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
@@ -530,9 +523,12 @@ onMounted(() => { resetAccent(); load() })
         </div>
       </section>
 
-      <UiButton size="lg" :disabled="saving" @click="save()">
-        {{ saving ? '保存中…' : '保存设置' }}
-      </UiButton>
+      <div class="settings-savebar">
+        <span class="savebar-hint">改动在保存后生效，切换分类不会丢失</span>
+        <UiButton size="lg" :disabled="saving" @click="save()">
+          {{ saving ? '保存中…' : '保存设置' }}
+        </UiButton>
+      </div>
       </div>
     </div>
   </div>

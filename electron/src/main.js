@@ -19,7 +19,7 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
-const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker } = require('electron')
+const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker, dialog, Notification } = require('electron')
 const log = require('electron-log/main')
 log.initialize()
 log.transports.file.level = 'info'
@@ -345,6 +345,18 @@ function registerIpc() {
   ipcMain.handle('yiemby:window:is-maximized', () => !!win()?.isMaximized())
   ipcMain.handle('yiemby:window:get-state', () => (win() ? windowStatePayload(win()) : null))
   ipcMain.handle('yiemby:window:get-native-handle', () => (win() ? nativeHandleString(win()) : null))
+  // 设置页截图目录选择（0.6.10 前走 Tauri dialog 插件，Electron 下是摆设）
+  ipcMain.handle('yiemby:pick-directory', async () => {
+    const opts = { properties: ['openDirectory'], title: '选择截图保存目录' }
+    const r = win() ? await dialog.showOpenDialog(win(), opts) : await dialog.showOpenDialog(opts)
+    return r.canceled || !r.filePaths.length ? null : r.filePaths[0]
+  })
+  // 系统通知（更新提醒；0.6.10 前走 Tauri notification 插件，Electron 下静默失效）
+  ipcMain.handle('yiemby:notify', (_evt, title, body) => {
+    if (!Notification.isSupported()) return false
+    new Notification({ title: String(title || '壹Emby'), body: String(body || '') }).show()
+    return true
+  })
 }
 
 // ---------------------------------------------------------------- app

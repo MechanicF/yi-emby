@@ -295,6 +295,40 @@ pub struct DetailDto {
     pub trickplay: Option<TrickplayDto>,
 }
 
+/// 跨服同资源匹配的身份（前端详情已加载的字段；后端只查已添加服务器）。
+#[derive(Debug, Clone, Default)]
+pub struct VersionIdentity {
+    pub name: String,
+    pub series_name: Option<String>,
+    pub item_type: String,
+    pub year: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+}
+
+/// 另一台服务器上的同一资源版本（详情页右侧列表一行）。
+#[derive(Debug, Clone, Serialize)]
+pub struct OtherVersionDto {
+    pub server_id: String,
+    pub server_name: String,
+    pub item_id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub year: Option<i64>,
+    /// "tmdb" 精确匹配 | "title" 标题+年份+类型匹配
+    pub match_kind: String,
+    pub season_number: Option<i64>,
+    pub episode_number: Option<i64>,
+    pub resume_ticks: i64,
+    pub progress_pct: Option<f64>,
+    /// 该版本媒体源概要（分辨率/HDR/编码/码率/体积/音轨字幕数都在里面）
+    pub sources: Vec<MediaSourceDto>,
+    /// 媒体源详情拉取失败（条目仍在，点进去看）
+    pub source_error: bool,
+}
+
 // ---------------------------------------------------------------------------
 // JSON 小助手
 // ---------------------------------------------------------------------------
@@ -734,6 +768,89 @@ pub fn map_media_source(ms: &Value) -> MediaSourceDto {
             .filter(|n| *n > 0)
             .or(video_bitrate.filter(|n| *n > 0)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 跨服同资源匹配（0.6.10）
+// ---------------------------------------------------------------------------
+
+/// 标题规范化：复用弹幕的繁简/全半角/去标点规范化，两边同口径。
+pub fn normalize_title(s: &str) -> String {
+    crate::danmaku::normalize_key(s)
+}
+
+fn year_compatible(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true, // 任一缺年份不一票否决，靠标题+类型
+    }
+}
+
+/// 候选与身份的匹配方式：TMDB 精确优先，其次标题+年份+类型。
+/// 剧集身份对 Series 候选、单集身份对 Episode 候选（季集必须对上）。
+pub fn version_match_kind(id: &VersionIdentity, cand: &ItemDto) -> Option<&'static str> {
+    let tmdb_hit = id.tmdb_id.is_some() && id.tmdb_id == cand.tmdb_id;
+    match id.item_type.as_str() {
+        "Movie" => {
+            if cand.item_type != "Movie" {
+                return None;
+            }
+            if tmdb_hit {
+                return Some("tmdb");
+            }
+            (normalize_title(&id.name) == normalize_title(&cand.name)
+                && !normalize_title(&id.name).is_empty()
+                && year_compatible(id.year, cand.year))
+            .then_some("title")
+        }
+        "Series" => {
+            if cand.item_type != "Series" {
+                return None;
+            }
+            if tmdb_hit {
+                return Some("tmdb");
+            }
+            (normalize_title(&id.name) == normalize_title(&cand.name)
+                && !normalize_title(&id.name).is_empty()
+                && year_compatible(id.year, cand.year))
+            .then_some("title")
+        }
+        "Episode" => {
+            if cand.item_type != "Episode" {
+                return None;
+            }
+            if id.season_number.is_none()
+                || id.episode_number.is_none()
+                || id.season_number != cand.season_number
+                || id.episode_number != cand.episode_number
+            {
+                return None;
+            }
+            if tmdb_hit {
+                return Some("tmdb");
+            }
+            let want = id.series_name.as_deref().unwrap_or(&id.name);
+            let got = cand.series_name.as_deref().unwrap_or(&cand.name);
+            (normalize_title(want) == normalize_title(got)
+                && !normalize_title(want).is_empty())
+            .then_some("title")
+        }
+        _ => None,
+    }
+}
+
+/// 剧集身份下，候选单集是否为当前季集（给版本行取媒体源/续播用）。
+pub fn episode_matches_identity(id: &VersionIdentity, cand: &ItemDto) -> bool {
+    if cand.item_type != "Episode"
+        || id.season_number.is_none()
+        || id.episode_number.is_none()
+        || id.season_number != cand.season_number
+        || id.episode_number != cand.episode_number
+    {
+        return false;
+    }
+    let got = cand.series_name.as_deref().unwrap_or(&cand.name);
+    normalize_title(&id.name) == normalize_title(got) && !normalize_title(&id.name).is_empty()
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,13 +1901,17 @@ impl EmbyClient {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<ItemDto>, String> {
+        self.search_with(query, POLICY_NORMAL)
+    }
+
+    fn search_with(&self, query: &str, policy: ReqPolicy) -> Result<Vec<ItemDto>, String> {
         let path = format!(
             "/Users/{}/Items?SearchTerm={}&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=60&Fields={}",
             self.user_id,
             url_encode(query),
             Self::FIELDS
         );
-        let v = self.get_json(&path, "搜索")?;
+        let v = self.get_json_policy(&path, "搜索", policy)?;
         Ok(arr(&v, "Items")
             .iter()
             .map(|item| self.map_item(item, None))
@@ -1807,13 +1928,23 @@ impl EmbyClient {
         fields: &str,
         action: &str,
     ) -> Result<Value, String> {
+        self.item_raw_with_policy(item_id, fields, action, POLICY_LONG)
+    }
+
+    fn item_raw_with_policy(
+        &self,
+        item_id: &str,
+        fields: &str,
+        action: &str,
+        policy: ReqPolicy,
+    ) -> Result<Value, String> {
         let path = format!(
             "/Users/{}/Items/{}?Fields={}",
             self.user_id,
             url_encode(item_id),
             fields
         );
-        match self.get_json_long(&path, action) {
+        match self.get_json_policy(&path, action, policy) {
             Ok(v) => Ok(v),
             Err(e) => {
                 if !fields.contains("Trickplay")
@@ -1833,7 +1964,7 @@ impl EmbyClient {
                     url_encode(item_id),
                     fallback_fields
                 );
-                self.get_json_long(&fallback_path, action)
+                self.get_json_policy(&fallback_path, action, policy)
             }
         }
     }
@@ -1845,6 +1976,113 @@ impl EmbyClient {
     /// 播放前条目信息（瘦身版，见 PLAY_FIELDS）。
     pub fn play_item_raw(&self, item_id: &str) -> Result<Value, String> {
         self.item_raw_with_fields(item_id, Self::PLAY_FIELDS, "获取播放信息")
+    }
+
+    /// 本服的同资源版本（0.6.10）：短超时搜索 + 匹配 + 拉媒体源概要。
+    /// 电影/单集同服多条目（多版本分开入库）最多回 3 条；剧集回 1 条，
+    /// 媒体源取当前季集那一集的（找不到该集则 sources 为空、条目仍在）。
+    pub fn other_versions(
+        &self,
+        server_id: &str,
+        server_name: &str,
+        id: &VersionIdentity,
+    ) -> Result<Vec<OtherVersionDto>, String> {
+        let query = if id.item_type == "Episode" {
+            id.series_name.as_deref().unwrap_or(&id.name)
+        } else {
+            &id.name
+        };
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let candidates = self.search_with(query, POLICY_OPTIONAL)?;
+        let mut matched: Vec<(&ItemDto, &'static str)> = candidates
+            .iter()
+            .filter_map(|c| version_match_kind(id, c).map(|k| (c, k)))
+            .collect();
+        // TMDB 精确排前
+        matched.sort_by_key(|(_, k)| if *k == "tmdb" { 0 } else { 1 });
+        if id.item_type == "Series" {
+            matched.truncate(1);
+        } else {
+            matched.truncate(3);
+        }
+        // 剧集：同批搜索结果里找当前季集，取它的媒体源/续播
+        let ep_match = if id.item_type == "Series" {
+            candidates.iter().find(|c| episode_matches_identity(id, c))
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for (cand, kind) in matched {
+            let (src_item, resume_ticks, progress_pct) = match (id.item_type.as_str(), ep_match) {
+                ("Series", Some(ep)) => (ep, ep.resume_ticks, ep.progress_pct),
+                _ => (cand, cand.resume_ticks, cand.progress_pct),
+            };
+            let (sources, source_error) = if id.item_type == "Series" && ep_match.is_none() {
+                (Vec::new(), false)
+            } else {
+                match self.item_raw_with_policy(
+                    &src_item.id,
+                    Self::DETAIL_FIELDS,
+                    "获取版本信息",
+                    POLICY_OPTIONAL,
+                ) {
+                    Ok(raw) => (self.map_detail(&raw).media_sources, false),
+                    Err(e) => {
+                        util::log(&format!(
+                            "[versions] {server_name} 版本媒体源拉取失败: {e}"
+                        ));
+                        (Vec::new(), true)
+                    }
+                }
+            };
+            out.push(OtherVersionDto {
+                server_id: server_id.to_string(),
+                server_name: server_name.to_string(),
+                item_id: cand.id.clone(),
+                name: cand.name.clone(),
+                item_type: cand.item_type.clone(),
+                year: cand.year,
+                match_kind: kind.to_string(),
+                season_number: id.season_number,
+                episode_number: id.episode_number,
+                resume_ticks,
+                progress_pct,
+                sources,
+                source_error,
+            });
+        }
+        // 只有单集命中、剧集条目没搜到：也给一行（点进去是单集详情）
+        if out.is_empty() && id.item_type == "Series" {
+            if let Some(ep) = ep_match {
+                let (sources, source_error) = match self.item_raw_with_policy(
+                    &ep.id,
+                    Self::DETAIL_FIELDS,
+                    "获取版本信息",
+                    POLICY_OPTIONAL,
+                ) {
+                    Ok(raw) => (self.map_detail(&raw).media_sources, false),
+                    Err(_) => (Vec::new(), true),
+                };
+                out.push(OtherVersionDto {
+                    server_id: server_id.to_string(),
+                    server_name: server_name.to_string(),
+                    item_id: ep.id.clone(),
+                    name: ep.series_name.clone().unwrap_or_else(|| ep.name.clone()),
+                    item_type: "Episode".to_string(),
+                    year: ep.year,
+                    match_kind: "title".to_string(),
+                    season_number: id.season_number,
+                    episode_number: id.episode_number,
+                    resume_ticks: ep.resume_ticks,
+                    progress_pct: ep.progress_pct,
+                    sources,
+                    source_error,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub fn seasons(&self, series_id: &str) -> Result<Vec<ItemDto>, String> {
@@ -2435,6 +2673,50 @@ mod tests {
         ],"TotalRecordCount":1}"#).unwrap();
         let libs = test_client().parse_items_envelope(&views);
         assert_eq!(libs[0].item_type, "CollectionFolder");
+    }
+
+    #[test]
+    fn version_match_tmdb_title_and_episode() {
+        let cand = |name: &str, ty: &str, year: Option<i64>, tmdb: Option<i64>| ItemDto {
+            id: "x".into(), name: name.into(), item_type: ty.into(), year,
+            overview: None, poster_url: None, backdrop_url: None, logo_url: None,
+            rating: None, runtime_min: None, progress_pct: None, resume_ticks: 0,
+            series_name: None, season_number: None, episode_number: None,
+            tmdb_id: tmdb, genres: vec![], is_anime: false, is_favorite: false,
+            played: false, child_count: None, critic_rating: None,
+            official_rating: None, collection_type: None, premiere_date: None,
+            last_played_date: None, server_id: None, server_name: None,
+        };
+        let movie = VersionIdentity {
+            name: "飞驰人生".into(), item_type: "Movie".into(),
+            year: Some(2019), tmdb_id: Some(577720), ..Default::default()
+        };
+        // TMDB 精确：标题写法不同也命中
+        assert_eq!(version_match_kind(&movie, &cand("Pegasus", "Movie", Some(2019), Some(577720))), Some("tmdb"));
+        // 标题+年份：繁简/标点差异规范化后命中
+        assert_eq!(version_match_kind(&movie, &cand("飛馳人生", "Movie", Some(2019), None)), Some("title"));
+        // 同名不同年份（翻拍）不命中；类型不同不命中
+        assert_eq!(version_match_kind(&movie, &cand("飞驰人生", "Movie", Some(2024), None)), None);
+        assert_eq!(version_match_kind(&movie, &cand("飞驰人生", "Series", Some(2019), Some(577720))), None);
+        // 单集：季集必须对上
+        let ep_id = VersionIdentity {
+            name: "第 3 集".into(), series_name: Some("繁花".into()),
+            item_type: "Episode".into(), season_number: Some(1),
+            episode_number: Some(3), ..Default::default()
+        };
+        let mut ep = cand("第3集", "Episode", Some(2023), None);
+        ep.series_name = Some("繁花".into());
+        ep.season_number = Some(1);
+        ep.episode_number = Some(3);
+        assert_eq!(version_match_kind(&ep_id, &ep), Some("title"));
+        ep.episode_number = Some(4);
+        assert_eq!(version_match_kind(&ep_id, &ep), None);
+        // 剧集身份找当前集
+        let series_id = VersionIdentity {
+            name: "繁花".into(), item_type: "Series".into(),
+            season_number: Some(1), episode_number: Some(4), ..Default::default()
+        };
+        assert!(episode_matches_identity(&series_id, &ep));
     }
 
     #[test]

@@ -54,6 +54,8 @@ export const api = {
   cacheStats: () => call('cache_stats'),
   clearCache: (kind) => call('clear_cache', { kind }),
   getDetail: (itemId) => call('get_detail', { itemId }, { item_id: itemId }),
+  // 其他服务器版本（0.6.10）：跨已添加服务器找同一资源，异步不阻塞详情
+  otherVersions: (identity) => call('get_other_versions', identity, identity),
   getSeasons: (seriesId) => call('get_seasons', { seriesId }, { series_id: seriesId }),
   getEpisodes: (seriesId, seasonId) =>
     call('get_episodes', { seriesId, seasonId }, { series_id: seriesId, season_id: seasonId }),
@@ -88,6 +90,21 @@ export const api = {
   installUpdate: () => call('install_update'),
   cancelUpdate: () => call('cancel_update').catch(() => {}),
   testProxy: (proxyUrl) => call('test_proxy', { proxyUrl: proxyUrl || null }),
+  pickDirectory: async () => {
+    if (isElectron) return window.yiemby?.pickDirectory?.() ?? null
+    if (!isTauri) return null
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    const dir = await open({ directory: true, multiple: false, title: '选择截图保存目录' })
+    return typeof dir === 'string' && dir ? dir : null
+  },
+  notify: async (title, body) => {
+    if (isElectron) return window.yiemby.notify(title, body)
+    if (!isTauri) return false
+    const n = await import('@tauri-apps/plugin-notification')
+    if (!(await n.isPermissionGranted())) await n.requestPermission()
+    n.sendNotification({ title, body })
+    return true
+  },
   ducklogLogin: () => call('ducklog_login'),
   ducklogLogout: () => call('ducklog_logout'),
 

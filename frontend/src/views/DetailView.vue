@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { api } from '../api/client.js'
-import { store, navigate, goBack, toast } from '../store.js'
+import { store, navigate, goBack, toast, activeServer, serverDisplayName } from '../store.js'
 import { applyAccentFromImage } from '../utils/color.js'
 import {
   fmtRuntime, fmtClock, ticksToSec, episodeShort, epTitle,
@@ -14,7 +14,11 @@ import Anime4kPicker from '../components/Anime4kPicker.vue'
 import FallbackImg from '../components/FallbackImg.vue'
 import EmptyState from '../components/EmptyState.vue'
 
-const props = defineProps({ itemId: { type: String, required: true } })
+const props = defineProps({
+  itemId: { type: String, required: true },
+  // 版本切换/返回时条目所属服务器；与当前服不一致时 load 先切服
+  serverId: { type: String, default: '' },
+})
 
 const loading = ref(true)
 const error = ref('')
@@ -180,6 +184,22 @@ onBeforeUnmount(saveDetailCache)
 async function load() {
   const gen = ++loadGeneration
   const itemId = props.itemId
+  // 版本切换/返回：条目所属服与当前服不一致时先切服，
+  // 图片/分集/弹幕/续播都跟随新服（详情缓存按服分槽）
+  if (props.serverId && activeServer()?.id !== props.serverId) {
+    try {
+      await api.setActiveServer(props.serverId)
+      store.servers = store.servers.map((s) => ({ ...s, active: s.id === props.serverId }))
+      store.views = []
+      store.resumeCount = null
+      store.favoritesCount = null
+    } catch (e) {
+      error.value = e.message || '切换服务器失败'
+      loading.value = false
+      return
+    }
+    if (gen !== loadGeneration || itemId !== props.itemId) return
+  }
   const cached = store.detailCache[cacheKey()]
   if (cached?.detail) {
     // 秒回：先渲染缓存（保留季/选集/滚动），后台静默刷新进度
@@ -332,6 +352,99 @@ const resourceBadges = computed(() =>
     anime4k: preAnime4k.value !== 'off' && preAnime4k.value !== 'auto'
       ? ANIME4K_OPTIONS.find((a) => a.v === preAnime4k.value)?.label : '',
   }))
+
+// ---- 其他服务器版本（0.6.10）：异步查全服同资源，不阻塞详情首屏 ----
+const otherVersions = ref([])
+const otherFailed = ref([])
+const otherLoading = ref(false)
+const switchingVersionId = ref(null)
+let otherGeneration = 0
+const versionIdentity = computed(() => {
+  const d = detail.value
+  if (!d || !['Movie', 'Series', 'Episode'].includes(d.type)) return null
+  const target = mainTarget.value
+  return {
+    name: d.type === 'Episode' ? (d.series_name || d.name) : d.name,
+    seriesName: d.series_name || null,
+    itemType: d.type,
+    year: d.year ?? null,
+    tmdbId: d.tmdb_id ?? null,
+    seasonNumber: d.type === 'Series' ? (target?.season_number ?? null) : (d.season_number ?? null),
+    episodeNumber: d.type === 'Series' ? (target?.episode_number ?? null) : (d.episode_number ?? null),
+    currentServerId: props.serverId || activeServer()?.id || null,
+  }
+})
+async function loadOtherVersions() {
+  const identity = versionIdentity.value
+  const gen = ++otherGeneration
+  if (!identity || (store.servers?.length || 0) < 2) {
+    otherVersions.value = []
+    otherFailed.value = []
+    otherLoading.value = false
+    return
+  }
+  otherLoading.value = true
+  try {
+    const r = await api.otherVersions(identity)
+    if (gen !== otherGeneration) return
+    otherVersions.value = r?.versions || []
+    otherFailed.value = r?.failed || []
+  } catch {
+    if (gen === otherGeneration) { otherVersions.value = []; otherFailed.value = [] }
+  } finally {
+    if (gen === otherGeneration) otherLoading.value = false
+  }
+}
+watch(versionIdentity, loadOtherVersions, { deep: true })
+
+function bestSource(sources) {
+  if (!sources?.length) return null
+  return [...sources].sort((a, b) =>
+    (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0))[0]
+}
+function versionSummary(v) {
+  const src = bestSource(v.sources)
+  if (!src) return v.source_error ? '版本信息暂时拉不到，点进去看' : '该服有此资源'
+  const parts = [
+    resolutionLabel(src.width, src.height),
+    src.hdr,
+    codecLabel(src.video_codec),
+    fmtBitrate(src.bitrate),
+    fmtBytes(src.size_bytes),
+  ].filter(Boolean)
+  const tracks = [
+    src.audio_tracks?.length ? `音轨 ${src.audio_tracks.length}` : '',
+    src.subtitle_tracks?.length ? `字幕 ${src.subtitle_tracks.length}` : '',
+  ].filter(Boolean).join(' · ')
+  return [parts.join(' · '), tracks].filter(Boolean).join(' ｜ ')
+}
+const currentVersionSummary = computed(() =>
+  versionSummary({ sources: resourceItem.value?.media_sources || [] }))
+
+// 点击版本：切到该服该条目详情（不直接播放，先看清版本再播）。
+// 历史里存原服+原条目，返回时 load 按 serverId 切回原服。
+async function switchVersion(v) {
+  if (switchingVersionId.value) return
+  switchingVersionId.value = v.server_id + ':' + v.item_id
+  try {
+    const fromServerId = activeServer()?.id || props.serverId || ''
+    await api.setActiveServer(v.server_id)
+    store.servers = store.servers.map((s) => ({ ...s, active: s.id === v.server_id }))
+    store.views = []
+    store.resumeCount = null
+    store.favoritesCount = null
+    store.history.push({
+      name: 'detail',
+      params: { itemId: props.itemId, serverId: fromServerId },
+    })
+    toast(`已切换到 ${v.server_name} 的版本`)
+    navigate('detail', { itemId: v.item_id, serverId: v.server_id }, { replace: true })
+  } catch (e) {
+    toast(e.message || '切换版本失败', 'error')
+  } finally {
+    switchingVersionId.value = null
+  }
+}
 </script>
 
 <template>
@@ -478,6 +591,49 @@ const resourceBadges = computed(() =>
             <p v-else class="resource-empty">
               暂无资源信息（服务器未返回媒体源），仍可直接播放，轨道在播放页选择。
             </p>
+
+            <!-- 其他服务器版本：查到才显示，单服/查不到不占位 -->
+            <div
+              v-if="otherLoading || otherVersions.length || otherFailed.length"
+              class="other-versions"
+            >
+              <div class="ov-head">
+                <span>其他服务器版本</span>
+                <span v-if="otherLoading" class="ov-loading">查找中…</span>
+                <span v-else-if="otherVersions.length" class="ov-count">{{ otherVersions.length }} 个</span>
+              </div>
+              <div v-if="otherVersions.length" class="ov-list">
+                <div class="ov-row current" aria-current="true">
+                  <div class="ov-main">
+                    <span class="ov-server">{{ serverDisplayName(activeServer()) }}</span>
+                    <span class="ov-badge current-badge">当前版本</span>
+                  </div>
+                  <div v-if="currentVersionSummary" class="ov-summary">{{ currentVersionSummary }}</div>
+                </div>
+                <button
+                  v-for="v in otherVersions"
+                  :key="`${v.server_id}:${v.item_id}`"
+                  class="ov-row"
+                  :disabled="!!switchingVersionId"
+                  :title="`切换到 ${v.server_name} 的这个版本`"
+                  @click="switchVersion(v)"
+                >
+                  <div class="ov-main">
+                    <span class="ov-server">{{ v.server_name }}</span>
+                    <span class="ov-badge">{{ v.match_kind === 'tmdb' ? 'TMDB 匹配' : '标题匹配' }}</span>
+                    <span v-if="v.sources?.length > 1" class="ov-badge plain">{{ v.sources.length }} 个版本</span>
+                    <span class="ov-go">{{ switchingVersionId === v.server_id + ':' + v.item_id ? '切换中…' : '切换 ›' }}</span>
+                  </div>
+                  <div class="ov-summary">{{ versionSummary(v) }}</div>
+                  <div v-if="v.progress_pct != null" class="ov-progress">
+                    已观看 {{ Math.round(v.progress_pct) }}%
+                  </div>
+                </button>
+              </div>
+              <p v-for="f in otherFailed" :key="f.server_name" class="ov-failed">
+                {{ f.server_name }} {{ f.reason }}
+              </p>
+            </div>
           </aside>
         </div>
       </div>

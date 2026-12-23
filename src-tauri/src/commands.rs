@@ -668,6 +668,162 @@ pub async fn get_detail(
     .await
 }
 
+#[derive(Serialize)]
+pub struct FailedServerDto {
+    pub server_name: String,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct OtherVersionsDto {
+    pub versions: Vec<emby::OtherVersionDto>,
+    pub failed: Vec<FailedServerDto>,
+}
+
+/// 其他服务器版本（0.6.10）：跨已添加服务器找同一资源，详情页右侧列表。
+/// 全服并行、总截止 9s；慢服/失败降级进 failed 标注，不拖详情首屏
+/// （前端异步调用）。当前服不在结果里（前端自己拼当前行高亮）。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn get_other_versions(
+    state: State<'_, AppState>,
+    name: String,
+    series_name: Option<String>,
+    item_type: String,
+    year: Option<i64>,
+    tmdb_id: Option<i64>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    current_server_id: Option<String>,
+) -> Result<OtherVersionsDto, String> {
+    let st = state.inner().clone();
+    blocking(move || {
+        let (servers, active_id) = {
+            let cfg = st.config.lock().unwrap();
+            (cfg.servers.clone(), cfg.active_server_id.clone())
+        };
+        let identity = emby::VersionIdentity {
+            name,
+            series_name,
+            item_type,
+            year,
+            tmdb_id,
+            season_number,
+            episode_number,
+        };
+        // DS P3：按详情页所在服过滤（深链/返回时可能非 active），缺省回退 active
+        let exclude_id = current_server_id.filter(|x| !x.is_empty()).or(active_id);
+        let others: Vec<_> = servers
+            .into_iter()
+            .filter(|s| Some(s.id.as_str()) != exclude_id.as_deref())
+            .collect();
+        if others.is_empty() {
+            return Ok(OtherVersionsDto { versions: Vec::new(), failed: Vec::new() });
+        }
+        let device_id = st.device_id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for server in &others {
+            let tx = tx.clone();
+            let server = server.clone();
+            let identity = identity.clone();
+            let device_id = device_id.clone();
+            std::thread::spawn(move || {
+                // DS P2：显示名优先级与全站一致（用户填写 > 自报 > 用户名@主机）
+                let host = server
+                    .address
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(&server.address)
+                    .split('/')
+                    .next()
+                    .unwrap_or(&server.address)
+                    .to_string();
+                let display = emby::resolve_display_name(
+                    &server.name,
+                    server.server_name.as_deref(),
+                    &format!("{} @ {}", server.username, host),
+                );
+                let r = EmbyClient::from_server(&server, &device_id)
+                    .other_versions(&server.id, &display, &identity);
+                // DS P2：回传 server.id 去重，重名服不互相吞降级标注
+                let _ = tx.send((server.id.clone(), display, r));
+            });
+        }
+        drop(tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(9);
+        let mut versions = Vec::new();
+        let mut failed = Vec::new();
+        let mut answered: Vec<String> = Vec::new();
+        while answered.len() < others.len() {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remain) {
+                Ok((sid, _display, Ok(mut vs))) => {
+                    answered.push(sid);
+                    versions.append(&mut vs);
+                }
+                Ok((sid, display, Err(e))) => {
+                    util::log(&format!("[versions] {display} 查询失败，跳过: {e}"));
+                    answered.push(sid);
+                    failed.push(FailedServerDto {
+                        server_name: display,
+                        reason: if e.contains("超时") {
+                            "响应超时，已跳过".to_string()
+                        } else {
+                            "查询失败，已跳过".to_string()
+                        },
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+        for server in &others {
+            if !answered.contains(&server.id) {
+                let host = server
+                    .address
+                    .split("://")
+                    .nth(1)
+                    .unwrap_or(&server.address)
+                    .split('/')
+                    .next()
+                    .unwrap_or(&server.address)
+                    .to_string();
+                let display = emby::resolve_display_name(
+                    &server.name,
+                    server.server_name.as_deref(),
+                    &format!("{} @ {}", server.username, host),
+                );
+                util::log(&format!("[versions] {display} 超过总截止，已跳过"));
+                failed.push(FailedServerDto {
+                    server_name: display,
+                    reason: "响应超时，已跳过".to_string(),
+                });
+            }
+        }
+        // TMDB 精确在前，其次分辨率/码率高的在前
+        versions.sort_by(|a, b| {
+            let rank = |v: &emby::OtherVersionDto| if v.match_kind == "tmdb" { 0 } else { 1 };
+            let best = |v: &emby::OtherVersionDto| {
+                v.sources
+                    .iter()
+                    .map(|s| (s.height.unwrap_or(0), s.bitrate.unwrap_or(0)))
+                    .max()
+                    .unwrap_or((0, 0))
+            };
+            rank(a).cmp(&rank(b)).then(best(b).cmp(&best(a)))
+        });
+        util::log(&format!(
+            "[versions] {} 个版本，{} 台服降级",
+            versions.len(),
+            failed.len()
+        ));
+        Ok(OtherVersionsDto { versions, failed })
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn get_seasons(
     state: State<'_, AppState>,

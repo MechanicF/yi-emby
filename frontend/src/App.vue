@@ -41,7 +41,7 @@ const viewKey = computed(() => {
   switch (r.name) {
     case 'home': return `home-${store.homeEpoch}`
     case 'library': return `library-${store.homeEpoch}-${r.params.parentId}`
-    case 'detail': return `detail-${store.homeEpoch}-${r.params.itemId}`
+    case 'detail': return `detail-${r.params.serverId || store.homeEpoch}-${r.params.itemId}`
     case 'search': return 'search'
     default: return `${r.name}-${store.homeEpoch}`
   }
@@ -301,6 +301,7 @@ watch(() => effectiveRoute.value.name, async (name) => {
         <DetailView
           v-else-if="effectiveRoute.name === 'detail'"
           :item-id="effectiveRoute.params.itemId"
+          :server-id="effectiveRoute.params.serverId || ''"
         />
         <ServersView v-else-if="effectiveRoute.name === 'servers'" />
         <SettingsView v-else-if="effectiveRoute.name === 'settings'" />

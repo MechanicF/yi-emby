@@ -516,6 +516,27 @@ export const mock = {
       trickplay: trickplayFor(base),
     }
   },
+  async get_other_versions({ name, series_name, item_type, year, tmdb_id, season_number, episode_number }) {
+    await delay(500)
+    const act = servers.find((s) => s.active)
+    const other = servers.find((s) => !s.active)
+    if (!other) return { versions: [], failed: [] }
+    const item = items.find((i) => i.name === (item_type === 'Episode' ? series_name : name))
+    if (!item) return { versions: [], failed: [] }
+    const srcItem = item_type === 'Movie' ? item : { ...item, type: 'Episode', series_name: item.name, season_number: season_number ?? 1, episode_number: episode_number ?? 1 }
+    return {
+      versions: [{
+        server_id: other.id, server_name: other.server_name || other.name,
+        item_id: item.id, name: item.name, type: item.type, year: item.year,
+        match_kind: tmdb_id && item.tmdb_id === tmdb_id ? 'tmdb' : 'title',
+        season_number: season_number ?? null, episode_number: episode_number ?? null,
+        resume_ticks: Math.round(1800 * 10_000_000), progress_pct: 42,
+        sources: mediaSources(srcItem).slice(0, 1).map((s) => ({ ...s, id: 'ms-other', width: 1920, height: 1080, hdr: null, size_bytes: Math.round(8.4 * 1024 ** 3), bitrate: 16_000_000 })),
+        source_error: false,
+      }],
+      failed: [],
+    }
+  },
   async get_seasons({ series_id }) {
     await delay()
     const series = findItem(series_id)

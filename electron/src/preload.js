@@ -69,6 +69,8 @@ contextBridge.exposeInMainWorld('yiemby', {
    * Resolves with the sidecar's `result`, rejects with Error(error).
    */
   invoke: (cmd, args) => ipcRenderer.invoke('yiemby:invoke', cmd, args ?? {}),
+  pickDirectory: () => ipcRenderer.invoke('yiemby:pick-directory'),
+  notify: (title, body) => ipcRenderer.invoke('yiemby:notify', title, body),
   // 播放菜单浮层窗口（覆盖 mpv，不挤压 video rect）
   menu: {
     show: (model) => ipcRenderer.invoke('yiemby:menu:show', model),
