@@ -185,22 +185,32 @@ const closing = ref(false) // 关闭瞬间清黑层（0.6.21），不等停播�
 // 0.6.20 根因补强：恢复时 mpv 子窗占焦点，主窗 focused=false，
 // 旧 window-state 处理把 restore 当失焦只清计时不重显——见下方监听。
 let restorePokeTimers = []
+// 0.6.23 迟到 blur 守卫：恢复瞬间焦点常转到 mpv 子窗，主窗随后收到
+// blur——这不是用户切走，不能清掉恢复补显/暂停计时把控件打回隐藏。
+// 恢复后 2.5s 内的 blur 一律忽略（真 Alt-Tab 切走也只是让 6s 停留
+// 计时在后台跑完，回来时 restore/focus 会重新补显，无副作用）。
+// minimize/hide/visibility hidden 是确定的切走，不受守卫影响。
+let restoreGuardUntil = 0
 function onFocusRestore() {
   if (disposed || leaving) return
+  restoreGuardUntil = Date.now() + 2500
   pokeUi(6000)
   reportRectBurst()
-  // 焦点事件可能早于窗口真正可见/重绘，再补两次重显兜底
+  // 焦点事件可能早于窗口真正可见/重绘，再补两次重显兜底；
+  // 补显时一并强制重贴 rect（子窗可能在恢复动画后才被撑满）
   restorePokeTimers.forEach(clearTimeout)
   restorePokeTimers = [350, 1200].map((ms) => setTimeout(() => {
-    if (!disposed && !leaving && !document.hidden) pokeUi(6000)
+    if (!disposed && !leaving && !document.hidden) { pokeUi(6000); reportRect(true) }
   }, ms))
 }
-function onBlurPause() {
+function onBlurPause(source = 'blur') {
+  if (source === 'blur' && Date.now() < restoreGuardUntil) return
   clearTimeout(hideTimer)
   restorePokeTimers.forEach(clearTimeout)
   restorePokeTimers = []
 }
-function onVisibility() { if (document.hidden) onBlurPause(); else onFocusRestore() }
+function onWindowBlur() { onBlurPause('blur') }
+function onVisibility() { if (document.hidden) onBlurPause('hide'); else onFocusRestore() }
 function onPointerMove() { pokeUi() } // 不能直传 pokeUi：event 会被当 holdMs
 function pokeUi(holdMs = 3000) {
   if (!Number.isFinite(holdMs)) holdMs = 3000
@@ -216,14 +226,23 @@ function pokeUi(holdMs = 3000) {
 // 队列折叠动画期间 ResizeObserver 每帧触发，mpv 跟随动画平滑缩放；
 // 静止时重复调用零 invoke。burst 在关键时机多点补报兜底
 // （动画/全屏切换的最终尺寸可能晚于单次测量）。
+// 0.6.23 切窗根因：切窗回来 DOM rect 没变，去重把 burst 全部挡掉，
+// 后端收不到重贴指令，mpv 子窗被系统撑满客户区后盖住顶/底栏且
+// 再也贴不回去。force=true 绕过去重强制上报（后端 set_video_rect
+// 每次都 apply，changed 只管日志，无后端去重挡路；停播后后端
+// rect_accepting/epoch 守卫拒绝，不会复活已关闭子窗）。
 let lastRectKey = ''
 let rectQueued = false
-function reportRect() {
-  if (rectQueued || disposed) return
+let rectForcePending = false
+function reportRect(force = false) {
+  if (disposed || leaving) return
+  if (rectQueued) { if (force) rectForcePending = true; return }
   rectQueued = true
   requestAnimationFrame(() => {
     rectQueued = false
-    if (disposed || !videoArea.value) return
+    const forced = force || rectForcePending
+    rectForcePending = false
+    if (disposed || leaving || !videoArea.value) return
     const r = videoArea.value.getBoundingClientRect()
     const rect = {
       x: Math.round(r.x), y: Math.round(r.y),
@@ -233,19 +252,36 @@ function reportRect() {
     }
     if (rect.width <= 0 || rect.height <= 0) return
     const key = `${rect.x},${rect.y},${rect.width},${rect.height}`
-    if (key === lastRectKey) return
+    if (key === lastRectKey && !forced) return
     lastRectKey = key
     api.setVideoRect(rect).catch(() => { /* rect 上报绝不打断播放 UI */ })
   })
 }
+// burst 一律强制：关键时机（恢复/全屏/缩放收尾）DOM rect 往往没变，
+// 强制上报才能把可能被撑满/移位的子窗重贴回视频区。
 function reportRectBurst() {
-  for (const ms of [0, 80, 200, 400, 900]) setTimeout(reportRect, ms)
+  for (const ms of [0, 80, 200, 400, 900]) setTimeout(() => reportRect(true), ms)
 }
 let resizeTrailTimer = null
 function onWindowResize() {
   reportRect()
   clearTimeout(resizeTrailTimer)
   resizeTrailTimer = setTimeout(reportRectBurst, 250)
+}
+// 0.6.23 周期兜底校正：播放页存活且页面可见时每 1.5s 强制重贴一次。
+// 子窗被系统/驱动在任何未预见时机撑满或移位，最迟 1.5s 自愈；
+// IPC 成本一次 invoke/1.5s 可忽略。leaving/disposed/页面隐藏时不发，
+// 后端 rect_accepting 守卫兜底，停播后绝不复活子窗（0.6.21 黑层）。
+let rectHealTimer = null
+function startRectHeal() {
+  stopRectHeal()
+  rectHealTimer = setInterval(() => {
+    if (disposed || leaving || document.hidden || error.value) return
+    reportRect(true)
+  }, 1500)
+}
+function stopRectHeal() {
+  if (rectHealTimer) { clearInterval(rectHealTimer); rectHealTimer = null }
 }
 
 function applyMediaSource(ms) {
@@ -1024,7 +1060,7 @@ onMounted(async () => {
   document.addEventListener('pointermove', onPointerMove, { passive: true })
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('focus', onFocusRestore)
-  window.addEventListener('blur', onBlurPause)
+  window.addEventListener('blur', onWindowBlur)
   document.addEventListener('visibilitychange', onVisibility)
   document.addEventListener('fullscreenchange', reportRectBurst)
   if (videoArea.value && 'ResizeObserver' in window) {
@@ -1036,6 +1072,7 @@ onMounted(async () => {
     danmaku?.resize()
   }
   startDanmuClock() // 关弹幕时不跑 rAF，播放路径零影响
+  startRectHeal() // 0.6.23 子窗矩形周期兜底校正
   unlisteners.push(await api.on('player-state', ({ payload }) => {
     if (disposed || !payload) return
     // 快照守卫：旧代/同代旧 seq 是迟到事件，丢弃防状态回滚
@@ -1079,10 +1116,23 @@ onMounted(async () => {
     // 不能重显。无事件名时退回可见性判断。
     const evt = payload.event
     if (evt) {
-      if (['restore', 'show', 'focus', 'maximize', 'unmaximize', 'leave-full-screen'].includes(evt)) onFocusRestore()
-      else if (['blur', 'minimize', 'hide'].includes(evt)) onBlurPause()
+      // enter-full-screen 与 leave 同等对待（0.6.23 补：进全屏同样
+      // 要重显+强制重贴，此前漏了进全屏这一侧）
+      if (['restore', 'show', 'focus', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'].includes(evt)) onFocusRestore()
+      // resize 走 onWindowResize 的 trail 防抖（DS P2：交互缩放时
+      // 主进程 resize 高频触发，直接 burst 会排一串定时器/IPC）
+      else if (evt === 'resize') onWindowResize()
+      else if (evt === 'blur') onBlurPause('blur')
+      else if (['minimize', 'hide'].includes(evt)) onBlurPause(evt)
     } else if (payload.visible !== false && !payload.minimized) onFocusRestore()
-    else onBlurPause()
+    else onBlurPause('hide')
+  }))
+  // 0.6.23 视频区鼠标唤出：鼠标在 mpv 子窗上移动时 DOM 收不到
+  // pointermove，靠 sidecar 的 mouse-pos 上报 + 主进程光标轮询
+  // 双路发 player-pointer-activity（均已节流），这里只负责重显。
+  unlisteners.push(await api.on('player-pointer-activity', () => {
+    if (disposed || leaving || document.hidden) return
+    pokeUi()
   }))
   unlisteners.push(await api.on('media-key', ({ payload }) => { if (disposed) return; if (payload?.action === 'toggle') togglePause(); else if (payload?.action === 'next' && nextItem.value) playNext() }))
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
@@ -1122,13 +1172,14 @@ onBeforeUnmount(() => {
   restorePokeTimers.forEach(clearTimeout)
   clearTimeout(blackTimer)
   clearTimeout(resizeTrailTimer)
+  stopRectHeal()
   stopDanmuClock()
   destroyDanmaku()
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('yiemby-player-exit', exit)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('focus', onFocusRestore)
-  window.removeEventListener('blur', onBlurPause)
+  window.removeEventListener('blur', onWindowBlur)
   document.removeEventListener('visibilitychange', onVisibility)
   document.removeEventListener('fullscreenchange', reportRectBurst)
   resizeObserver?.disconnect()

@@ -656,6 +656,54 @@ pub fn rect_changed(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 视频区鼠标活动（0.6.23）：mpv mouse-pos -> player-pointer-activity
+// ---------------------------------------------------------------------------
+
+/// 解析 mouse-pos property-change 的 data：{"x":..,"y":..,"hover":bool}
+/// （mpv 0.40 IPC 实测格式；observe 后先推一帧当前值，合成 mouse
+/// 命令触发 property-change 时 hover=false——嵌入子窗形态下 hover
+/// 语义不可靠，故不拿 hover 做硬门：坐标变化本身只在鼠标位于 mpv
+/// 窗口上时发生，移出窗口不会再有变化事件）。
+pub fn parse_mouse_pos(data: &Value) -> Option<(f64, f64, bool)> {
+    let x = data.get("x")?.as_f64()?;
+    let y = data.get("y")?.as_f64()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let hover = data.get("hover").and_then(|h| h.as_bool()).unwrap_or(false);
+    Some((x, y, hover))
+}
+
+/// mouse-pos 节流门（纯逻辑，可单测）：首次采样只建基线不发；
+/// 相对上次已发坐标移动 >=2px 且距上次发送 >=200ms 才发。
+/// 未发时不更新基线，慢速漂移可累积到阈值；不刷日志、不动
+/// player-state 快照 seq（独立事件 player-pointer-activity）。
+#[derive(Debug, Default)]
+pub struct MousePosGate {
+    last_sent: Option<(f64, f64)>,
+    last_emit_ms: u64,
+}
+
+impl MousePosGate {
+    pub fn should_emit(&mut self, x: f64, y: f64, now_ms: u64) -> bool {
+        let Some((lx, ly)) = self.last_sent else {
+            self.last_sent = Some((x, y));
+            self.last_emit_ms = now_ms;
+            return false;
+        };
+        if (x - lx).abs() < 2.0 && (y - ly).abs() < 2.0 {
+            return false;
+        }
+        if now_ms.saturating_sub(self.last_emit_ms) < 200 {
+            return false;
+        }
+        self.last_sent = Some((x, y));
+        self.last_emit_ms = now_ms;
+        true
+    }
+}
+
 /// CSS px rect -> 父窗口客户区物理 px rect（纯逻辑，可单测）。
 /// WebView2 getBoundingClientRect 是 CSS px，SetWindowPos 子窗口坐标
 /// 是物理 px，两者靠 scale 换算；150% 缩放（DPI 144，真机实测）下
@@ -1488,6 +1536,8 @@ pub fn start(
             (10, "demuxer-cache-duration"),
             (11, "track-list"),
             (12, "secondary-sid"),
+            // 0.6.23 视频区鼠标唤出：子窗吞 DOM mousemove，靠它上报
+            (13, "mouse-pos"),
         ] {
             let _ = send_command(state, json!(["observe_property", id, name]));
         }
@@ -1675,6 +1725,8 @@ fn ipc_reader_loop(
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
     let mut ended_naturally = false;
+    let mut mouse_gate = MousePosGate::default();
+    let ipc_started = std::time::Instant::now();
 
     for line in reader.lines() {
         let Ok(line) = line else { break };
@@ -1692,6 +1744,7 @@ fn ipc_reader_loop(
                 // 状态机字段（pos/dur/pause/buffering）先过状态机；
                 // 音量/速率/轨道/徽标是非状态机字段，直写快照+bump seq
                 let mut important = false;
+                let mut skip_state_emit = false;
                 let mut want_pause_report: Option<bool> = None;
                 match name {
                     "time-pos" => {
@@ -1766,13 +1819,27 @@ fn ipc_reader_loop(
                             }
                         }
                     }
+                    "mouse-pos" => {
+                        // 独立事件，不进状态机、不 bump 快照 seq；
+                        // 节流后发 player-pointer-activity 唤出控件
+                        skip_state_emit = true;
+                        if let Some((x, y, hover)) = parse_mouse_pos(&data) {
+                            let now_ms = ipc_started.elapsed().as_millis() as u64;
+                            if mouse_gate.should_emit(x, y, now_ms) {
+                                let _ = app.emit(
+                                    "player-pointer-activity",
+                                    &json!({ "x": x, "y": y, "hover": hover, "source": "mpv" }),
+                                );
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 if let Some(p) = want_pause_report {
                     request_progress_report(&state, "pause-change", Some(p));
                 }
                 // 节流：重要变化立即发，time-pos 至多 4 次/秒
-                if important || last_emit.elapsed() >= std::time::Duration::from_millis(250) {
+                if !skip_state_emit && (important || last_emit.elapsed() >= std::time::Duration::from_millis(250)) {
                     last_emit = std::time::Instant::now();
                     let event = state.player.lock().unwrap().state.clone();
                     let _ = app.emit("player-state", &event);
@@ -2226,7 +2293,11 @@ mod win {
         let client = main_hwnd.and_then(client_size);
         let (x, y, width, height) =
             super::clamp_rect(physical_rect(rect, scale_factor), client);
-        unsafe { let _ = SetWindowPos(mpv_hwnd as Hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        // 0.6.23 SWP_ASYNCWINDOWPOS：mpv 线程忙（打开流/切集）时
+        // 同步 SetWindowPos 会阻塞 sidecar 的 rect 处理；异步投递
+        // 到子窗线程队列，z-order（HWND_TOP）/显示语义不变，与
+        // hide_window 的异步藏窗同队列 FIFO，不会乱序复活。
+        unsafe { let _ = SetWindowPos(mpv_hwnd as Hwnd, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW | 0x4000 /* SWP_ASYNCWINDOWPOS */); }
     }
 }
 
@@ -2351,6 +2422,36 @@ mod tests {
         assert!(!args.iter().any(|a| a.starts_with("--wid")));
         assert!(args.contains(&"--vo=gpu".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("--keepaspect-window")));
+    }
+
+    #[test]
+    fn mouse_pos_parse_and_gate() {
+        // mpv 0.40 IPC 实测格式
+        assert_eq!(
+            parse_mouse_pos(&json!({"x": 100, "y": 80, "hover": false})),
+            Some((100.0, 80.0, false))
+        );
+        assert_eq!(
+            parse_mouse_pos(&json!({"x": 1.5, "y": 2.5, "hover": true})),
+            Some((1.5, 2.5, true))
+        );
+        assert_eq!(parse_mouse_pos(&Value::Null), None);
+        assert_eq!(parse_mouse_pos(&json!({"x": "a", "y": 1})), None);
+
+        let mut gate = MousePosGate::default();
+        // 首次采样只建基线（observe 后 mpv 先推当前值，不能误唤）
+        assert!(!gate.should_emit(0.0, 0.0, 0));
+        // 移动 >=2px 且过节流窗 -> 发
+        assert!(gate.should_emit(100.0, 80.0, 300));
+        // 200ms 内再动 -> 节流挡住，且不更新基线
+        assert!(!gate.should_emit(300.0, 200.0, 400));
+        // 过窗后同坐标仍相对基线移动 -> 发
+        assert!(gate.should_emit(300.0, 200.0, 550));
+        // 微动 <2px 不发；慢漂移累积到 >=2px 发
+        assert!(!gate.should_emit(301.0, 200.0, 900));
+        assert!(gate.should_emit(302.0, 200.0, 1100));
+        // 静止重复上报不发
+        assert!(!gate.should_emit(302.0, 200.0, 2000));
     }
 
     #[test]

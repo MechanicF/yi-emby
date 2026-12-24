@@ -28,6 +28,7 @@ log.errorHandler.startCatching({ showDialog: false })
 const { SidecarClient } = require('./sidecar')
 const { loadWindowState, trackWindowState } = require('./window-state')
 const { registerMenuOverlay, hideMenu } = require('./menu-overlay')
+const { startPointerActivityPoller } = require('./pointer-activity')
 
 const APP_NAME = '壹Emby'
 const isDev = !app.isPackaged
@@ -227,7 +228,7 @@ function createWindow() {
       }
     }, 120)
   }
-  for (const evt of ['restore', 'show', 'focus', 'maximize', 'unmaximize', 'leave-full-screen']) {
+  for (const evt of ['restore', 'show', 'focus', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
     win.on(evt, repaint)
   }
   win.on('closed', () => {
@@ -691,6 +692,14 @@ if (!app.requestSingleInstanceLock()) {
       }
     } catch (e) { log.error('[update] read helper result failed:', e) }
     registerMenuOverlay(() => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null), sendEvent)
+    // 0.6.23 视频区鼠标唤出兜底：光标在窗口内移动即发
+    // player-pointer-activity（mpv 子窗吞 DOM mousemove 时靠它；
+    // sidecar mouse-pos 为主路，两路节流、前端去重无副作用）
+    startPointerActivityPoller({
+      getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      screen,
+      send: sendEvent,
+    })
     sidecar = createSidecar(win)
     try {
       sidecar.start() // eager: surface a missing binary immediately in logs

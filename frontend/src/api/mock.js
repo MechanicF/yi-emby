@@ -360,7 +360,7 @@ function findItem(id) {
 }
 
 // ---- mock player: fake progress so the player UI is demoable ----
-const listeners = { 'player-state': new Set(), 'player-ended': new Set(), 'player-error': new Set(), 'update-progress': new Set() }
+const listeners = { 'player-state': new Set(), 'player-ended': new Set(), 'player-error': new Set(), 'update-progress': new Set(), 'window-state': new Set(), 'player-pointer-activity': new Set() }
 let player = null
 let timer = null
 let mockGen = 0
@@ -368,6 +368,13 @@ let mockUpdateCancelled = false
 let mockSeq = 0
 
 function emit(name, payload) { listeners[name]?.forEach((fn) => fn({ payload })) }
+const mockRectCalls = []
+// QA 注入钩子（仅 mock 模式存在，Electron/Tauri 不走 mock）：
+// 验收脚本借此注入 window-state / player-pointer-activity 事件并
+// 读取 set_video_rect 调用计数，证明强制重贴绕过去重。
+if (typeof window !== 'undefined') {
+  window.__yiMock = { emit, rectCalls: mockRectCalls }
+}
 function emitState() {
   if (!player) return
   // 0.4.0 速率徽标演示数据：2-3 MB/s 波动 + 30-60s 缓冲
@@ -748,7 +755,10 @@ export const mock = {
     return out
   },
   async stop_player() { stopMockPlayer() },
-  async set_video_rect() { /* mock: nothing to position */ },
+  async set_video_rect(rect) {
+    // mock 无子窗可定位；计数供验收断言强制重贴确实发出（QA only）
+    mockRectCalls.push(rect)
+  },
   async get_settings() { await delay(60); return clone(settings) },
   async set_caption_color() { return null },
   async test_proxy({ proxyUrl }) { return proxyUrl ? '代理可用，42ms（mock）' : '请先填写代理地址' },
