@@ -314,12 +314,23 @@ function registerIpc() {
       let lastLoggedStage = ''
       let lastLoggedPercent = -1
       let lastEmitAt = 0
+      // 0.6.24 回退原因常驻：此前原因只写进 stage，随后被「正在检查/
+      // 下载完整安装包」逐个覆盖，前端只留最新一条，下载全程看不到
+      // 为什么走全量（真机截图实锤，违反禁静默定版）。现 notice 独立
+      // 字段随后续每个 stage 事件全程带上，前端常驻区不被覆盖。
+      let updateNotice = null
+      const setUpdateNotice = (m) => {
+        if (!m) return
+        if (!updateNotice) updateNotice = m
+        else if (!updateNotice.includes(m)) updateNotice = `${updateNotice}；${m}`
+      }
       const emitUpdate = (payload) => {
+        if (payload.notice) setUpdateNotice(payload.notice)
         const stage = payload.stage || ''
         const percent = Math.floor(payload.percent || 0)
         const stageChanged = stage !== lastLoggedStage
         if (stageChanged || (payload.total > 0 && percent !== lastLoggedPercent)) {
-          log.info(`[update] stage=${stage} transferred=${payload.transferred || 0} total=${payload.total || 0} percent=${percent}`)
+          log.info(`[update] stage=${stage} transferred=${payload.transferred || 0} total=${payload.total || 0} percent=${percent}${updateNotice ? ` notice=${updateNotice}` : ''}`)
           lastLoggedStage = stage
           lastLoggedPercent = percent
         }
@@ -328,7 +339,7 @@ function registerIpc() {
         const now = Date.now()
         if (!stageChanged && !payload.cancelled && percent < 100 && now - lastEmitAt < 120) return
         lastEmitAt = now
-        sendEvent('update-progress', { ...payload, op_id: opId })
+        sendEvent('update-progress', { ...payload, notice: updateNotice || undefined, op_id: opId })
       }
       try { emitUpdate({ stage: cmd === 'install_update' ? '正在准备下载更新' : '正在检查更新', transferred: 0, total: 0, percent: 0 }) } catch {}
       try {
@@ -361,7 +372,25 @@ function registerIpc() {
         })
         if (configPath) autoUpdater.updateConfigPath = configPath
         else log.error('[update] update config unavailable everywhere, full download may fail')
-        autoUpdater.setFeedURL({ provider: 'github', owner: 'MechanicF', repo: 'yi-emby' })
+        // 验收注入本地全量源（与 YIEMBY_MANIFEST_URL 同级，仅本机环境
+        // 变量，正常运行不设）：Linux dev 未打包时 electron-updater
+        // 默认禁用全量通道，不注入就验不了「回退全量下载阶段」。
+        const feedUrlRaw = process.env.YIEMBY_UPDATE_FEED_URL
+        let feedUrl = null
+        if (feedUrlRaw && !app.isPackaged) {
+          try {
+            const u = new URL(feedUrlRaw)
+            if (['127.0.0.1', 'localhost'].includes(u.hostname)) feedUrl = feedUrlRaw
+            else log.error('[update] YIEMBY_UPDATE_FEED_URL non-local ignored')
+          } catch { log.error('[update] YIEMBY_UPDATE_FEED_URL invalid ignored') }
+        }
+        if (feedUrl) {
+          autoUpdater.forceDevUpdateConfig = true
+          autoUpdater.disableDifferentialDownload = true
+          autoUpdater.setFeedURL({ provider: 'generic', url: feedUrl })
+        } else {
+          autoUpdater.setFeedURL({ provider: 'github', owner: 'MechanicF', repo: 'yi-emby' })
+        }
         return { autoUpdater, CancellationToken }
       }
       // 0.6.13：更新清单/下载按设置代理走（Electron net + session），
@@ -381,7 +410,6 @@ function registerIpc() {
       }
       if (abortSignal.aborted) throw new Error('已取消更新')
       const proxyCfg = proxyConfigFromSettings(settings)
-      let updateNotice = null
       let updateFetch = null
       try {
         await applyProxyToSession(session.defaultSession, proxyCfg, (m) => log.info(m))
@@ -390,23 +418,31 @@ function registerIpc() {
         const primaryFetch = createUpdateFetch({
           session: session.defaultSession, directSession, proxyCfg,
           log: (m) => log.error(m),
-          onNotice: (m) => { updateNotice = m; emitUpdate( { stage: m, transferred: 0, total: 0, percent: 0 }) },
+          onNotice: (m) => { setUpdateNotice(m); emitUpdate( { stage: m, transferred: 0, total: 0, percent: 0 }) },
         })
         const directFetch = createUpdateFetch({
           session: directSession, directSession: null, proxyCfg: { mode: 'direct' },
           log: (m) => log.error(m),
         })
-        // 增量真走通（0.6.20）：同一 URL 第 3 次请求起强制直连。
-        // 覆盖代理回 200 假内容（验签/校验失败）、代理截断下载等
-        // 「HTTP 成功但内容坏」的情形——此前这类失败重试仍走同一
-        // 坏代理，三次全灭后回退完整安装包。请求计数而非失败计数，
-        // 因为坏内容在 hot-update 内才暴露、fetch 层感知不到。
+        // 增量路由（0.6.24 修订 0.6.20 的「第 3 次强制直连」）：
+        // 清单不再第 3 次强制直连——直连 GitHub 不通的环境里那等于
+        // 白白浪费最后一次机会（代理慢+12s 超时时实际只有两次代理
+        // 机会），且 primaryFetch 网络/HTTP 失败本就会自动回退直连
+        // 一次。清单第 3 次仍走代理、超时递增到 30s；仅当前两次是
+        // 验签失败（代理回假内容、直连才可能拿到真清单）时，调用方
+        // 传 forceDirect 才直连。增量文件保留第 3 次直连：文件已在
+        // 代理下坏两次（截断/校验失败），再走同一代理大概率同坏，
+        // 直连是合理一搏，失败原因常驻提示。
         const urlRequests = new Map()
         updateFetch = async (url, opts = {}) => {
           const n = (urlRequests.get(url) || 0) + 1
           urlRequests.set(url, n)
-          if (n >= 3 && proxyCfg.mode !== 'direct' && !opts.signal?.aborted) {
-            log.info(`[update] delta fetch attempt ${n} via direct: ${url}`)
+          const route = opts.forceDirect ? 'direct(force)'
+            : (!opts.isManifest && n >= 3 && proxyCfg.mode !== 'direct') ? 'direct(3rd-file)'
+            : (proxyCfg.mode === 'direct' ? 'direct' : 'proxy')
+          log.info(`[update] delta fetch #${n} route=${route} timeoutMs=${opts.timeoutMs || '-'} url=${url}`)
+          if ((opts.forceDirect || (!opts.isManifest && n >= 3)) &&
+              proxyCfg.mode !== 'direct' && !opts.signal?.aborted) {
             return directFetch(url, opts)
           }
           return primaryFetch(url, opts)
@@ -440,43 +476,76 @@ function registerIpc() {
           throw e
         }).finally(() => clearTimeout(graceTimer))
       }
-      const checkFullWithTimeout = async (autoUpdater) => {
-        let timer
-        try {
-          return await raceCancel(Promise.race([
-            withDirectFallback(() => autoUpdater.checkForUpdates(updateCancelToken)),
-            new Promise((_, rej) => { timer = setTimeout(() => {
-              try { updateCancelToken?.cancel() } catch {}
-              const e = new Error('连接更新服务器超时（30 秒无响应），请检查代理后重试'); e.code = 'UPDATE_TIMEOUT'; rej(e)
-            }, 30000) }),
-          ]))
-        } finally { clearTimeout(timer) }
-      }
-      const withDirectFallback = async (fn) => {
-        try { return await fn() } catch (e) {
-          const cancelled = !!updateCancelToken?.cancelled || abortSignal.aborted
-          if (cancelled || !proxyCfg || proxyCfg.mode === 'direct') throw e
+      // DS P2：每次全量尝试独立 token+独立 30s 计时。旧实现超时
+      // 定时器先 cancel 共用 token，withDirectFallback 把它误判用户
+      // 取消、直连回退永远进不去；且超时后底层 check 未 settle 时
+      // updateBusy 已释放，新旧操作并发驱动 updater 单例。
+      let fullUnderlying = null
+      const withDirectFallback = async (fn, makeToken) => {
+        const attempt = async () => {
+          const token = makeToken ? makeToken() : updateCancelToken
+          if (makeToken) updateCancelToken = token
+          return fn(token)
+        }
+        try { return await attempt() } catch (e) {
+          const userCancelled = abortSignal.aborted ||
+            (!!updateCancelToken?.cancelled && e?.code !== 'UPDATE_TIMEOUT')
+          if (userCancelled || !proxyCfg || proxyCfg.mode === 'direct') throw e
           log.error('[update] full channel via proxy failed, retry direct once:', e)
-          if (!updateNotice) {
-            updateNotice = '代理连接更新服务器失败，已改用直连重试'
-            emitUpdate( { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
-          }
+          // 代理原因与已有回退原因累积常驻，不互相抑制（DS P2）
+          setUpdateNotice('代理连接更新服务器失败，已改用直连重试')
+          emitUpdate({ stage: lastLoggedStage || '正在处理更新', transferred: 0, total: 0, percent: 0 })
           await session.defaultSession.setProxy({ mode: 'direct' })
-          try { return await fn() } finally {
+          try { return await attempt() } finally {
             try { await applyProxyToSession(session.defaultSession, proxyCfg, null) } catch {}
           }
         }
       }
+      const checkFullWithTimeout = async (autoUpdater, CancellationToken) => {
+        const attemptCheck = (token) => {
+          let timer
+          const underlying = autoUpdater.checkForUpdates(token)
+          fullUnderlying = underlying
+          return Promise.race([
+            underlying,
+            new Promise((_, rej) => { timer = setTimeout(() => {
+              try { token?.cancel() } catch {}
+              const e = new Error('连接更新服务器超时（30 秒无响应），请检查代理后重试'); e.code = 'UPDATE_TIMEOUT'; rej(e)
+            }, 30000) }),
+          ]).finally(() => clearTimeout(timer))
+        }
+        try {
+          return await raceCancel(withDirectFallback(attemptCheck,
+            CancellationToken ? () => new CancellationToken() : null))
+        } catch (e) {
+          if (e?.code === 'UPDATE_TIMEOUT' && fullUnderlying) {
+            // 底层 check 可能未 settle：登记后台，下次更新前等待
+            const bg = Promise.resolve(fullUnderlying).catch(() => {})
+            updateBackground = bg
+            bg.finally(() => { if (updateBackground === bg) updateBackground = null })
+          }
+          throw e
+        }
+      }
       let delta = null
       let deltaCheckError = null
+      const manifestTimeouts = [20000, 25000, 30000] // 递增，与全量 30s 同量级
       for (let attempt = 1; attempt <= 3 && !delta; attempt++) {
         if (abortSignal.aborted) throw new Error('已取消更新')
+        // 仅验签失败（代理假内容）才第 3 次直连；超时/网络失败直连
+        // 大概率同样不通，留在代理给更长超时（见上方路由注释）。
+        const forceDirect = attempt === 3 && /验签/.test(deltaCheckError?.message || '')
+        const timeoutMs = manifestTimeouts[attempt - 1]
+        const routeDesc = forceDirect ? '直连(验签失败后)' : (proxyCfg.mode === 'direct' ? '直连' : '代理')
+        const attemptStartedAt = Date.now()
         try {
           emitUpdate( { stage: attempt === 1 ? '正在检查增量更新' : `增量清单拉取失败，正在重试（${attempt}/3）`, transferred: 0, total: 0, percent: 0 })
-          delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined, abortSignal)
+          log.info(`[update] manifest attempt ${attempt}/3 route=${routeDesc} timeoutMs=${timeoutMs}`)
+          delta = await hot.checkDeltaUpdateDetailed(app, updateFetch || undefined, abortSignal, { timeoutMs, forceDirect })
+          log.info(`[update] manifest attempt ${attempt}/3 ok elapsedMs=${Date.now() - attemptStartedAt} route=${routeDesc}`)
         } catch (e) {
           deltaCheckError = e
-          log.error(`[update] manifest check attempt ${attempt}/3 failed:`, e)
+          log.error(`[update] manifest check attempt ${attempt}/3 failed elapsedMs=${Date.now() - attemptStartedAt} route=${routeDesc} timeoutMs=${timeoutMs}:`, e)
           if (abortSignal.aborted) throw new Error('已取消更新')
           if (attempt < 3) await new Promise((r) => {
             const timer = setTimeout(r, 700 * attempt)
@@ -487,7 +556,7 @@ function registerIpc() {
       if (delta) log.info(`[update] delta manifest ok version=${delta.manifest.version} current=${app.getVersion()} hasUpdate=${delta.hasUpdate}`)
       if (!delta) {
         // DS P2：check_update 同样禁止静默回退，检查阶段就写明原因。
-        updateNotice = `增量清单拉取失败（${friendlyUpdateError(deltaCheckError, 'check')}），改用完整安装包`
+        setUpdateNotice(`增量清单拉取失败（${friendlyUpdateError(deltaCheckError, 'check')}），改用完整安装包`)
         log.error('[update] delta manifest unavailable after retries, fallback to full:', deltaCheckError)
         emitUpdate( { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
       }
@@ -499,7 +568,7 @@ function registerIpc() {
           const { autoUpdater, CancellationToken } = getAutoUpdater()
           updateCancelToken = new CancellationToken()
           let r
-          try { r = await checkFullWithTimeout(autoUpdater) }
+          try { r = await checkFullWithTimeout(autoUpdater, CancellationToken) }
           finally { updateCancelToken = null }
           const v = r?.updateInfo?.version
           return v && v !== app.getVersion() ? { version: v, notes: null, notice: updateNotice } : (updateNotice ? { version: null, notice: updateNotice } : null)
@@ -516,7 +585,7 @@ function registerIpc() {
           log.info(`[update] delta install start version=${delta.manifest.version} files=${delta.manifest.files.length}`)
           const deltaDone = await hot.installDeltaUpdate(app, delta.manifest,
             (pr) => emitUpdate( pr), abortSignal,
-            { fetchFn: updateFetch || undefined, log: (m) => log.error(m) })
+            { fetchFn: updateFetch || undefined, log: (m) => log.error(m), info: (m) => log.info(m) })
           if (!deltaDone) {
             // 清单版本更新但文件已全部一致：无需再弹完整安装包。
             log.info('[update] delta files already current, skip full installer')
@@ -533,10 +602,9 @@ function registerIpc() {
           }
           deltaFailed = true
           log.error('[update] delta install failed after retries, fallback to full:', e)
-          emitUpdate( {
-            stage: `增量更新未完成（${friendlyUpdateError(e, 'install')}），改用完整安装包`,
-            transferred: 0, total: 0, percent: 0,
-          })
+          // 0.6.24：原因进常驻 notice，不再只写 stage 被后续覆盖
+          setUpdateNotice(`增量更新未完成（${friendlyUpdateError(e, 'install')}），改用完整安装包`)
+          emitUpdate( { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
         }
       }
       let autoUpdater
@@ -547,7 +615,7 @@ function registerIpc() {
         // 关 autoDownload，token 先建再下载，取消全程有效
         updateCancelToken = new got.CancellationToken()
         emitUpdate( { stage: '正在检查完整更新包', transferred: 0, total: 0, percent: 0 })
-        const r = await checkFullWithTimeout(autoUpdater)
+        const r = await checkFullWithTimeout(autoUpdater, got.CancellationToken)
         const v = r?.updateInfo?.version
         // DS P2：增量已失败时不能误报已最新，掩盖真实失败
         if (!v || v === app.getVersion()) throw new Error(deltaFailed ? '更新失败，请重试；仍失败请手动下载最新版安装' : '已是最新版本')
@@ -559,7 +627,7 @@ function registerIpc() {
         })
         autoUpdater.on('download-progress', onProgress)
         try {
-          await raceCancel(withDirectFallback(() => autoUpdater.downloadUpdate(updateCancelToken)))
+          await raceCancel(withDirectFallback((token) => autoUpdater.downloadUpdate(token), () => new got.CancellationToken()))
         } finally {
           autoUpdater.removeListener('download-progress', onProgress)
         }

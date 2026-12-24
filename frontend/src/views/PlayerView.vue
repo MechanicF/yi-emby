@@ -410,7 +410,9 @@ async function cmd(c, value = null) {
     return
   }
   try { await api.playerCmd(c, value); return true } catch (e) {
-    if (starting.value || /未运行|未加载/.test(e.message)) return false
+    // 退出/销毁后排队命令的迟到失败不刷屏（0.6.24：停播关管道后
+    // 排队 pause/seek 集体报错盖详情页）
+    if (starting.value || leaving || disposed || /未运行|未加载|正在停止/.test(e.message)) return false
     toast(e.message, 'error')
     return false
   }
@@ -423,12 +425,37 @@ async function flushCmdQueue() {
   }
 }
 
+// 暂停/恢复确认看门狗（0.6.24）：命令发出后 3 秒快照仍未翻转，
+// 说明 mpv IPC 已卡死/断开（真机 resume 写管道阻塞、点播放毫无
+// 反应），自动重建会话从当前位置续播，不让用户对着死画面连点。
+// 15 秒内只自动恢复一次，防重建后仍卡时无限循环。
+let pauseWatchdogTimer = 0
+let lastIpcRecoverAt = 0
+function armPauseWatchdog(target) {
+  clearTimeout(pauseWatchdogTimer)
+  pauseWatchdogTimer = setTimeout(() => {
+    if (disposed || leaving || starting.value || error.value) return
+    if (pendingPause !== target || paused.value === target) return
+    if (Date.now() - lastIpcRecoverAt < 15000) {
+      toast('播放器响应超时，请点重试播放或返回后重新进入', 'error')
+      return
+    }
+    lastIpcRecoverAt = Date.now()
+    api.playerCmd('ui_log', `pause watchdog recover target=${target ? 'pause' : 'resume'} pos=${position.value.toFixed(1)}`).catch(() => {})
+    toast('播放器响应超时，正在自动恢复播放…')
+    const rebuilding = start(current.value, { startTicks: Math.round(position.value * 10_000_000) })
+    // 保留暂停意图（DS P2）：用户本想暂停，重建后补发 pause
+    // （starting 期 cmd 自动排队，loaded 后落地），不擅自续播。
+    if (target) rebuilding.then(() => { if (!disposed && !leaving) cmd('pause') })
+  }, 3000)
+}
 const togglePause = () => {
   // 0.6.6：只发意图、不乐观翻转 UI；paused 以 sidecar 快照为准。
   // 连点时按已发意图取反，避免快照未回时两次都发同一方向。
   const target = !(pendingPause ?? paused.value)
   pendingPause = target
   api.playerCmd('ui_log', `togglePause -> ${target ? 'pause' : 'resume'} starting=${starting.value}`).catch(() => {})
+  armPauseWatchdog(target)
   cmd(target ? 'pause' : 'resume').then((ok) => {
     // 命令失败且无快照确认：延迟清意图——快速连点仍按意图交替，
     // 停顿后重试则按快照事实重发同方向（0.6.7 验收实锤立即清会同向连发）
@@ -1163,7 +1190,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true
-  clearTimeout(pendingPauseTimer); pendingPause = null
+  clearTimeout(pendingPauseTimer); clearTimeout(pauseWatchdogTimer); pendingPause = null
   if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
   api.setCaptionColor('light')
   document.removeEventListener('pointerdown', onDocPointerDown)

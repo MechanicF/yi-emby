@@ -156,8 +156,13 @@ impl Default for PlayerStateEvent {
 pub struct PlayerShared {
     pub session: Option<SessionInfo>,
     pub state: PlayerStateEvent,
-    /// mpv JSON IPC 写端（命名管道的克隆句柄）；非 Windows / 未播放时为 None
-    pub ipc_writer: Option<std::fs::File>,
+    /// mpv JSON IPC 写队列发送端（0.6.24）：命令只入队，专职写线程
+    /// 串行写命名管道。调用方/读线程永不阻塞在管道写上——真机日志
+    /// resume 写阻塞持锁，后续 pause/seek 全排队、mpv 收不到任何
+    /// 命令，停播关管道后排队命令集体报 os error 232 裸错。
+    pub ipc_writer: Option<std::sync::mpsc::SyncSender<String>>,
+    /// IPC 写线程已报错（管道断开）：后续命令立即中文报错，不再排队
+    pub ipc_dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub child: Option<std::process::Child>,
     /// mpv 的 Job Object 句柄（KILL_ON_JOB_CLOSE，0.5.6）：app 崩溃/
     /// 被杀时 OS 关闭句柄，连带杀掉 mpv 与其 thumbfast 子进程，不留孤儿。
@@ -201,10 +206,6 @@ pub struct PlayerShared {
     /// secondary-sid 的写必须串行，否则最终显示轨与状态不一致。
     /// 注意：只在不持有 player 锁时获取，避免锁序死锁。
     pub danmu_lock: std::sync::Arc<std::sync::Mutex<()>>,
-    /// IPC 写串行锁（0.6.21）：send_command 不再持 player 锁写管道。
-    /// 真机日志：mpv 卡在打开流时 quit 写入/藏窗同步等待 28 秒，
-    /// 持 player 锁会连带堵死 stop/finalize，黑层盖详情页。
-    pub ipc_write_lock: std::sync::Arc<std::sync::Mutex<()>>,
     /// 播放状态机（0.6.6 Batch1 单一事实源）：state 快照的
     /// phase/pos/paused/buffering/loaded 等字段由此同步
     pub machine: PlayMachine,
@@ -260,6 +261,7 @@ impl Default for PlayerShared {
             session: None,
             state: PlayerStateEvent::default(),
             ipc_writer: None,
+            ipc_dead: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child: None,
             job_handle: None,
             mpv_hwnd: None,
@@ -276,7 +278,6 @@ impl Default for PlayerShared {
             danmu_track_id: None,
             desired_secondary: -1,
             danmu_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
-            ipc_write_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             stream_start_sec: 0.0,
             last_http_error: None,
             machine: PlayMachine::default(),

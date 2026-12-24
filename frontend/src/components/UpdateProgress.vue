@@ -4,7 +4,7 @@ import { storeToRefs } from 'pinia'
 import { useUpdateStore } from '../stores/update.js'
 
 const update = useUpdateStore()
-const { visible, busy, failed, cancelled, version, message, progress, determinate, percent, promptVisible, promptVersion, cancelling } = storeToRefs(update)
+const { visible, busy, failed, cancelled, version, message, notice, progress, determinate, percent, promptVisible, promptVersion, cancelling } = storeToRefs(update)
 
 const fmtMB = (n) => `${(Number(n || 0) / 1048576).toFixed(1)} MB`
 const speed = computed(() => {
@@ -31,6 +31,9 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
       <span v-if="determinate" class="update-percent">{{ percent.toFixed(1) }}%</span>
     </div>
     <div class="update-stage">{{ message || progress.stage || '正在处理更新…' }}</div>
+    <!-- 0.6.24 回退原因常驻：下载完整包全程可见，不被阶段文案覆盖；
+         与当前 stage 相同则不重复一行 -->
+    <div v-if="notice && notice !== message && notice !== progress.stage" class="update-notice" data-qa="update-notice">{{ notice }}</div>
     <div class="update-track" :aria-valuenow="determinate ? Math.round(percent) : undefined" aria-valuemin="0" aria-valuemax="100" role="progressbar">
       <div v-if="determinate" class="update-fill" :style="{ width: percent + '%' }" />
       <div v-else-if="busy" class="update-fill indeterminate" />
@@ -69,6 +72,7 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
 .update-head b { font-size: 15px; }
 .update-percent { color: var(--accent, #2456e6); font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .update-stage { margin-top: 5px; color: var(--muted, #64748b); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.update-notice { margin-top: 8px; padding: 7px 10px; border-left: 3px solid var(--accent, #2456e6); border-radius: 0 8px 8px 0; background: var(--surface-2, #eef2f8); color: var(--text, #111827); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .update-track { height: 8px; margin-top: 12px; overflow: hidden; border-radius: 99px; background: var(--surface-2, #e5eaf2); }
 .update-fill { height: 100%; border-radius: inherit; background: var(--accent, #2456e6); transition: width .25s ease; }
 .update-fill.indeterminate { width: 38%; animation: update-slide 1.15s ease-in-out infinite; }

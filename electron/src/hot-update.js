@@ -40,8 +40,15 @@ function verifyManifest(m) {
   } catch { return false }
 }
 
-async function fetchManifest(fetchFn = fetch, signal) {
-  const res = await fetchFn(MANIFEST_URL, { redirect: 'follow', signal, timeoutMs: 12000 }) // 清单小文件，12s 无响应即判挂死重试
+async function fetchManifest(fetchFn = fetch, signal, opts = {}) {
+  // 0.6.24：清单头超时由调用方递增传入（20/25/30s，与全量检查 30s
+  // 看门狗同量级）。此前写死 12s，经代理慢时三次全灭、而全量 30s 能通，
+  // 增量被无谓跳过。isManifest 标记供主进程路由决策（清单不强制直连）。
+  const res = await fetchFn(MANIFEST_URL, {
+    redirect: 'follow', signal,
+    timeoutMs: opts.timeoutMs || 25000,
+    isManifest: true, forceDirect: !!opts.forceDirect,
+  })
   if (!res.ok) throw new Error(`manifest ${res.status}`)
   const m = await res.json()
   if (!verifyManifest(m)) throw new Error('更新清单验签失败')
@@ -54,8 +61,8 @@ function sha256File(p) {
 
 // 区分「清单可达且无新版」与「清单不可达」：前者调用方直接报已最新，
 // 不再误走全量通道（0.6.11 真机 app-update.yml ENOENT 的触发路径）。
-async function checkDeltaUpdateDetailed(app, fetchFn, signal) {
-  const manifest = await fetchManifest(fetchFn, signal)
+async function checkDeltaUpdateDetailed(app, fetchFn, signal, opts = {}) {
+  const manifest = await fetchManifest(fetchFn, signal, opts)
   return { manifest, hasUpdate: cmpVersion(manifest.version, app.getVersion()) > 0 }
 }
 
@@ -108,9 +115,10 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
     for (let attempt = 1; attempt <= 3; attempt++) {
       if (signal?.aborted) throw new Error('已取消更新')
       const before = transferred
+      opts.info?.(`[update] delta file download start path=${f.path} attempt=${attempt}/3 size=${f.size}`)
       try {
         emit(attempt === 1 ? '正在下载增量更新' : `增量下载中断，正在重试（${attempt}/3）`)
-        const res = await (opts.fetchFn || fetch)(f.url, { redirect: 'follow', signal })
+        const res = await (opts.fetchFn || fetch)(f.url, { redirect: 'follow', signal, timeoutMs: 25000 }) // 头超时显式给（update-net 另有停滞超时兜底）
         if (!res.ok) throw new Error(`下载更新文件失败（HTTP ${res.status}）`)
         const out = fs.createWriteStream(staged)
         let outError = null
@@ -150,7 +158,9 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
         if (outError) throw outError
         if (fileBytes !== f.size) throw new Error(`更新文件不完整（${fileBytes}/${f.size} 字节）`)
         emit('正在校验增量更新')
+        opts.info?.(`[update] delta file verify path=${f.path} attempt=${attempt}/3 bytes=${fileBytes}`)
         if (sha256File(staged) !== f.sha256) throw new Error('更新文件校验失败')
+        opts.info?.(`[update] delta file ok path=${f.path} attempt=${attempt}/3`)
         lastError = null
         break
       } catch (e) {
@@ -166,6 +176,7 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
     plan.push({ target, staged, sha256: f.sha256 })
   }
   emit('正在准备重启替换')
+  opts.info?.(`[update] delta download done plan=${plan.length} transferred=${transferred} total=${total}`)
   if (!plan.length) return false
   const planPath = path.join(stage, 'plan.json')
   fs.writeFileSync(planPath, JSON.stringify({

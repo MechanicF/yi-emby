@@ -1,6 +1,6 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.6.23",
+  "version": "0.6.24",
   "private": true,
   "description": "壹Emby Electron shell (Vue frontend + Rust sidecar over JSON Lines)",
   "main": "src/main.js",

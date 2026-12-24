@@ -17,6 +17,11 @@ export const useUpdateStore = defineStore('update', {
     cancelled: false,
     version: '',
     message: '',
+    // 0.6.24 回退原因常驻区：增量清单/下载失败、代理回退等中文原因
+    // 一旦出现就保留到本次操作收口（下载全量全程/取消/失败/完成卡
+    // 上都可见），不被后续 stage 覆盖。此前原因只在 stage 闪现一瞬，
+    // 真机截图下载完整包时完全看不到为何走全量。
+    notice: '',
     progress: emptyProgress(),
     silentCheck: false,
     opId: '',
@@ -40,6 +45,13 @@ export const useUpdateStore = defineStore('update', {
     },
     applyProgress(payload) {
       if (!payload) return
+      if (this.opId && payload.op_id !== this.opId) return // 旧/空 op_id 事件不污染新进度
+      // 常驻原因：收到即保留，后续 stage 事件不覆盖；取消中也不丢
+      if (payload.notice) this.notice = String(payload.notice)
+      else if (payload.stage && /改用完整安装包|已改用直连/.test(payload.stage)) this.notice = payload.stage
+      // 检查阶段曾回退、安装阶段增量真走通时，旧「改用完整安装包」
+      // 已不成立，清掉免得与实际下载增量自相矛盾（代理提示保留）
+      if (/下载增量/.test(payload.stage || '') && /改用完整安装包/.test(this.notice)) this.notice = ''
       if (payload.cancelling) {
         this.cancelling = true
         this.message = '正在取消更新…'
@@ -50,7 +62,6 @@ export const useUpdateStore = defineStore('update', {
       // 取消中：在途下载的进度事件不得把「正在取消」刷回「正在下载」，
       // 否则用户以为取消无效反复点（真机反馈取消慢/没反应）。
       if (this.cancelling && !payload.cancelled) return
-      if (payload.op_id && this.opId && payload.op_id !== this.opId) return // DS P1：旧操作事件不污染新进度
       const prev = this.progress
       const hasBytes = Number(payload.total) > 0
       // 阶段/提示类事件常带 total=0，不能把已下载字节和百分比清零。
@@ -81,6 +92,7 @@ export const useUpdateStore = defineStore('update', {
       this.cancelled = false
       this.visible = visible
       this.version = version || this.version
+      this.notice = '' // 新操作清空常驻原因，旧原因不串到下一次
       this.message = stage
       this.progress = { ...emptyProgress(), stage }
       this.opId = `upd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -117,6 +129,7 @@ export const useUpdateStore = defineStore('update', {
       this.begin({ visible: false, stage: '正在检查更新' })
       try {
         const update = await api.checkUpdate(this.opId)
+        if (update?.notice) this.notice = update.notice
         this.version = update?.version || ''
         this.finish(update?.version ? `发现新版本 ${update.version}` : '已是最新版本')
         this.visible = false
@@ -157,15 +170,15 @@ export const useUpdateStore = defineStore('update', {
       } catch (e) {
         this.fail(e)
       }
+      if (update?.notice) this.notice = update.notice // 常驻区，不只 toast 闪现
       if (!update?.version) {
-        const message = update?.notice ? `${update.notice}；已是最新版本` : '已是最新版本'
+        const message = '已是最新版本' // 原因在常驻 notice 区，不重复拼接
         this.finish(message)
         this.progress = { ...emptyProgress(), stage: message }
         this.visible = true
         return update
       }
       this.version = update.version
-      if (update.notice) toast(update.notice)
       this.message = `发现新版本 ${update.version}，正在下载，完成后自动重启…`
       this.progress = { ...emptyProgress(), stage: this.message }
       try {

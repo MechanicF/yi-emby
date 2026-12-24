@@ -372,8 +372,15 @@ const mockRectCalls = []
 // QA 注入钩子（仅 mock 模式存在，Electron/Tauri 不走 mock）：
 // 验收脚本借此注入 window-state / player-pointer-activity 事件并
 // 读取 set_video_rect 调用计数，证明强制重贴绕过去重。
+let mockIpcStuck = false
 if (typeof window !== 'undefined') {
-  window.__yiMock = { emit, rectCalls: mockRectCalls }
+  window.__yiMock = {
+    emit, rectCalls: mockRectCalls,
+    // 0.6.24 QA：模拟 mpv IPC 卡死（命令接受但状态永不翻转），
+    // 验暂停看门狗自动重建；play() 时自动解除（新会话）。
+    setIpcStuck: (v) => { mockIpcStuck = !!v },
+    killPlayer: () => { stopMockPlayer(); emit('player-error', { message: '播放内核异常退出，已停止播放（日志见数据目录 yiemby.log）' }) },
+  }
 }
 function emitState() {
   if (!player) return
@@ -670,6 +677,7 @@ export const mock = {
     const base = item._hue != null ? pub(item) : clone(item)
     const duration = (item.runtime_min || 45) * 60
     mockGen += 1
+    mockIpcStuck = false // 新会话 IPC 恢复
     player = {
       itemId: item_id, position: Math.min(start_ticks / 10_000_000, duration - 1),
       duration, paused: false, volume: 80, speed: 1, audio: 1, subtitle: 4, secondary: -1,
@@ -689,6 +697,7 @@ export const mock = {
   },
   async player_cmd({ cmd, value }) {
     if (!player) return
+    if (mockIpcStuck && ['pause', 'resume', 'toggle', 'seek_to', 'seek_by'].includes(cmd)) return // 卡死：不落地不回状态
     if (cmd === 'pause') player.paused = true
     else if (cmd === 'resume') player.paused = false
     else if (cmd === 'toggle') player.paused = !player.paused

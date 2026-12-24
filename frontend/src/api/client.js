@@ -25,6 +25,8 @@ export function cleanErrorMessage(error) {
   }
   // 更新类原始错误不许裸露（0.6.11 设置页 ENOENT 路径真机实锤）
   if (/app-update\.yml|ENOENT/i.test(message)) return '更新配置不完整，自动更新暂时不可用，请手动下载最新版安装'
+  // 播放器 IPC 原始错误不裸报（0.6.24 真机「管道正在被关闭 (os error 232)」）
+  if (/os error (232|109|233)|broken pipe|管道/.test(message)) return '播放器连接已断开，请重试播放'
   if (/is not defined|ReferenceError|Cannot read propert|Cannot access/i.test(message)) return '操作失败（内部错误），请重试；仍失败请手动下载最新版安装'
   if (/ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|fetch failed/i.test(message)) return '连接服务器失败，请检查网络或代理后重试'
   if (/sidecar invoke timed out|invoke timed out/i.test(message)) return '操作超时，请重试'

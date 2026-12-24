@@ -119,31 +119,86 @@ pub fn thumbfast_command(time_sec: f64, x: i64, y: i64) -> Value {
 // IPC 命令发送
 // ---------------------------------------------------------------------------
 
+/// IPC 原始错误 -> 中文人话（0.6.24）：os error 232/109/233、broken
+/// pipe 等一律不裸报用户，原始错误只进日志。纯函数可单测。
+pub fn friendly_ipc_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("232") || lower.contains("109") || lower.contains("233")
+        || lower.contains("broken pipe") || raw.contains("管道")
+    {
+        "播放器连接已断开，请重试播放".to_string()
+    } else {
+        "播放器命令发送失败，请重试".to_string()
+    }
+}
+
+/// 命令名（日志用，只取首元素，绝不记 loadfile URL 等参数）。
+fn ipc_command_name(command: &Value) -> String {
+    command.as_array()
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or("?")
+        .to_string()
+}
+
+/// 专职 IPC 写线程（0.6.24）：串行写管道，阻塞只拖住本线程。
+/// 写失败置 ipc_dead 并退出，后续命令立即中文报错不再排队等死。
+fn spawn_ipc_writer(
+    mut pipe: std::fs::File,
+    rx: std::sync::mpsc::Receiver<String>,
+    dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    generation: u64,
+) {
+    std::thread::spawn(move || {
+        while let Ok(line) = rx.recv() {
+            if let Err(e) = pipe.write_all(line.as_bytes()).and_then(|_| pipe.flush()) {
+                dead.store(true, std::sync::atomic::Ordering::SeqCst);
+                util::log(&format!(
+                    "[mpv] IPC 写失败 gen={generation}（后续命令将中文报错）: {e}"
+                ));
+                return;
+            }
+        }
+    });
+}
+
 /// 向 mpv 发送一条 JSON IPC 命令，如 ["set_property","pause",true]。
+/// 0.6.24：只入队不直写。真机根因：resume 直写命名管道阻塞并持
+/// 写锁，后续 pause/seek 全排队、mpv 只收到最初的 pause=true，
+/// 点播放毫无反应；停播关管道后排队命令集体抛 os error 232 裸报
+/// 用户。入队后读线程（track-list 认领等）与命令线程永不被写
+/// 阻塞，死锁环（读线程等写锁->不读管道->mpv 输出堵->不读命令）
+/// 一并切断。队列满/已断开立即中文报错，原始错误只进日志。
 pub fn send_command(state: &AppState, command: Value) -> Result<(), String> {
-    // 0.6.21：克隆写端后释放 player 锁再写。mpv 卡打开流时管道
-    // 写入可长时间阻塞，持 player 锁会堵死 stop/finalize 藏窗
-    // （真机日志停播后 28 秒子窗才隐藏）。写串行靠 ipc_write_lock，
-    // 阻塞只拖住本条命令线程，不拖停播清理。
-    let (mut writer, write_lock) = {
+    let name = ipc_command_name(&command);
+    let (sender, dead) = {
         let player = state.player.lock().unwrap();
         if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
             return Err("播放器正在停止".to_string());
         }
-        let writer = player
+        let sender = player
             .ipc_writer
             .as_ref()
             .ok_or_else(|| "播放器未运行".to_string())?
-            .try_clone()
-            .map_err(|e| format!("克隆 mpv IPC 写端失败: {e}"))?;
-        (writer, player.ipc_write_lock.clone())
+            .clone();
+        (sender, player.ipc_dead.clone())
     };
-    let _guard = write_lock.lock().unwrap();
+    if dead.load(std::sync::atomic::Ordering::SeqCst) {
+        util::log(&format!("[mpv] IPC 已断开，命令 {name} 未发送"));
+        return Err(friendly_ipc_error("管道正在被关闭。 (os error 232)"));
+    }
     let line = format!("{}\n", json!({ "command": command }));
-    writer
-        .write_all(line.as_bytes())
-        .and_then(|_| writer.flush())
-        .map_err(|e| format!("向 mpv 发送命令失败: {e}"))
+    match sender.try_send(line) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            util::log(&format!("[mpv] IPC 写队列满，命令 {name} 被拒（mpv 长时间不读命令）"));
+            Err("播放器响应超时，请重试播放".to_string())
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            util::log(&format!("[mpv] IPC 写线程已退出，命令 {name} 未发送"));
+            Err(friendly_ipc_error("管道正在被关闭。 (os error 232)"))
+        }
+    }
 }
 
 pub fn set_property(state: &AppState, name: &str, value: Value) -> Result<(), String> {
@@ -361,7 +416,7 @@ pub fn finalize_session(
     // 1) 锁内摘出会话与进程句柄，标记已上报，避免重复
     // DS P2 幂等：stopped_reported 在锁内先标记、child/job/hwnd
     // 同锁摘走，并发 finalize 第二个必然在标记处返回 false。
-    let (session, position_sec, duration_sec, child, job, mpv_hwnd, graceful, ipc_writer, ipc_write_lock) = {
+    let (session, position_sec, duration_sec, child, job, mpv_hwnd, graceful, ipc_writer) = {
         let mut player = state.player.lock().unwrap();
         let Some(session) = player.session.clone() else {
             return false;
@@ -395,7 +450,7 @@ pub fn finalize_session(
         // DS P2：已出画面（loaded）的健康停播走优雅 quit；
         // 未加载/卡打开流才 kill-first（真机 28 秒黑层那条路径）。
         let graceful = player.machine.loaded;
-        (session, position, duration, child, job, mpv_hwnd, graceful, ipc_writer, player.ipc_write_lock.clone())
+        (session, position, duration, child, job, mpv_hwnd, graceful, ipc_writer)
     };
 
     // 2) 先发 ended 事件，前端可立即决定下一集（上报在后台不阻塞）
@@ -412,7 +467,7 @@ pub fn finalize_session(
     // 3) 先强制销毁 mpv 子窗+进程（0.6.2）：旧顺序先网络上报再 kill，
     // 慢服务器上报期间 mpv 窗口残留盖住首页、sidecar 串行 dispatch
     // 被堵死（真机日志：Quit 后 Progress 洪水、Stopped 迟到）。
-    destroy_mpv(child, job, mpv_hwnd, graceful, ipc_writer, Some(ipc_write_lock));
+    destroy_mpv(child, job, mpv_hwnd, graceful, ipc_writer);
 
     // 4) 网络上报挪后台线程，不阻塞停播返回
     {
@@ -472,8 +527,7 @@ fn destroy_mpv(
     job: Option<isize>,
     mpv_hwnd: Option<isize>,
     graceful: bool,
-    ipc_writer: Option<std::fs::File>,
-    ipc_write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
+    ipc_writer: Option<std::sync::mpsc::SyncSender<String>>,
 ) {
     // 0.6.21：未加载/卡打开流先 kill 再藏窗——mpv 窗口线程不泵
     // 消息，同步藏窗会等它（真机日志停播后 28 秒子窗才隐藏）。
@@ -482,14 +536,10 @@ fn destroy_mpv(
     // 拖住销毁路径。
     let mut child = child;
     if graceful {
-        if let Some(mut w) = ipc_writer {
-            std::thread::spawn(move || {
-                use std::io::Write;
-                // 与 send_command 同一把写锁，防 quit 行与在途命令交错
-                let _guard = ipc_write_lock.as_ref().map(|l| l.lock().unwrap());
-                let _ = w.write_all(b"{\"command\":[\"quit\"]}\n");
-                let _ = w.flush();
-            });
+        if let Some(w) = ipc_writer {
+            // quit 入写队列尾：与在途命令同序不交错；队列满/写线程
+            // 已死也无妨，下面短等后 kill 兜底。
+            let _ = w.try_send("{\"command\":[\"quit\"]}\n".to_string());
         }
         if let Some(c) = child.as_mut() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
@@ -614,7 +664,7 @@ pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
             *state.suppress_close_until.lock().unwrap() =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         }
-        destroy_mpv(residual_child, residual_job, mpv_hwnd, false, None, None);
+        destroy_mpv(residual_child, residual_job, mpv_hwnd, false, None);
         return;
     };
     // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
@@ -1507,7 +1557,12 @@ pub fn start(
                 session.generation, player.machine.seq, req.start_sec, session.duration_sec
             ));
             player.session = Some(session);
-            player.ipc_writer = Some(pipe);
+            // 0.6.24 IPC 写队列：专职线程串行写管道（见 send_command）
+            let (ipc_tx, ipc_rx) = std::sync::mpsc::sync_channel::<String>(64);
+            let ipc_dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            spawn_ipc_writer(pipe, ipc_rx, ipc_dead.clone(), generation);
+            player.ipc_writer = Some(ipc_tx);
+            player.ipc_dead = ipc_dead;
             player.child = Some(child);
             player.job_handle = job_handle;
             player.mpv_hwnd = None;
@@ -2572,6 +2627,26 @@ mod tests {
         assert_eq!(http_error_code("loading failed"), None);
         assert_eq!(http_error_code("HTTP error 500"), None);
         assert_eq!(http_error_code(""), None);
+    }
+
+    #[test]
+    fn friendly_ipc_error_never_raw_232() {
+        // 0.6.24 真机裸报形态
+        assert_eq!(
+            friendly_ipc_error("向 mpv 发送命令失败: 管道正在被关闭。 (os error 232)"),
+            "播放器连接已断开，请重试播放"
+        );
+        assert_eq!(friendly_ipc_error("Broken pipe (os error 32)"), "播放器连接已断开，请重试播放");
+        assert_eq!(friendly_ipc_error("os error 109"), "播放器连接已断开，请重试播放");
+        assert_eq!(friendly_ipc_error("something else"), "播放器命令发送失败，请重试");
+        assert!(!friendly_ipc_error("os error 232").contains("232"));
+    }
+
+    #[test]
+    fn ipc_command_name_only_first_element() {
+        assert_eq!(ipc_command_name(&json!(["loadfile", "https://x/?api_key=SECRET"])), "loadfile");
+        assert_eq!(ipc_command_name(&json!(["set_property", "pause", true])), "set_property");
+        assert_eq!(ipc_command_name(&json!([])), "?");
     }
 
     #[test]
