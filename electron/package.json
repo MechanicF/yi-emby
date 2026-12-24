@@ -1,13 +1,13 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.6.21",
+  "version": "0.6.22",
   "private": true,
   "description": "壹Emby Electron shell (Vue frontend + Rust sidecar over JSON Lines)",
   "main": "src/main.js",
   "author": "MechanicF",
   "license": "GPL-3.0-only",
   "scripts": {
-    "check": "node --check src/main.js && node --check src/preload.js && node --check src/sidecar.js && node --check src/window-state.js",
+    "check": "node scripts/check-no-undef.cjs src && node --check src/main.js && node --check src/preload.js && node --check src/sidecar.js && node --check src/window-state.js",
     "dev": "electron .",
     "dist": "electron-builder --win nsis portable",
     "dist:nsis": "electron-builder --win nsis",

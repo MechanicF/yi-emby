@@ -285,9 +285,16 @@ function registerIpc() {
       // 打断（清单/下载/重试等待/全量检查与下载竞速），锁在
       // finally 释放回 idle，不等网络自然超时。
       log.info('[update] cancel requested by user')
-      sendEvent('update-progress', { stage: '正在取消更新…', transferred: 0, total: 0, percent: 0, cancelling: true, op_id: updateOpId })
-      updateAbort?.abort()
-      try { updateCancelToken?.cancel() } catch {}
+      try {
+        sendEvent('update-progress', { stage: '正在取消更新…', transferred: 0, total: 0, percent: 0, cancelling: true, op_id: updateOpId })
+        updateAbort?.abort()
+        try { updateCancelToken?.cancel() } catch {}
+      } catch (e) {
+        // DS P2：cancel 分支同样净化，原始错误只进日志
+        const { friendlyUpdateError } = require('./update-error')
+        log.error('[update] cancel_update failed:', e)
+        throw new Error(friendlyUpdateError(e, 'check'))
+      }
       return null
     }
     if (cmd === 'check_update' || cmd === 'install_update') {
@@ -298,6 +305,7 @@ function registerIpc() {
       if (updateBusy) throw new Error('更新正在进行中，请稍候')
       updateBusy = true
       updateAbort = new AbortController() // DS P1：取消覆盖检查/清单重试/增量下载全程
+      const abortSignal = updateAbort.signal // 0.6.22：此前漏定义，0.6.20 起检查/安装更新必抛 ReferenceError
       const opId = typeof args?.op_id === 'string' ? args.op_id : ''
       updateOpId = opId
       // 0.6.18：更新每个环节都进日志（阶段变化/整数百分比），
@@ -328,6 +336,8 @@ function registerIpc() {
         const settled = await Promise.race([
           updateBackground.then(() => true),
           new Promise((r) => setTimeout(() => r(false), 15000)),
+          // DS P2：等待期间取消立即收口，不等满 15 秒
+          new Promise((_, rej) => abortSignal.addEventListener('abort', () => rej(new Error('已取消更新')), { once: true })),
         ])
         if (!settled) throw new Error('上次更新尚未完全停止，请稍候再重试')
         if (abortSignal.aborted) throw new Error('已取消更新')
@@ -443,7 +453,7 @@ function registerIpc() {
       }
       const withDirectFallback = async (fn) => {
         try { return await fn() } catch (e) {
-          const cancelled = !!checkToken?.cancelled || abortSignal.aborted
+          const cancelled = !!updateCancelToken?.cancelled || abortSignal.aborted
           if (cancelled || !proxyCfg || proxyCfg.mode === 'direct') throw e
           log.error('[update] full channel via proxy failed, retry direct once:', e)
           if (!updateNotice) {
@@ -548,12 +558,12 @@ function registerIpc() {
         })
         autoUpdater.on('download-progress', onProgress)
         try {
-          await raceCancel(withDirectFallback(() => autoUpdater.downloadUpdate(downloadToken)))
+          await raceCancel(withDirectFallback(() => autoUpdater.downloadUpdate(updateCancelToken)))
         } finally {
           autoUpdater.removeListener('download-progress', onProgress)
         }
       } catch (e) {
-        if (downloadToken?.cancelled || isCancelled(e)) {
+        if (updateCancelToken?.cancelled || abortSignal.aborted || isCancelled(e)) {
           emitUpdate( { stage: '已取消更新', transferred: 0, total: 0, percent: 0, cancelled: true })
           throw new Error('已取消更新')
         }
@@ -566,6 +576,13 @@ function registerIpc() {
       emitUpdate( { stage: '下载完成，正在重启安装', transferred: 0, total: 0, percent: 100 })
       autoUpdater.quitAndInstall()
       return null
+      } catch (e) {
+        // 0.6.22 外层兜底：更新 handler 内任何意外错误（ReferenceError 等
+        // 内部错误）原始信息只进日志（含当前 stage），前端只收中文人话；
+        // 已取消/已是最新等既有中文文案由 friendlyUpdateError 原样保留。
+        const { friendlyUpdateError } = require('./update-error')
+        log.error(`[update] ${cmd} failed stage=${lastLoggedStage || '(start)'}:`, e)
+        throw new Error(friendlyUpdateError(e, cmd === 'install_update' ? 'install' : 'check'))
       } finally {
         updateBusy = false
         updateAbort = null

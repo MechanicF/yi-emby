@@ -6,6 +6,9 @@
 set -e
 VER=$(node -p "require('./package.json').version")
 cd "$(dirname "$0")/.."
+# no-undef 硬门（0.6.22）：未定义变量 node --check 查不出、真机必崩，
+# 打包前全 electron/src 作用域检查，失败即停不许出包。
+node scripts/check-no-undef.cjs src
 DIST=dist-electron
 ICO="$(pwd)/../src-tauri/icons/icon.ico"
 test -f "$ICO"
