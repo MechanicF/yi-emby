@@ -176,6 +176,7 @@ let hideTimer = null
 let resizeObserver = null
 let disposed = false
 let leaving = false
+const closing = ref(false) // 关闭瞬间清黑层（0.6.21），不等停播返回
 
 // 切桌面/最小化/Alt-Tab 回来控制条消失（0.6.4/0.6.20）：失焦时隐藏
 // 计时照常跑完，回来后 mousemove 被 mpv 子窗吞掉无法唤出。焦点/可见性
@@ -333,7 +334,7 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
       itemId: item.id, mediaSourceId: sourceId, startTicks, anime4k: anime4kState.value,
       voOverride, hwdecOverride,
     })
-    if (seq !== playSeq || disposed) return // 快速切集旧响应不覆盖新集（DS P1-2）
+    if (seq !== playSeq || disposed || leaving) { api.stopPlayer().catch(() => {}); return } // 快速切集/已关闭：旧响应不覆盖、不复活子窗
     applyMediaSource(res?.media_source)
     chapters.value = res?.chapters || []
     if (res?.notice) toast(res.notice) // mpv 降级独立窗口等提示（后端 PlayResultDto.notice）
@@ -352,7 +353,7 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
     scrollQueueToCurrent()
     pokeUi()
   } catch (e) {
-    if (seq !== playSeq || disposed) return
+    if (seq !== playSeq || disposed || leaving) return
     buffering.value = false
     starting.value = false
     cmdQueue = []
@@ -510,11 +511,26 @@ async function playNext() {
 async function exit() {
   if (leaving) return
   leaving = true // 主动退出：此后 player-error 不再 toast
-  // Batch0：先销毁 mpv 子窗再返回（残留画面/弹幕盖首页根源是先返回）。
-  // 限时 900ms 防停播卡死把人卡在播放页；超时也返回，后端继续销毁。
+  // 0.6.21 关闭立即清黑层：先把播放页黑底/加载层/错误层全清掉
+  // 并作废在途 start，再发停播。真机日志：未加载出画面时点叉，
+  // 停播后 28 秒子窗才隐藏——等待期间不能让黑层盖着详情页。
+  closing.value = true
+  playSeq++
+  starting.value = false
+  buffering.value = false
+  loadStuck.value = false
+  clearTimeout(loadStuckTimer)
+  clearTimeout(blackTimer)
+  error.value = ''
+  cmdQueue = []
+  showUi.value = false
+  openMenu.value = null
+  lastRectKey = ''
+  // 停播发出去后最多等 300ms 就返回详情（后端入口即异步藏窗+
+  // kill，不再等 mpv 配合退出）；超时也返回，后端继续销毁。
   await Promise.race([
     api.stopPlayer().catch(() => {}),
-    new Promise((r) => setTimeout(r, 900)),
+    new Promise((r) => setTimeout(r, 300)),
   ])
   if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}) }
   goBack()
@@ -1000,8 +1016,10 @@ function onDocPointerDown(e) {
 }
 
 onMounted(async () => {
+  leaving = false; closing.value = false // DS P3：防复用时 exit 被跳过
   api.setCaptionColor('player') // 播放页标题栏影院黑
   window.addEventListener('keydown', onKey)
+  window.addEventListener('yiemby-player-exit', exit)
   document.addEventListener('pointerdown', onDocPointerDown)
   document.addEventListener('pointermove', onPointerMove, { passive: true })
   window.addEventListener('resize', onWindowResize)
@@ -1076,12 +1094,19 @@ onMounted(async () => {
   }))
   unlisteners.push(await api.on('player-error', ({ payload }) => {
     if (disposed || leaving) return
+    // 加载失败同步清理（0.6.21）：停加载层/看门狗/排队命令，
+    // 错误层关闭走 exit 同一路径立即清黑层+停播。
     error.value = payload?.message || '播放出错'
     toast(error.value, 'error')
     buffering.value = false
     starting.value = false
+    loadStuck.value = false
+    clearTimeout(loadStuckTimer)
+    clearTimeout(blackTimer)
+    phase.value = 'error'
     cmdQueue = []
     showUi.value = true
+    api.stopPlayer().catch(() => {})
   }))
   await start(props.item, { startTicks: props.startTicks, sourceId: props.mediaSourceId })
 })
@@ -1100,6 +1125,7 @@ onBeforeUnmount(() => {
   stopDanmuClock()
   destroyDanmaku()
   window.removeEventListener('keydown', onKey)
+  window.removeEventListener('yiemby-player-exit', exit)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('focus', onFocusRestore)
   window.removeEventListener('blur', onBlurPause)
@@ -1113,7 +1139,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="player" :class="{ 'show-ui': showUi }" @mousemove="pokeUi">
+  <div ref="rootEl" class="player" :class="{ 'show-ui': showUi, closing }" @mousemove="pokeUi">
     <div class="p-top-hot" aria-hidden="true" @mouseenter="pokeUi" @mousemove="pokeUi" />
     <div class="p-bottom-hot" aria-hidden="true" @mouseenter="pokeUi" @mousemove="pokeUi" />
     <!-- 顶栏（布局空间，mpv 矩形之外） -->
@@ -1456,4 +1482,9 @@ onBeforeUnmount(() => {
 }
 .player.show-ui .p-bottom-hot { pointer-events: none; }
 .menu-strip.popover .a4k-picker { width: 100%; }
+
+/* 0.6.21 关闭瞬间清黑层：黑底与全部子层立即不可见、不挡点击，
+   详情页在停播清理完成前就能露出来，不等 mpv 子窗销毁。 */
+.player.closing { background: transparent !important; pointer-events: none; }
+.player.closing > * { visibility: hidden !important; }
 </style>

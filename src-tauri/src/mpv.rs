@@ -121,11 +121,24 @@ pub fn thumbfast_command(time_sec: f64, x: i64, y: i64) -> Value {
 
 /// 向 mpv 发送一条 JSON IPC 命令，如 ["set_property","pause",true]。
 pub fn send_command(state: &AppState, command: Value) -> Result<(), String> {
-    let mut player = state.player.lock().unwrap();
-    let writer = player
-        .ipc_writer
-        .as_mut()
-        .ok_or_else(|| "播放器未运行".to_string())?;
+    // 0.6.21：克隆写端后释放 player 锁再写。mpv 卡打开流时管道
+    // 写入可长时间阻塞，持 player 锁会堵死 stop/finalize 藏窗
+    // （真机日志停播后 28 秒子窗才隐藏）。写串行靠 ipc_write_lock，
+    // 阻塞只拖住本条命令线程，不拖停播清理。
+    let (mut writer, write_lock) = {
+        let player = state.player.lock().unwrap();
+        if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
+            return Err("播放器正在停止".to_string());
+        }
+        let writer = player
+            .ipc_writer
+            .as_ref()
+            .ok_or_else(|| "播放器未运行".to_string())?
+            .try_clone()
+            .map_err(|e| format!("克隆 mpv IPC 写端失败: {e}"))?;
+        (writer, player.ipc_write_lock.clone())
+    };
+    let _guard = write_lock.lock().unwrap();
     let line = format!("{}\n", json!({ "command": command }));
     writer
         .write_all(line.as_bytes())
@@ -346,7 +359,9 @@ pub fn finalize_session(
     emit_ended: bool,
 ) -> bool {
     // 1) 锁内摘出会话与进程句柄，标记已上报，避免重复
-    let (session, position_sec, duration_sec, child, job, mpv_hwnd) = {
+    // DS P2 幂等：stopped_reported 在锁内先标记、child/job/hwnd
+    // 同锁摘走，并发 finalize 第二个必然在标记处返回 false。
+    let (session, position_sec, duration_sec, child, job, mpv_hwnd, graceful, ipc_writer, ipc_write_lock) = {
         let mut player = state.player.lock().unwrap();
         let Some(session) = player.session.clone() else {
             return false;
@@ -376,8 +391,11 @@ pub fn finalize_session(
         let child = player.child.take();
         let job = player.job_handle.take();
         let mpv_hwnd = player.mpv_hwnd.take();
-        player.ipc_writer = None;
-        (session, position, duration, child, job, mpv_hwnd)
+        let ipc_writer = player.ipc_writer.take();
+        // DS P2：已出画面（loaded）的健康停播走优雅 quit；
+        // 未加载/卡打开流才 kill-first（真机 28 秒黑层那条路径）。
+        let graceful = player.machine.loaded;
+        (session, position, duration, child, job, mpv_hwnd, graceful, ipc_writer, player.ipc_write_lock.clone())
     };
 
     // 2) 先发 ended 事件，前端可立即决定下一集（上报在后台不阻塞）
@@ -394,7 +412,7 @@ pub fn finalize_session(
     // 3) 先强制销毁 mpv 子窗+进程（0.6.2）：旧顺序先网络上报再 kill，
     // 慢服务器上报期间 mpv 窗口残留盖住首页、sidecar 串行 dispatch
     // 被堵死（真机日志：Quit 后 Progress 洪水、Stopped 迟到）。
-    destroy_mpv(child, job, mpv_hwnd);
+    destroy_mpv(child, job, mpv_hwnd, graceful, ipc_writer, Some(ipc_write_lock));
 
     // 4) 网络上报挪后台线程，不阻塞停播返回
     {
@@ -449,7 +467,44 @@ pub fn finalize_session(
 /// 强制销毁 mpv：先隐藏子窗（残留画面立即消失）→ kill 进程 →
 /// 限时 wait 验证退出 → 未退则关 Job（KILL_ON_JOB_CLOSE）再 wait。
 /// 全程有日志，返回后保证子窗不可见、进程已回收或已下杀令。
-fn destroy_mpv(child: Option<std::process::Child>, job: Option<isize>, mpv_hwnd: Option<isize>) {
+fn destroy_mpv(
+    child: Option<std::process::Child>,
+    job: Option<isize>,
+    mpv_hwnd: Option<isize>,
+    graceful: bool,
+    ipc_writer: Option<std::fs::File>,
+    ipc_write_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
+) {
+    // 0.6.21：未加载/卡打开流先 kill 再藏窗——mpv 窗口线程不泵
+    // 消息，同步藏窗会等它（真机日志停播后 28 秒子窗才隐藏）。
+    // 已出画面的健康停播（DS P2）先异步发 quit、短等 800ms，
+    // 让 mpv 正常收尾；超时再 kill。quit 写入放线程，卡住也不
+    // 拖住销毁路径。
+    let mut child = child;
+    if graceful {
+        if let Some(mut w) = ipc_writer {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                // 与 send_command 同一把写锁，防 quit 行与在途命令交错
+                let _guard = ipc_write_lock.as_ref().map(|l| l.lock().unwrap());
+                let _ = w.write_all(b"{\"command\":[\"quit\"]}\n");
+                let _ = w.flush();
+            });
+        }
+        if let Some(c) = child.as_mut() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            while std::time::Instant::now() < deadline {
+                match c.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    if let Some(c) = child.as_mut() {
+        let _ = c.kill();
+    }
     #[cfg(windows)]
     if let Some(hwnd) = mpv_hwnd {
         win::hide_window(hwnd);
@@ -459,7 +514,6 @@ fn destroy_mpv(child: Option<std::process::Child>, job: Option<isize>, mpv_hwnd:
     let _ = mpv_hwnd;
     if let Some(mut child) = child {
         let pid = child.id();
-        let _ = child.kill();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match child.try_wait() {
@@ -497,52 +551,81 @@ fn close_job_handle(job: Option<isize>) {
     let _ = job;
 }
 
+/// play 开始（内部 stop_current 之后）捕获取消代次并重新接受 rect。
+pub fn begin_play(state: &AppState) -> u64 {
+    state.player.lock().unwrap().begin_play_epoch()
+}
+
+/// 在途 play 是否已被 stop 取消（用户关闭/换集）。
+pub fn play_cancelled(state: &AppState, epoch: u64) -> bool {
+    state.player.lock().unwrap().play_cancelled(epoch)
+}
+
 /// 手动停止（stop_player 命令 / 换集前 / 关窗）：先发 quit 让 mpv 优雅退出，
 /// 再走 finalize 上报。注意 finalize 会 kill 兜底。
 pub fn stop_current(state: &AppState, app: Option<&AppHandle>) {
     crate::util::log("[mpv] stop_current 收到停播（返回/关闭）");
     crate::imgproxy::set_playing(false);
-    // DS review 0.5.3 P1：先锁定本代 generation，sleep 期间若已起新会话，
-    // finalize 只结束本代，不误杀新播放。
-    let generation = {
+    // 0.6.21 关闭立即清黑层 + DS P1 单锁捕获：cancel epoch、
+    // 标记 intentional_stop、取 generation、无会话时摘残留
+    // child/job/hwnd 全在同一把锁完成。旧版分两次锁，快速重开
+    // 时新会话可能在中间装入、被旧 stop 误杀。
+    let (generation, residual_child, residual_job, mpv_hwnd, main_hwnd) = {
         let mut player = state.player.lock().unwrap();
-        match player.session.as_mut() {
+        player.cancel_play();
+        let generation = match player.session.as_mut() {
             Some(s) => {
-                // 先标记主动停播再发 quit：读线程管道关闭时据此不报「mpv 进程已退出」
                 s.intentional_stop = true;
                 Some(s.generation)
             }
             None => None,
-        }
-    };
-    let Some(generation) = generation else {
-        // 没有会话也可能残留子进程，清掉（不武装关窗拦截，避免吞真关窗）
-        let (child, job, mpv_hwnd, main_hwnd) = {
-            let mut player = state.player.lock().unwrap();
-            player.last_rect = None;
-            (player.child.take(), player.job_handle.take(), player.mpv_hwnd.take(), player.main_hwnd)
         };
-        #[cfg(windows)]
-        if let Some(main) = main_hwnd {
-            win::hide_mpv_children(main);
+        let (child, job) = if generation.is_none() {
+            (player.child.take(), player.job_handle.take())
+        } else {
+            (None, None)
+        };
+        let mpv_hwnd = if generation.is_none() {
+            player.mpv_hwnd.take()
+        } else {
+            player.mpv_hwnd
+        };
+        (generation, child, job, mpv_hwnd, player.main_hwnd)
+    };
+    // 异步藏已捕获的旧子窗；枚举兜底只在仍停播态（新 play 未
+    // begin）时做，避免把新会话子窗藏掉。
+    #[cfg(windows)]
+    {
+        if let Some(hwnd) = mpv_hwnd {
+            win::hide_window(hwnd);
         }
-        #[cfg(not(windows))]
-        let _ = main_hwnd;
-        if child.is_some() {
+        let still_stopped = !state.player.lock().unwrap().rect_accepting;
+        if still_stopped {
+            if let Some(main) = main_hwnd {
+                win::hide_mpv_children(main);
+            }
+        }
+        crate::util::log("[mpv] stop 入口已隐藏子窗并取消在途播放");
+    }
+    #[cfg(not(windows))]
+    let _ = (mpv_hwnd, main_hwnd);
+    let Some(generation) = generation else {
+        if residual_child.is_some() {
             *state.suppress_close_until.lock().unwrap() =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
         }
-        destroy_mpv(child, job, mpv_hwnd);
+        destroy_mpv(residual_child, residual_job, mpv_hwnd, false, None, None);
         return;
     };
     // mpv 退出会向父窗口发 WM_CLOSE，先武装关窗拦截（见 state.rs）
     *state.suppress_close_until.lock().unwrap() =
         Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-    // 先落 Stopping 终态再 quit：quit 引发的 property/end-file
-    // 噪声被守卫拒绝，不会把相位拉回 playing/paused
+    // 先落 Stopping 终态：quit/kill 引发的 property/end-file
+    // 噪声被守卫拒绝，不会把相位拉回 playing/paused。
+    // 不再同步发 quit 再 finalize（mpv 卡打开流时可阻塞数十秒，
+    // 真机日志停播 10:02:42、子窗 10:03:10 才隐藏）；finalize
+    // 按 loaded 决定优雅 quit 或 kill-first，回收有日志验证。
     apply_event(state, generation, PlayEvent::StopRequested);
-    let _ = send_command(state, json!(["quit"]));
-    // 不 sleep 等优雅退出：finalize 立即隐藏子窗+kill+验证回收
     finalize_session(state, app, Some(generation), None, false);
 }
 
@@ -642,16 +725,16 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
     #[cfg(not(windows))]
     let dpi_scale: Option<f64> = None;
     let effective_scale = resolve_scale(scale_factor, dpi_scale);
-    // 停播后迟到的 rect 上报（返回动画/ResizeObserver）不得复活子窗
-    {
-        let player = state.player.lock().unwrap();
-        if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
+    // 停播后迟到的 rect 上报不得复活子窗（DS P1：校验与写
+    // last_rect 必须同一把锁，否则 stop 在中间 cancel 后 rect
+    // 仍写回并 SWP_SHOWWINDOW 重新显示子窗）。
+    let (mpv_hwnd, main_hwnd, standalone, changed, epoch) = {
+        let mut player = state.player.lock().unwrap();
+        if !player.rect_accepting
+            || player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false)
+        {
             return;
         }
-    }
-    let (mpv_hwnd, main_hwnd, standalone, changed) = {
-        let mut player = state.player.lock().unwrap();
-        // last_scale 存生效 scale（locate_child_loop 定位时直接用）
         let changed = rect_changed(player.last_rect, player.last_scale, rect, effective_scale);
         player.last_rect = Some(rect);
         player.last_scale = effective_scale;
@@ -660,6 +743,7 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
             player.main_hwnd,
             player.standalone,
             changed,
+            player.play_epoch,
         )
     };
     if changed {
@@ -707,7 +791,12 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
             }),
         };
         if let Some(hwnd) = hwnd {
-            win::apply_rect(hwnd, main_hwnd, rect, effective_scale);
+            // DS P1：apply 前再验 epoch，期间被 stop 取消只藏不显
+            if play_cancelled(state, epoch) {
+                win::hide_window(hwnd);
+            } else {
+                win::apply_rect(hwnd, main_hwnd, rect, effective_scale);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -1029,6 +1118,7 @@ pub fn start(
     _state: &AppState,
     _session: SessionInfo,
     _req: PlayRequest,
+    _epoch: u64,
 ) -> Result<StartOutcome, String> {
     Err("mpv 内嵌播放仅支持 Windows 平台，当前平台无法播放".to_string())
 }
@@ -1039,6 +1129,7 @@ pub fn start(
     state: &AppState,
     session: SessionInfo,
     req: PlayRequest,
+    epoch: u64,
 ) -> Result<StartOutcome, String> {
     use std::os::windows::process::CommandExt;
 
@@ -1147,6 +1238,11 @@ pub fn start(
     let mut last_reason = String::new();
 
     for (idx, mode) in plan.iter().enumerate() {
+        // 0.6.21：启动前已被关闭取消就不再 spawn，免得子窗建到详情页
+        if play_cancelled(state, epoch) {
+            util::log("[mpv] 启动前播放已取消，中止启动");
+            return Err("播放已取消".to_string());
+        }
         let pipe_path = pipe_name(std::process::id(), &util::random_hex(6));
         let args = build_mpv_args(&MpvArgsInput {
             mode: *mode,
@@ -1275,8 +1371,19 @@ pub fn start(
         );
 
         // 连接 IPC：最长等 10 秒，期间轮询子进程，退出立即失败带退出码
-        let pipe = match connect_pipe(&mut child, &pipe_path, std::time::Duration::from_secs(10)) {
+        let pipe = match connect_pipe(state, epoch, &mut child, &pipe_path, std::time::Duration::from_secs(10)) {
             Ok(p) => p,
+            Err(fail) if fail.cancelled => {
+                // 关闭取消：立即杀进程+隐藏子窗，不走降级重试
+                let _ = child.kill();
+                let _ = child.wait();
+                close_job_handle(job_handle);
+                if req.main_hwnd != 0 {
+                    win::hide_mpv_children(req.main_hwnd);
+                }
+                util::log("[mpv] 启动中播放已取消，进程已销毁、子窗已隐藏");
+                return Err("播放已取消".to_string());
+            }
             Err(fail) => {
                 let code = fail.exit_code.or_else(|| {
                     let _ = child.kill();
@@ -1315,6 +1422,18 @@ pub fn start(
             }
         };
 
+        // 0.6.21：装会话前最后核对取消——stop 时会话未建它看不到，
+        // 这里若已取消直接销毁，绝不把子窗留给详情页。
+        if play_cancelled(state, epoch) {
+            let _ = child.kill();
+            let _ = child.wait();
+            close_job_handle(job_handle);
+            if req.main_hwnd != 0 {
+                win::hide_mpv_children(req.main_hwnd);
+            }
+            util::log("[mpv] 装会话前播放已取消，进程已销毁、子窗已隐藏");
+            return Err("播放已取消".to_string());
+        }
         // ---- 本步成功 ----
         let embedded = mode.embedded();
         util::log(&format!(
@@ -1427,18 +1546,29 @@ pub fn start(
 struct ConnectFail {
     reason: String,
     exit_code: Option<i32>,
+    cancelled: bool,
 }
 
 /// 连接 IPC 命名管道：mpv 建管需要时间，轮询重试至超时；
 /// 期间子进程若已退出立即返回（带退出码），不傻等满超时。
 #[cfg(windows)]
 fn connect_pipe(
+    state: &AppState,
+    epoch: u64,
     child: &mut std::process::Child,
     pipe_path: &str,
     timeout: std::time::Duration,
 ) -> Result<std::fs::File, ConnectFail> {
     let started = std::time::Instant::now();
     loop {
+        // 0.6.21：等 IPC 期间用户关闭立即中止，不等满 10 秒
+        if play_cancelled(state, epoch) {
+            return Err(ConnectFail {
+                reason: "播放已取消".to_string(),
+                exit_code: None,
+                cancelled: true,
+            });
+        }
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1453,6 +1583,7 @@ fn connect_pipe(
                             started.elapsed().as_millis()
                         ),
                         exit_code: status.code(),
+                        cancelled: false,
                     });
                 }
                 if started.elapsed() >= timeout {
@@ -1462,6 +1593,7 @@ fn connect_pipe(
                             timeout.as_secs()
                         ),
                         exit_code: None,
+                        cancelled: false,
                     });
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1943,6 +2075,7 @@ mod win {
         fn GetDpiForWindow(hwnd: Hwnd) -> u32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn ShowWindowAsync(hwnd: Hwnd, cmd: i32) -> i32;
         fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     }
@@ -2070,11 +2203,14 @@ mod win {
     /// 隐藏 mpv 子窗并投递 WM_CLOSE：跨进程 ShowWindow 有效，
     /// 残留画面先消失，进程随后由 kill/Job 回收。
     pub fn hide_window(hwnd: isize) {
+        // 0.6.21 全异步：目标窗口线程卡住（mpv 打开流）时同步
+        // ShowWindow/SetWindowPos 会等它泵消息，藏窗迟到数十秒。
+        // ShowWindowAsync + SWP_ASYNCWINDOWPOS 立即返回。
         unsafe {
-            let _ = ShowWindow(hwnd as Hwnd, 0); // SW_HIDE
+            let _ = ShowWindowAsync(hwnd as Hwnd, 0); // SW_HIDE
             // 清 rect：缩到 0 并移出客户区，残留帧无处可画
             let _ = SetWindowPos(hwnd as Hwnd, HWND_TOP, -32000, -32000, 0, 0,
-                SWP_NOACTIVATE | 0x0080 /* SWP_HIDEWINDOW */);
+                SWP_NOACTIVATE | 0x0080 /* SWP_HIDEWINDOW */ | 0x4000 /* SWP_ASYNCWINDOWPOS */);
             let _ = PostMessageW(hwnd as Hwnd, 0x0010, 0, 0); // WM_CLOSE
         }
     }

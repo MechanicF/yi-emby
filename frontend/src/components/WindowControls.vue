@@ -38,9 +38,14 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { try { unlistenResize?.() } catch { /* noop */ } })
 
-// 播放页点关闭先返回详情/首页，不直接退出整个程序（真机反馈）
+// 播放页点关闭先返回详情/首页，不直接退出整个程序（真机反馈）。
+// 0.6.21 必须走 PlayerView.exit() 同步清理（清黑层+停播），
+// 旧版直接 goBack 绕过 exit，mpv 子窗/黑层残留盖详情页数十秒。
 async function onClose() {
-  if (store.route?.name === 'player') { goBack(); return }
+  if (store.route?.name === 'player') {
+    window.dispatchEvent(new CustomEvent('yiemby-player-exit'))
+    return
+  }
   // 先告诉后端这是用户真关窗，否则播放中关窗拦截会把 X 当 mpv 异常退出吞掉
   try { await api.requestClose() } catch { /* noop */ }
   act((w) => w.close())

@@ -201,12 +201,40 @@ pub struct PlayerShared {
     /// secondary-sid 的写必须串行，否则最终显示轨与状态不一致。
     /// 注意：只在不持有 player 锁时获取，避免锁序死锁。
     pub danmu_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// IPC 写串行锁（0.6.21）：send_command 不再持 player 锁写管道。
+    /// 真机日志：mpv 卡在打开流时 quit 写入/藏窗同步等待 28 秒，
+    /// 持 player 锁会连带堵死 stop/finalize，黑层盖详情页。
+    pub ipc_write_lock: std::sync::Arc<std::sync::Mutex<()>>,
     /// 播放状态机（0.6.6 Batch1 单一事实源）：state 快照的
     /// phase/pos/paused/buffering/loaded 等字段由此同步
     pub machine: PlayMachine,
+    /// 播放取消代次（0.6.21）：每次 stop_current 自增。play 在途
+    /// （拉详情/PlaybackInfo/启动 mpv 期间）用户点关闭时会话可能
+    /// 还没建，stop 看不到会话直接返回，在途 play 随后把 mpv 子窗
+    /// 建到详情页上成黑层残留。play 捕获代次、各阶段核对，
+    /// 变了就中止且不建窗/立即销毁。
+    pub play_epoch: u64,
+    /// 是否接受 set_video_rect（0.6.21）：停播后迟到 rect 不得
+    /// 复活子窗（旧守卫只看 session.intentional_stop，会话已清时
+    /// 漏放，还会 find_mpv_child 把残留子窗重新 show）。
+    pub rect_accepting: bool,
 }
 
 impl PlayerShared {
+    /// 停播取消（0.6.21 纯逻辑）：自增代次、停收 rect、清 rect。
+    pub fn cancel_play(&mut self) {
+        self.play_epoch = self.play_epoch.wrapping_add(1);
+        self.rect_accepting = false;
+        self.last_rect = None;
+    }
+    /// 新 play 捕获代次并重新接受 rect。
+    pub fn begin_play_epoch(&mut self) -> u64 {
+        self.rect_accepting = true;
+        self.play_epoch
+    }
+    pub fn play_cancelled(&self, epoch: u64) -> bool {
+        self.play_epoch != epoch
+    }
     /// 把状态机事实同步进对外快照（音量/速率/轨道/速率徽标等
     /// 非状态机字段保留原值）。每次 apply 后调用。
     pub fn sync_snapshot(&mut self) {
@@ -248,9 +276,12 @@ impl Default for PlayerShared {
             danmu_track_id: None,
             desired_secondary: -1,
             danmu_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            ipc_write_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             stream_start_sec: 0.0,
             last_http_error: None,
             machine: PlayMachine::default(),
+            play_epoch: 0,
+            rect_accepting: true,
         }
     }
 }
@@ -261,4 +292,26 @@ pub struct CachedPlayback {
     pub item_id: String,
     pub playback_info: serde_json::Value,
     pub fetched_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_play_invalidates_inflight_epoch_and_rect() {
+        let mut p = PlayerShared::default();
+        let epoch = p.begin_play_epoch();
+        assert!(!p.play_cancelled(epoch));
+        assert!(p.rect_accepting);
+        // 加载期关闭：会话未建也必须让在途 play 失效、rect 停收
+        p.cancel_play();
+        assert!(p.play_cancelled(epoch));
+        assert!(!p.rect_accepting);
+        assert!(p.last_rect.is_none());
+        // 下一次 play 捕获新代次，不被上一次取消误伤
+        let epoch2 = p.begin_play_epoch();
+        assert!(!p.play_cancelled(epoch2));
+        assert!(p.rect_accepting);
+    }
 }

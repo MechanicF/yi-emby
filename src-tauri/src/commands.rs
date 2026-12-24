@@ -1198,6 +1198,15 @@ pub async fn play(
     blocking(move || {
         // 换集/重播：先停掉旧播放（上报 Stopped + DuckLog stop）
         mpv::stop_current(&st, Some(&app));
+        // 0.6.21 取消代次：加载期用户关闭会 stop 自增代次，
+        // 本 play 各阶段核对，取消后不再建 mpv 子窗盖详情页。
+        let epoch = mpv::begin_play(&st);
+        let cancelled = |stage: &str| -> Option<String> {
+            if mpv::play_cancelled(&st, epoch) {
+                util::log(&format!("[mpv] play 在{stage}已被关闭取消，中止"));
+                Some("播放已取消".to_string())
+            } else { None }
+        };
         // 新媒体重置弹幕仲裁状态（DS P2）：旧集的副字幕选择/弹幕轨
         // 不带到新集，前端 applyTrackChoices 会下发本集的选择
         {
@@ -1214,6 +1223,7 @@ pub async fn play(
         // PLAY_FIELDS 已含 Chapters,Trickplay，章节/缩略图直接从 raw 解析，
         // 不为播放页再多发一次详情请求。
         let raw = client.play_item_raw(&item_id)?;
+        if let Some(e) = cancelled("拉详情后") { return Err(e); }
         let item = client.map_item(&raw, None);
         let chapters = client.map_chapters(&raw);
         let trickplay = client.map_trickplay(&raw);
@@ -1263,6 +1273,7 @@ pub async fn play(
                 None => client.playback_info(&item_id, media_source_id.as_deref(), start_ticks)?,
             }
         };
+        if let Some(e) = cancelled("PlaybackInfo 后") { return Err(e); }
         let play_session_id = gv(&info, "PlaySessionId");
         // 候选链：DirectStreamUrl > TranscodingUrl > Path > 自拼，
         // mpv 打开 404/403 时按序换形态（见 emby::resolve_stream）
@@ -1347,7 +1358,13 @@ pub async fn play(
                 hwdec_override: hwdec_override.filter(|v| ["auto", "d3d11-copy", "d3d11", "no"].contains(&v.as_str())),
                 main_hwnd,
             },
+            epoch,
         )?;
+        // 启动期间被关闭：会话刚装上 stop 可能已错过，这里兜底销毁
+        if let Some(e) = cancelled("mpv 启动后") {
+            mpv::finalize_session(&st, Some(&app), Some(generation), None, false);
+            return Err(e);
+        }
 
         // 上报播放开始（Emby + DuckLog）
         client.report_playing(
@@ -1755,9 +1772,14 @@ pub async fn stop_player(
     let st = state.inner().clone();
     blocking(move || {
         mpv::stop_current(&st, Some(&app));
-        // 保留播放缓存关：停播后清理 mpv 缓存目录（0.5.10 接通，原为摆设）
+        // 保留播放缓存关：停播后清理 mpv 缓存目录（0.5.10 接通，原为摆设）。
+        // 0.6.21 清理挪后台：删大缓存目录可耗时数秒，不能拖住
+        // stop 返回（前端关闭等它，黑层多盖一会儿）。
         let keep = st.config.lock().unwrap().settings.play_cache_keep;
         if !keep {
+            let st_bg = st.clone();
+            std::thread::spawn(move || {
+                let st = st_bg;
             if let Some((_, dir)) = cache_dirs(&st).into_iter().find(|(n, _)| *n == "play") {
                 if ensure_safe_cache_dir(&dir).is_err() {
                     crate::util::log("[cache] 播放缓存目录不安全，跳过停播清理");
@@ -1767,6 +1789,7 @@ pub async fn stop_player(
                 crate::util::log("[cache] 停播后已清理播放缓存（保留开关关）");
                 }
             }
+            });
         }
         Ok(())
     })
