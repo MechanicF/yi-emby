@@ -233,6 +233,12 @@ impl PlayMachine {
                 if self.phase.is_terminal() { return Outcome::rejected(); }
                 let was_seeking = self.seeking;
                 self.first_frame = true;
+                // playback-restart 只可能在 file-loaded 后发生：file-loaded
+                // 事件若丢失（纹理真机实证画面已出仍报加载），首帧即
+                // 证明已加载，清 loading/buffering 防永久误报。
+                self.loaded = true;
+                self.buffering = false;
+                important = true;
                 if was_seeking {
                     // playback-restart = seek 后首帧，seek 完成
                     self.seeking = false;
@@ -523,6 +529,16 @@ mod tests {
         m.apply(1, Event::FileLoaded, 10);
         m.apply(1, Event::Position(100.2), 20);
         m
+    }
+
+    #[test]
+    fn first_frame_without_file_loaded_clears_loading() {
+        let mut m = started();
+        m.apply(1, Event::BufferingChanged(true), 5);
+        let out = m.apply(1, Event::FirstFrame, 10);
+        assert!(out.important);
+        assert!(m.loaded && m.first_frame && !m.buffering);
+        assert_eq!(m.phase, Phase::Playing);
     }
 
     #[test]

@@ -143,7 +143,9 @@ export function buildDanmuAss(comments, settings) {
       laneArr[lane].free = t + fixedDur
       laneArr[lane].lastStart = t
       fixedEnds.push(t + fixedDur)
-      const y = Math.max(0, Math.min(H - lineH, mode === 5 ? 12 + lane * lineH : H - 12 - (lane + 1) * lineH))
+      // 防遮挡：底部弹幕抬到字幕安全区（底部 14%）之上，不压字幕
+      const bottomBase = settings.antiOcclusion === false ? H - 12 : Math.round(H * 0.86)
+      const y = Math.max(0, Math.min(H - lineH, mode === 5 ? 12 + lane * lineH : bottomBase - (lane + 1) * lineH))
       lines.push(`Dialogue: 0,${assTime(t)},${assTime(t + fixedDur)},Danmu,,0,0,0,,{\\an8\\pos(${W / 2},${y})\\c${color}}${text}`)
     } else {
       if (scrollEnds.length >= maxScroll) continue

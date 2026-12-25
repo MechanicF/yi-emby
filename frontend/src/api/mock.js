@@ -168,6 +168,7 @@ let settings = {
   sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
   danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',
   danmu_force_override: false, danmu_line_height: 1.3,
+  danmu_anti_occlusion: true, danmu_buffer_sync: true,
   image_cache_mb: 512, image_cache_refresh_days: 7,
   play_cache_keep: false, play_cache_dir: '', tmdb_api_key: '',
   library_virtual: true, list_animation: true,

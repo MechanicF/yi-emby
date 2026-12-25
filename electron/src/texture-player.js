@@ -41,6 +41,7 @@ class TexturePlayer {
     this.actionChain = Promise.resolve()
     this.stopped = true
     this.lastHttpCode = 0
+    this.forwardedLoaded = false // file-loaded 补发兜底（每 loadfile 一次）
   }
 
   get active() { return !!this.player && !this.stopped }
@@ -206,6 +207,7 @@ class TexturePlayer {
     const m = text.match(/http(?: error| status|\/|\s)[^\d]{0,12}(403|404)\b/i)
       || text.match(/returned\s+(403|404)\b/i)
     if (m) this.lastHttpCode = Number(m[1])
+    if (type === 'file-loaded') this.forwardedLoaded = true
     if (type === 'file-loaded' || type === 'playback-restart') {
       if (type === 'file-loaded' && this.pendingStartSec > 1) {
         const t = this.pendingStartSec
@@ -278,6 +280,14 @@ class TexturePlayer {
           this.forwardEvent({ type: 'property', name, value })
         }
       }
+      // file-loaded 事件丢失兜底：已有时长+位置即证明加载完成，
+      // 补发一次（真机实证画面已出仍报加载）。seek 续播位置同样成立。
+      if (!this.forwardedLoaded && props.duration > 0 && props['time-pos'] != null) {
+        this.forwardedLoaded = true
+        this.log('[texture] file-loaded 事件未达，按 duration/time-pos 补发')
+        this.forwardEvent({ type: 'file-loaded' })
+        this.forwardEvent({ type: 'playback-restart' })
+      }
       // track-list 1s 一查：弹幕 ASS 轨认领
       if (tick % 4 === 0) {
         let tracks = null
@@ -340,6 +350,7 @@ class TexturePlayer {
     this.plan = plan
     this.generation = plan.generation
     this.candidateIndex = 0
+    this.forwardedLoaded = false
     this.lastProps = {}
     this.diag = { frames: 0, sharedFrames: 0, softwareFrames: 0, skipped: 0, importErr: '', sendErr: '', init: null, backendInfo: null }
     const width = Math.max(320, Math.round(rect?.width || 1280))
@@ -401,6 +412,7 @@ class TexturePlayer {
       if (a.texture_loadfile) {
         const lf = a.texture_loadfile
         this.candidateIndex = lf.index || this.candidateIndex + 1
+        this.forwardedLoaded = false
         this.pendingStartSec = lf.start_sec || 0
         this.log(`[texture] 换候选形态=${lf.kind} start=${(lf.start_sec || 0).toFixed(1)}s`)
         this.command('loadfile', lf.url, 'replace')

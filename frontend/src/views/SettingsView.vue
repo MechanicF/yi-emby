@@ -70,6 +70,7 @@ const form = ref({
   sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
   danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',
   danmu_force_override: false, danmu_line_height: 1.3,
+  danmu_anti_occlusion: true, danmu_buffer_sync: true,
   image_cache_mb: 512, image_cache_refresh_days: 7,
   play_cache_keep: false, play_cache_dir: '',
   library_virtual: true, list_animation: true,
@@ -103,6 +104,7 @@ function normalize() {
   f.sub_style = f.sub_style || 'outline'; f.sub_font = f.sub_font || 'Microsoft YaHei UI'; f.sub_color = f.sub_color || '#FFFFFF'
   f.danmu_style = f.danmu_style || 'scroll'; f.danmu_font = f.danmu_font || 'Microsoft YaHei UI'; f.danmu_color = f.danmu_color || '#FFFFFF'
   f.danmu_force_override = !!f.danmu_force_override; f.danmu_line_height = clamp(f.danmu_line_height, 1, 2.5, 1.3)
+  f.danmu_anti_occlusion = f.danmu_anti_occlusion !== false; f.danmu_buffer_sync = f.danmu_buffer_sync !== false
   f.image_cache_mb = clamp(f.image_cache_mb, 64, 8192, 512); f.image_cache_refresh_days = clamp(f.image_cache_refresh_days, 1, 90, 7)
   f.play_cache_keep = !!f.play_cache_keep; f.play_cache_dir = f.play_cache_dir || ''
   f.library_virtual = f.library_virtual !== false; f.list_animation = f.list_animation !== false
@@ -164,6 +166,7 @@ async function save(silent = false) {
       // sub2_* 后端保留兼容但播放不读（主/副共用样式），前端不再回传假值
       danmu_style: form.value.danmu_style, danmu_font: form.value.danmu_font, danmu_color: form.value.danmu_color,
       danmu_force_override: !!form.value.danmu_force_override, danmu_line_height: Number(form.value.danmu_line_height),
+      danmu_anti_occlusion: !!form.value.danmu_anti_occlusion, danmu_buffer_sync: !!form.value.danmu_buffer_sync,
       image_cache_mb: Number(form.value.image_cache_mb), image_cache_refresh_days: Number(form.value.image_cache_refresh_days),
       play_cache_keep: !!form.value.play_cache_keep, play_cache_dir: (form.value.play_cache_dir || '').trim(),
       library_virtual: !!form.value.library_virtual, list_animation: !!form.value.list_animation,
@@ -468,6 +471,14 @@ onMounted(() => { resetAccent(); load() })
         <div class="style-preview" aria-hidden="true">
           <span :style="{ fontFamily: form.danmu_font, color: form.danmu_color, fontSize: form.danmu_font_size + 'px', lineHeight: form.danmu_line_height, opacity: form.danmu_opacity }">前方高能预警！！！</span>
           <span :style="{ fontFamily: form.danmu_font, color: form.danmu_force_override ? form.danmu_color : '#ffd166', fontSize: form.danmu_font_size + 'px', lineHeight: form.danmu_line_height, opacity: form.danmu_opacity }">这画质绝了</span>
+        </div>
+        <div class="setting-row" :class="{ off: !form.danmu_enabled }">
+          <div class="sr-text"><b>防遮挡</b><small>弹幕不压字幕与控制条，爆发时自动抽稀，菜单打开时变淡</small></div>
+          <UiSwitch v-model="form.danmu_anti_occlusion" :disabled="!form.danmu_enabled" aria-label="弹幕防遮挡" />
+        </div>
+        <div class="setting-row" :class="{ off: !form.danmu_enabled }">
+          <div class="sr-text"><b>缓冲同步</b><small>缓冲/加载时弹幕同步暂停，恢复后与画面对齐不追赶</small></div>
+          <UiSwitch v-model="form.danmu_buffer_sync" :disabled="!form.danmu_enabled" aria-label="弹幕缓冲同步" />
         </div>
         <p class="compat-note">兼容弹幕 API：内置默认（留空）或任意 danmu-api 兼容服务根地址，填入上方「接口地址」即可。</p>
       </section>

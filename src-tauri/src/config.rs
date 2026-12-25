@@ -246,6 +246,11 @@ pub struct StoredSettings {
     pub danmu_force_override: bool,
     #[serde(default)]
     pub danmu_line_height: f64,
+    /// 弹幕防遮挡 / 缓冲同步（缺省开，纹理分支）。
+    #[serde(default = "default_true")]
+    pub danmu_anti_occlusion: bool,
+    #[serde(default = "default_true")]
+    pub danmu_buffer_sync: bool,
     /// 图片缓存上限 MB / 更新间隔天；播放缓存保留/目录。
     #[serde(default)]
     pub image_cache_mb: i64,
@@ -301,6 +306,8 @@ impl Default for StoredSettings {
             danmu_color: String::new(),
             danmu_force_override: false,
             danmu_line_height: 0.0,
+            danmu_anti_occlusion: true,
+            danmu_buffer_sync: true,
             image_cache_mb: 512,
             image_cache_refresh_days: 7,
             play_cache_keep: false,
@@ -556,6 +563,10 @@ pub struct SettingsDto {
     #[serde(default)]
     pub danmu_line_height: Option<f64>,
     #[serde(default)]
+    pub danmu_anti_occlusion: Option<bool>,
+    #[serde(default)]
+    pub danmu_buffer_sync: Option<bool>,
+    #[serde(default)]
     pub image_cache_mb: Option<i64>,
     #[serde(default)]
     pub image_cache_refresh_days: Option<i64>,
@@ -625,6 +636,8 @@ impl Config {
             danmu_color: Some(validate_color(&self.settings.danmu_color, "#FFFFFF")),
             danmu_force_override: Some(self.settings.danmu_force_override),
             danmu_line_height: Some(clamp_finite(if self.settings.danmu_line_height == 0.0 { 1.3 } else { self.settings.danmu_line_height }, 1.0, 2.5, 1.3)),
+            danmu_anti_occlusion: Some(self.settings.danmu_anti_occlusion),
+            danmu_buffer_sync: Some(self.settings.danmu_buffer_sync),
             image_cache_mb: Some(if self.settings.image_cache_mb <= 0 { 512 } else { self.settings.image_cache_mb.clamp(64, 8192) }),
             image_cache_refresh_days: Some(if self.settings.image_cache_refresh_days <= 0 { 7 } else { self.settings.image_cache_refresh_days.clamp(1, 90) }),
             play_cache_keep: Some(self.settings.play_cache_keep),
@@ -717,6 +730,8 @@ impl Config {
         if let Some(v) = &dto.danmu_color { if !v.trim().is_empty() { self.settings.danmu_color = validate_color(v, "#FFFFFF"); } }
         if let Some(v) = dto.danmu_force_override { self.settings.danmu_force_override = v; }
         if let Some(v) = dto.danmu_line_height { self.settings.danmu_line_height = clamp_finite(v, 1.0, 2.5, 1.3); }
+        if let Some(v) = dto.danmu_anti_occlusion { self.settings.danmu_anti_occlusion = v; }
+        if let Some(v) = dto.danmu_buffer_sync { self.settings.danmu_buffer_sync = v; }
         if let Some(v) = dto.image_cache_mb { self.settings.image_cache_mb = v.clamp(64, 8192); }
         if let Some(v) = dto.image_cache_refresh_days { self.settings.image_cache_refresh_days = v.clamp(1, 90); }
         if let Some(v) = dto.play_cache_keep { self.settings.play_cache_keep = v; }

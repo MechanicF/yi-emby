@@ -11,6 +11,7 @@ import WindowControls from '../components/WindowControls.vue'
 import Anime4kPicker from '../components/Anime4kPicker.vue'
 import FallbackImg from '../components/FallbackImg.vue'
 import { buildDanmuAss } from '../utils/danmuAss.js'
+import { danmuFrozen, thinDanmuForDom, danmuSafeInset } from '../utils/danmuGuard.js'
 import Danmaku from 'danmaku/dist/esm/danmaku.dom.js'
 import {
   fmtClock, episodeShort, epTitle, displayTitle,
@@ -49,7 +50,7 @@ const loadStuck = ref(false) // mpv 长时间无画面（黑屏卡死）提示
 let loadStuckTimer = null
 function armLoadStuck() {
   clearTimeout(loadStuckTimer); loadStuck.value = false
-  loadStuckTimer = setTimeout(() => { if (starting.value) loadStuck.value = true }, 25000)
+  loadStuckTimer = setTimeout(() => { if (starting.value && !firstFrameSeen && textureDrawn.value === 0) loadStuck.value = true }, 25000)
 }
 const loaded = ref(false)
 let cmdQueue = [] // 加载期操作排队，loaded 后顺序执行（seek 只留最新）
@@ -725,6 +726,9 @@ const danmuSettings = computed(() => {
     color: /^#[0-9a-f]{6}$/i.test(s.danmu_color || '') ? s.danmu_color : '#FFFFFF',
     forceOverride: s.danmu_force_override === true,
     lineHeight: clampNum(s.danmu_line_height, 1, 2.5, 1.3),
+    // 防遮挡/缓冲同步缺省开（纹理分支借鉴 NipaPlay 体验清单）
+    antiOcclusion: s.danmu_anti_occlusion !== false,
+    bufferSync: s.danmu_buffer_sync !== false,
   }
 })
 const danmuOn = ref(true)
@@ -747,16 +751,31 @@ let danmaku = null // weizhenye/Danmaku 实例（MIT，见 THIRD-PARTY.md）
 // 子窗口里，没有 <video>。用假 media 垫片把 mpv 时钟喂给它：
 // currentTime/paused/playbackRate getter + play/pause/seeking 事件，
 // 轨道分配/防重叠/暂停/seek 重排全由库负责（替换 0.4.0 自研渲染）。
+// 缓冲同步：缓冲/加载/seek/结束时弹幕时钟冻结（danmuGuard），
+// 与画面同停同走；恢复时清 rAF 时间戳防追赶爆发、时钟贴回进度。
+const danmuIsFrozen = computed(() => danmuFrozen({
+  on: danmuOn.value, paused: paused.value, buffering: buffering.value,
+  error: !!error.value, phase: phase.value,
+  bufferSync: danmuSettings.value.bufferSync,
+}))
 class FakeMedia extends EventTarget {
   get currentTime() { return danmuClock }
-  get paused() { return !danmuOn.value || paused.value || buffering.value || !!error.value }
+  get paused() { return danmuIsFrozen.value }
   get playbackRate() { return speed.value || 1 }
 }
 const fakeMedia = new FakeMedia()
 function danmuSyncEvent() {
   fakeMedia.dispatchEvent(new Event(fakeMedia.paused ? 'pause' : 'play'))
 }
-watch([paused, buffering, error, danmuOn], danmuSyncEvent)
+watch(danmuIsFrozen, (frozen, was) => {
+  danmuSyncEvent()
+  if (was && !frozen) {
+    danmuLastTs = 0 // 恢复首帧 dt=0，不把缓冲时长一次补进时钟
+    const drift = position.value - danmuClock
+    if (Math.abs(drift) > 1) resetDanmuClock(position.value)
+    else danmuClock = position.value
+  }
+})
 watch(() => store.settings?.danmu_enabled, (v) => {
   if (danmuOnTouched || v == null) return
   danmuOn.value = !!v
@@ -771,6 +790,16 @@ const danmuChipTitle = computed(() => {
     error: '弹幕匹配失败，点击关闭',
     idle: '弹幕，点击关闭',
   }[danmuStatus.value]
+})
+
+// 防遮挡安全区（底部字幕/控制条）+ 菜单打开时变淡不抢读
+const danmuLayerStyle = computed(() => {
+  const inset = danmuSafeInset(danmuSettings.value.antiOcclusion)
+  const dim = danmuSettings.value.antiOcclusion && !!openMenu.value // 队列是侧栏不压画面，不变淡
+  return {
+    opacity: danmuSettings.value.opacity * (dim ? 0.35 : 1),
+    top: inset.top, bottom: inset.bottom,
+  }
 })
 
 function danmuColor(c) {
@@ -799,7 +828,7 @@ function buildDanmaku() {
         danmuList[0]?.time_sec ?? '', danmuList[danmuList.length - 1]?.time_sec ?? '',
         // 内容指纹（DS P1）：首/中/尾文本，同集换源不误命中
         danmuList[0]?.text || '', danmuList[danmuList.length >> 1]?.text || '', danmuList[danmuList.length - 1]?.text || '',
-        s.opacity, s.fontSize, s.speed, s.style, s.font, s.color, s.forceOverride, s.lineHeight].join('|')
+        s.opacity, s.fontSize, s.speed, s.style, s.font, s.color, s.forceOverride, s.lineHeight, s.antiOcclusion].join('|')
       if (assCache.key === key && assCache.ass) {
         api.playerCmd('ui_log', `danmu ASS 缓存复用 key=${key.slice(0, 60)}`).catch(() => {})
         cmd('danmu_ass', assCache.ass)
@@ -816,11 +845,18 @@ function buildDanmaku() {
   }
   // mock / 纹理引擎：DOM 弹幕叠在画面上
   if (!danmuLayerEl.value) return
-  const { fontSize, speed: speedSetting, style: danmuStyle, font, color: danmuForceColor, forceOverride, lineHeight } = danmuSettings.value
+  const { fontSize, speed: speedSetting, style: danmuStyle, font, color: danmuForceColor, forceOverride, lineHeight, antiOcclusion } = danmuSettings.value
+  // 防遮挡：DOM 路径此前无密度治理，爆发糊墙；抽稀口径与 ASS 一致
+  const domList = antiOcclusion
+    ? thinDanmuForDom(danmuList, { speed: speedSetting, style: danmuStyle })
+    : danmuList
+  if (antiOcclusion && domList.length !== danmuList.length) {
+    api.playerCmd('ui_log', `danmu DOM 防遮挡抽稀 保留 ${domList.length}/${danmuList.length} 条`).catch(() => {})
+  }
   danmaku = new Danmaku({
     container: danmuLayerEl.value,
     media: fakeMedia,
-    comments: danmuList.map((c) => ({
+    comments: domList.map((c) => ({
       text: String(c.text).replace(/\s+/g, ' ').slice(0, 120),
       mode: danmuStyle === 'top' ? 'top' : danmuStyle === 'bottom' ? 'bottom'
         : c.mode === 4 ? 'bottom' : c.mode === 5 ? 'top' : 'rtl',
@@ -836,10 +872,12 @@ function buildDanmaku() {
     speed: 144 * speedSetting,
   })
   if (!danmuOn.value) danmaku.hide()
+  // 防遮挡开关改变层 inset 后容器尺寸变，下一帧让库按新尺寸重排车道
+  requestAnimationFrame(() => { try { danmaku?.resize() } catch { /* noop */ } })
   danmuSyncEvent()
 }
 // 字号/速度设置变化时重建（播放中改设置即时生效）
-watch(() => [danmuSettings.value.opacity, danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight], () => {
+watch(() => [danmuSettings.value.opacity, danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight, danmuSettings.value.antiOcclusion], () => {
   if (danmuList.length && danmuOn.value) buildDanmaku()
 })
 
@@ -956,6 +994,8 @@ function adjustDanmu(kind) {
   if (kind === 'danmu-font-up') s.danmu_font_size = clamp((s.danmu_font_size ?? 22) + 2, 12, 48)
   if (kind === 'danmu-speed-down') s.danmu_speed = clamp((s.danmu_speed ?? 1) - 0.25, 0.5, 2.5)
   if (kind === 'danmu-speed-up') s.danmu_speed = clamp((s.danmu_speed ?? 1) + 0.25, 0.5, 2.5)
+  if (kind === 'danmu-anti-toggle') s.danmu_anti_occlusion = s.danmu_anti_occlusion === false
+  if (kind === 'danmu-bufsync-toggle') s.danmu_buffer_sync = s.danmu_buffer_sync === false
   store.settings = s
   api.setSettings(s).catch(() => {})
   if (danmuList.length && danmuOn.value) buildDanmaku()
@@ -978,7 +1018,7 @@ function danmuFrame(ts) {
   danmuRaf = requestAnimationFrame(danmuFrame)
   const dt = danmuLastTs ? Math.min(0.1, (ts - danmuLastTs) / 1000) : 0
   danmuLastTs = ts
-  if (!danmuOn.value || paused.value || buffering.value || error.value) return
+  if (danmuIsFrozen.value) return
   danmuClock += dt * speed.value
 }
 
@@ -1039,6 +1079,8 @@ function menuModel(name) {
       step('字号 ＋', `${s.fontSize}px`, 'danmu-font-up'),
       step('速度 −', `${s.speed.toFixed(2)}×`, 'danmu-speed-down'),
       step('速度 ＋', `${s.speed.toFixed(2)}×`, 'danmu-speed-up'),
+      { label: '防遮挡（不压字幕/控制条）', value: ['danmu-anti-toggle'], active: s.antiOcclusion, keepOpen: true },
+      { label: '缓冲时弹幕同步暂停', value: ['danmu-bufsync-toggle'], active: s.bufferSync, keepOpen: true },
     ] }
   }
   // anime4k
@@ -1136,7 +1178,8 @@ onMounted(async () => {
       // 弹幕时钟校准：大跳变（外部 seek/切集）重排，小漂移平滑靠拢
       const drift = payload.position_sec - danmuClock
       if (Math.abs(drift) > 2.5) resetDanmuClock(payload.position_sec)
-      else danmuClock += drift * 0.5
+      // 缓冲同步冻结期间不漂移校准，防弹幕在缓冲中被进度快照拖着走
+      else if (!danmuIsFrozen.value) danmuClock += drift * 0.5
     }
     if (scrubbing.value == null) position.value = payload.position_sec ?? position.value
     if (payload.duration_sec) duration.value = payload.duration_sec
@@ -1149,7 +1192,9 @@ onMounted(async () => {
     if (payload.secondary_subtitle_track != null) curSecondary.value = payload.secondary_subtitle_track
     buffering.value = !!payload.buffering
     if (payload.first_frame) firstFrameSeen = true
-    if (payload.loaded && starting.value) {
+    // 首帧/playing 相位即证明画面已出：loaded 事件丢失时也清加载层，
+    // 防纹理真机「画面已出仍报长时间未出现」误报。
+    if ((payload.loaded || payload.first_frame || payload.phase === 'playing' || payload.phase === 'paused') && starting.value) {
       loaded.value = true
       starting.value = false
       buffering.value = false
@@ -1189,6 +1234,15 @@ onMounted(async () => {
     if (disposed || !payload) return
     textureDiag.value = payload
     textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
+    // 已有纹理帧画到 canvas = 画面确已出现，清加载误报（事件链兜底）
+    if (starting.value && (textureDrawn.value > 0 || (payload.frames || 0) > 0)) {
+      firstFrameSeen = true
+      loaded.value = true
+      starting.value = false
+      buffering.value = false
+      loadStuck.value = false; clearTimeout(loadStuckTimer)
+      flushCmdQueue()
+    }
   }))
   unlisteners.push(await api.on('texture-fallback', ({ payload }) => {
     if (disposed) return
@@ -1298,7 +1352,7 @@ onBeforeUnmount(() => {
         <!-- 弹幕层：Danmaku 库渲染进此容器，pointer-events none 不挡点击/滚轮 -->
         <div
           ref="danmuLayerEl" class="danmu-layer" aria-hidden="true"
-          :style="{ opacity: danmuSettings.opacity }"
+          :style="danmuLayerStyle"
         />
         <div v-if="buffering && !error" class="buffering">
           <div class="load-brand" role="status" aria-label="正在加载影片">
@@ -1493,6 +1547,8 @@ onBeforeUnmount(() => {
           <button @click="adjustDanmu('danmu-font-up')">字号 ＋</button>
           <button @click="adjustDanmu('danmu-speed-down')">速度 − {{ danmuSettings.speed.toFixed(2) }}×</button>
           <button @click="adjustDanmu('danmu-speed-up')">速度 ＋</button>
+          <button :class="{ on: danmuSettings.antiOcclusion }" :aria-pressed="danmuSettings.antiOcclusion" @click="adjustDanmu('danmu-anti-toggle')">防遮挡 {{ danmuSettings.antiOcclusion ? '开' : '关' }}</button>
+          <button :class="{ on: danmuSettings.bufferSync }" :aria-pressed="danmuSettings.bufferSync" @click="adjustDanmu('danmu-bufsync-toggle')">缓冲同步 {{ danmuSettings.bufferSync ? '开' : '关' }}</button>
         </template>
         <template v-else-if="openMenu === 'speed'">
           <span class="ms-title">播放速度</span>
