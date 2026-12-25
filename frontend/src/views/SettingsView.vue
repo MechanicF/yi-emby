@@ -66,7 +66,7 @@ const form = ref({
   anime4k_restore: true,
   anime4k_enhance: false,
   proxy_mode: 'system', ignore_ssl: false,
-  hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false, tmdb_api_key: '',
+  hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false, playback_engine: 'texture', hdr_output: true, tmdb_api_key: '',
   sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
   danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',
   danmu_force_override: false, danmu_line_height: 1.3,
@@ -98,6 +98,8 @@ function normalize() {
   f.ignore_ssl = !!f.ignore_ssl
   f.hwdec = ['auto','d3d11-copy','d3d11','no'].includes(f.hwdec) ? f.hwdec : 'auto'
   f.gpu_adapter = f.gpu_adapter || ''; f.sdr_to_hdr = !!f.sdr_to_hdr; f.tmdb_api_key = f.tmdb_api_key || ''
+  f.playback_engine = ['texture','wid'].includes(f.playback_engine) ? f.playback_engine : 'texture'
+  f.hdr_output = f.hdr_output !== false
   f.sub_style = f.sub_style || 'outline'; f.sub_font = f.sub_font || 'Microsoft YaHei UI'; f.sub_color = f.sub_color || '#FFFFFF'
   f.danmu_style = f.danmu_style || 'scroll'; f.danmu_font = f.danmu_font || 'Microsoft YaHei UI'; f.danmu_color = f.danmu_color || '#FFFFFF'
   f.danmu_force_override = !!f.danmu_force_override; f.danmu_line_height = clamp(f.danmu_line_height, 1, 2.5, 1.3)
@@ -156,6 +158,7 @@ async function save(silent = false) {
       anime4k_enhance: !!form.value.anime4k_enhance,
       proxy_mode: form.value.proxy_mode, proxy_enabled: form.value.proxy_mode === 'custom', ignore_ssl: !!form.value.ignore_ssl,
       hwdec: form.value.hwdec, gpu_adapter: form.value.gpu_adapter, sdr_to_hdr: !!form.value.sdr_to_hdr,
+      playback_engine: form.value.playback_engine, hdr_output: !!form.value.hdr_output,
       tmdb_api_key: (form.value.tmdb_api_key || '').trim(),
       sub_style: form.value.sub_style, sub_font: form.value.sub_font, sub_color: form.value.sub_color,
       // sub2_* 后端保留兼容但播放不读（主/副共用样式），前端不再回传假值
@@ -363,6 +366,14 @@ onMounted(() => { resetAccent(); load() })
       <section v-if="activeCat === 'set-video'" class="setting-block glass">
         <h3>视频设置</h3>
         <p>硬件解码与输出选项，下次播放生效。</p>
+        <div class="setting-row">
+          <div class="sr-info"><b>播放引擎</b><small>纹理引擎：画面进界面层，控件/弹幕可叠加（测试版默认）；兼容引擎：旧子窗口方式。纹理启动失败会自动回退兼容引擎并提示。下次播放生效</small></div>
+          <UiSelect v-model="form.playback_engine" :options="[{value:'texture',label:'纹理引擎（测试）'},{value:'wid',label:'兼容引擎'}]" aria-label="播放引擎" />
+        </div>
+        <div class="setting-row">
+          <div class="sr-info"><b>HDR 输出</b><small>纹理引擎以 HDR 管线输出（需显示器开启 HDR）；初始化失败自动降级 SDR 并提示</small></div>
+          <UiSwitch v-model="form.hdr_output" aria-label="HDR 输出" />
+        </div>
         <div class="setting-row">
           <div class="sr-info"><b>硬件解码</b><small>D3D11 Copy 兼容性最好；软解最吃 CPU</small></div>
           <UiSelect v-model="form.hwdec" :options="[{value:'auto',label:'自动'},{value:'d3d11-copy',label:'D3D11 Copy'},{value:'d3d11',label:'D3D11'},{value:'no',label:'软解'}]" aria-label="硬件解码" />

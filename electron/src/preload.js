@@ -16,7 +16,68 @@
 // ({"event": "...", "payload": ...}) plus main-process events:
 // 'window-state', 'sidecar-started', 'sidecar-exit'.
 
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, sharedTexture } = require('electron')
+
+// 纹理引擎接收端（0.7.0-beta.1）：sharedTexture 帧 + 软件帧回退都画进
+// PlayerView 的 #yiemby-texture-canvas（DOM 控件/弹幕叠在其上）。
+// preload 与主世界共享 DOM，canvas 按 id 现查（切集/卸载后自动失效）。
+const textureStats = { drawn: 0, sharedDrawn: 0, softwareDrawn: 0, drawErr: '', receiver: 'missing' }
+let canvasCache = null
+function textureCanvas() {
+  if (canvasCache && canvasCache.isConnected) return canvasCache
+  canvasCache = document.getElementById('yiemby-texture-canvas')
+  return canvasCache
+}
+function drawVideoFrame(vf) {
+  const canvas = textureCanvas()
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  if (canvas.width !== vf.displayWidth || canvas.height !== vf.displayHeight) {
+    canvas.width = vf.displayWidth; canvas.height = vf.displayHeight
+  }
+  ctx.drawImage(vf, 0, 0)
+  textureStats.drawn++; textureStats.sharedDrawn++
+}
+try {
+  if (sharedTexture && sharedTexture.setSharedTextureReceiver) {
+    sharedTexture.setSharedTextureReceiver(async (data) => {
+      const imp = data.importedSharedTexture
+      try {
+        const vf = imp.getVideoFrame()
+        try { drawVideoFrame(vf) } finally { vf.close() }
+      } catch (e) { textureStats.drawErr = String((e && e.message) || e) }
+      try { imp.release() } catch {}
+    })
+    textureStats.receiver = 'set'
+  }
+} catch (e) {
+  textureStats.receiver = 'error'
+  textureStats.drawErr = String((e && e.message) || e)
+}
+ipcRenderer.send('yiemby:texture-receiver', textureStats.receiver === 'set')
+ipcRenderer.on('yiemby:sw-frame', (_evt, buf, w, h, stride, fmt) => {
+  try {
+    if (fmt !== 'bgra' && fmt !== 'rgba') { textureStats.drawErr = `未知软件帧格式 ${fmt}`; return }
+    const canvas = textureCanvas()
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    const src = new Uint8Array(buf)
+    const img = ctx.createImageData(w, h)
+    const dst = img.data
+    for (let y = 0; y < h; y++) {
+      const ro = y * stride, doff = y * w * 4
+      for (let x = 0; x < w; x++) {
+        const si = ro + x * 4, di = doff + x * 4
+        if (fmt === 'bgra') { dst[di] = src[si + 2]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si] }
+        else { dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2] }
+        dst[di + 3] = 255
+      }
+    }
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+    ctx.putImageData(img, 0, 0)
+    textureStats.drawn++; textureStats.softwareDrawn++
+  } catch (e) { textureStats.drawErr = String((e && e.message) || e) }
+})
 
 // 错误提示净化：Electron 会给 invoke 失败加
 // "Error invoking remote method '...': Error:" 前缀，渲染层只看人话。
@@ -104,6 +165,7 @@ contextBridge.exposeInMainWorld('yiemby', {
   closeWindow: windowControls.close,
   isMaximized: windowControls.isMaximized,
   platform: process.platform,
+  textureStats: () => ({ ...textureStats }),
   // 主进程经 additionalArguments 注入的真实版本号（关于页/顶栏/标题同源）
   appVersion: (process.argv.find((a) => a.startsWith('--yiemby-version=')) || '')
     .slice('--yiemby-version='.length) || null,

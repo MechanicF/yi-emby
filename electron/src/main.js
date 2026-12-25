@@ -19,7 +19,7 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
-const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker, dialog, Notification } = require('electron')
+const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker, dialog, Notification, sharedTexture } = require('electron')
 const log = require('electron-log/main')
 log.initialize()
 log.transports.file.level = 'info'
@@ -29,6 +29,7 @@ const { SidecarClient } = require('./sidecar')
 const { loadWindowState, trackWindowState } = require('./window-state')
 const { registerMenuOverlay, hideMenu } = require('./menu-overlay')
 const { startPointerActivityPoller } = require('./pointer-activity')
+const { TexturePlayer } = require('./texture-player')
 
 const APP_NAME = '壹Emby'
 const isDev = !app.isPackaged
@@ -39,6 +40,7 @@ const isDev = !app.isPackaged
 // 关掉该检测（Electron 社区对白屏的通行修法），配合 restore/show
 // 时 invalidate 强制重绘双保险。必须在 app ready 前设置。
 try { app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion') } catch {}
+try { app.commandLine.appendSwitch('ignore-gpu-blocklist') } catch {} // 纹理引擎 GPU 路径（原型同款）
 
 // ---------------------------------------------------------------- paths
 
@@ -91,6 +93,10 @@ function windowIcon() {
 let mainWindow = null
 let sidecar = null
 let quitting = false
+let texturePlayer = null
+let textureReceiverReady = null // preload 上报可能早于执行器创建，先存模块级
+let lastVideoRect = null
+const isTestBuild = app.getVersion().includes('-') || process.env.YIEMBY_DISABLE_UPDATE === '1'
 
 function sendEvent(event, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -153,6 +159,9 @@ function createSidecar(win) {
     },
   })
   client.on('event', (event, payload) => {
+    if (event === 'player-ended' || event === 'player-error') {
+      try { texturePlayer?.stop() } catch {}
+    }
     if (event === '__window_fullscreen') { if (mainWindow) mainWindow.setFullScreen(!!payload?.fullscreen); return }
     if (event === '__ready') {
       const st = windowStatePayload(win)
@@ -199,7 +208,10 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      // 纹理支线：preload 需要 electron sharedTexture 接收端，
+      // sandbox preload 拿不到该模块。contextIsolation 仍开、
+      // renderer 仍无 Node，preload 是唯一桥（DS review 复核项）。
+      sandbox: false,
       webSecurity: true,
       additionalArguments: [`--yiemby-version=${app.getVersion()}`],
     },
@@ -273,12 +285,24 @@ function createWindow() {
 // ---------------------------------------------------------------- IPC
 
 function registerIpc() {
+  ipcMain.on('yiemby:texture-receiver', (_evt, ready) => {
+    textureReceiverReady = !!ready
+    if (texturePlayer) texturePlayer.receiverReady = !!ready
+    log.info(`[texture] receiver ready=${!!ready}`)
+  })
   ipcMain.handle('yiemby:invoke', async (_evt, cmd, args) => {
     if (typeof cmd !== 'string' || !cmd) throw new Error('invoke: cmd must be a non-empty string')
     if (args !== undefined && (args === null || typeof args !== 'object' || Array.isArray(args))) {
       throw new Error('invoke: args must be a plain object')
     }
     if (!sidecar) throw new Error('sidecar not initialised')
+    // 测试版更新通道禁用（0.7.0-beta.1）：不污染生产更新，禁静默明示
+    if (isTestBuild && (cmd === 'check_update' || cmd === 'install_update' || cmd === 'cancel_update')) {
+      log.info(`[update] 测试版禁用更新通道 cmd=${cmd} version=${app.getVersion()}`)
+      if (cmd === 'check_update') return { version: null, notice: '测试版已禁用自动更新（不影响正式版），新测试包请手动下载' }
+      if (cmd === 'cancel_update') return null
+      throw new Error('测试版已禁用自动更新，请手动下载新测试包安装')
+    }
     // 热更新走 electron-updater（GitHub Releases），不进 sidecar
     if (cmd === 'cancel_update') {
       // 0.6.20 取消响应：先广播「取消中」让界面立即锁定反馈，
@@ -669,6 +693,85 @@ function registerIpc() {
       }
       powerBlockerId = null
     }
+    // ---- 纹理引擎拦截层（0.7.0-beta.1）----
+    if (cmd === 'set_video_rect' && args) {
+      lastVideoRect = { x: args.x, y: args.y, width: args.width, height: args.height }
+      if (texturePlayer?.active && mainWindow && !mainWindow.isDestroyed()) {
+        const scale = windowStatePayload(mainWindow).scaleFactor || 1
+        texturePlayer.resize(args.width * scale, args.height * scale)
+      }
+      return sidecar.invoke(cmd, args)
+    }
+    if (cmd === 'play') {
+      const result = await sidecar.invoke(cmd, args ?? {})
+      const plan = result?.__texture_plan
+      if (plan) {
+        delete result.__texture_plan // 候选 URL/代理绝不下发渲染层
+        try {
+          if (!texturePlayer) throw new Error('纹理执行器未初始化')
+          const scale = mainWindow && !mainWindow.isDestroyed()
+            ? (windowStatePayload(mainWindow).scaleFactor || 1) : 1
+          const rect = lastVideoRect
+            ? { width: lastVideoRect.width * scale, height: lastVideoRect.height * scale }
+            : null
+          await texturePlayer.start(plan, rect)
+          result.engine = 'texture'
+          log.info(`[texture] 纹理播放已启动 gen=${plan.generation}`)
+        } catch (e) {
+          const reason = String((e && e.message) || e)
+          log.error(`[texture] 纹理启动失败，回退 wid: ${reason}`)
+          try { texturePlayer?.stop() } catch {}
+          try {
+            const fb = await sidecar.invoke('texture_fallback', { generation: plan.generation, reason })
+            result.engine = 'wid'
+            const msg = `纹理引擎启动失败（${reason}），已自动回退到兼容播放引擎`
+            result.notice = result.notice ? `${msg}；${result.notice}` : msg
+            if (fb?.notice) result.notice += `；${fb.notice}`
+            sendEvent('texture-fallback', { message: msg, engine: 'wid' })
+          } catch (fbErr) {
+            const fbMsg = String((fbErr && fbErr.message) || fbErr)
+            log.error(`[texture] 回退 wid 也失败: ${fbMsg}`)
+            await sidecar.invoke('stop_player', {}).catch(() => {})
+            throw new Error(`纹理引擎启动失败（${reason}），回退兼容引擎也失败：${fbMsg}`)
+          }
+        }
+      } else if (texturePlayer?.active) {
+        texturePlayer.stop() // wid 播放前停掉旧纹理会话
+      }
+      return result
+    }
+    if (cmd === 'player_cmd') {
+      const result = await sidecar.invoke(cmd, args ?? {})
+      if (result?.__texture_actions) {
+        await texturePlayer?.executeActions(result.__texture_actions)
+        return null
+      }
+      return result
+    }
+    if (cmd === 'player_screenshot') {
+      const result = await sidecar.invoke(cmd, args ?? {})
+      if (result?.__texture_actions) {
+        await texturePlayer?.executeActions(result.__texture_actions)
+        const filePath = result.path
+        let lastLen = 0
+        for (let i = 0; i < 100; i++) {
+          try {
+            const st = fs.statSync(filePath)
+            if (st.isFile() && st.size > 0) {
+              if (st.size === lastLen) return filePath
+              lastLen = st.size
+            }
+          } catch {}
+          await new Promise((r) => setTimeout(r, 100))
+        }
+        throw new Error('截图失败：播放器未生成图片文件，请重试')
+      }
+      return result
+    }
+    if (cmd === 'stop_player') {
+      try { return await sidecar.invoke(cmd, args ?? {}) }
+      finally { try { texturePlayer?.stop() } catch {} }
+    }
     return sidecar.invoke(cmd, args ?? {})
   })
 
@@ -769,6 +872,15 @@ if (!app.requestSingleInstanceLock()) {
       send: sendEvent,
     })
     sidecar = createSidecar(win)
+    texturePlayer = new TexturePlayer({
+      getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      resourcesDir: resourcesDir(),
+      log: (m) => log.info(m),
+      sendEvent,
+      invokeSidecar: (c, a) => sidecar.invoke(c, a),
+      sharedTexture,
+    })
+    texturePlayer.receiverReady = textureReceiverReady
     try {
       sidecar.start() // eager: surface a missing binary immediately in logs
     } catch (err) {
@@ -799,6 +911,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.on('before-quit', (event) => {
+    try { texturePlayer?.stop() } catch {}
     if (quitting || !sidecar?.running) return
     quitting = true
     event.preventDefault()

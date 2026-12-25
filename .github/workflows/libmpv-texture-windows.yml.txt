@@ -1,0 +1,27 @@
+name: libmpv-texture-windows
+# 纹理测试版 Windows 出包。集成权限推 workflow 会 403，
+# Simon 手动把本文件改名去掉 .txt 后提交到 libmpv-texture 分支即可启用；
+# 或在 GitHub 网页 Actions 页用 workflow_dispatch 手动触发。
+on:
+  workflow_dispatch:
+  push:
+    branches: [libmpv-texture]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build texture test package
+        shell: pwsh
+        run: ./electron/scripts/ci-build-windows.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: YiEmby-0.7.0-beta.1-win-x64
+          path: electron/dist-electron/*.exe
+          retention-days: 14

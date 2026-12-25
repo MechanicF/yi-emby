@@ -163,7 +163,7 @@ let settings = {
   anime4k_restore: true,
   anime4k_enhance: false,
   proxy_mode: 'system', ignore_ssl: false,
-  hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false,
+  hwdec: 'auto', gpu_adapter: '', sdr_to_hdr: false, playback_engine: 'texture', hdr_output: true,
   sub_style: 'outline', sub_font: 'Microsoft YaHei UI', sub_color: '#FFFFFF',
   sub2_style: 'outline', sub2_font: 'Microsoft YaHei UI', sub2_color: '#FFE9A8',
   danmu_style: 'scroll', danmu_font: 'Microsoft YaHei UI', danmu_color: '#FFFFFF',

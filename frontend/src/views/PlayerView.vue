@@ -69,6 +69,27 @@ const videoArea = ref(null)
 const rootEl = ref(null)
 const queueListEl = ref(null)
 const screenshotBusy = ref(false)
+// 播放引擎（0.7.0-beta.1）：texture=canvas 纹理层，wid=旧子窗口。
+// 初值取设置，play 返回的 engine 为准；回退事件切 wid 并 toast。
+const engine = ref(store.settings?.playback_engine === 'wid' ? 'wid' : 'texture')
+const textureDiag = ref(null)
+const textureDrawn = ref(0)
+let textureDrawnTimer = null
+const engineLabel = computed(() => engine.value === 'texture' ? '纹理引擎' : '兼容引擎')
+const textureDiagTitle = computed(() => {
+  const d = textureDiag.value
+  if (!d) return engineLabel.value
+  const init = d.init || {}
+  return [
+    `backend=${init.backend || '-'} sharedTexture=${init.sharedTexture} hdrSupported=${init.hdrSupported}`,
+    `hwdec=${d.hwdecCurrent || '-'} codec=${d.videoCodec || '-'} vf-fps=${d.vfFps || '-'} display-fps=${d.displayFps || '-'}`,
+    `dropped=${d.frameDrop || '-'} vo-dropped=${d.voDrop || '-'} frames=${d.frames} drawn=${textureDrawn.value}`,
+    `候选 ${((d.candidateIndex || 0) + 1)}/${d.candidateCount || '-'} Anime4K=${d.glsl ? '开' : '关'}`,
+    d.videoParams ? `video-params=${d.videoParams}` : '',
+    d.importErr ? `importErr=${d.importErr}` : '',
+    d.sendErr ? `sendErr=${d.sendErr}` : '',
+  ].filter(Boolean).join('\n')
+})
 
 // 当前轨道（mpv 实际）与用户选择（预选/菜单，跨集保留）
 const curAudio = ref(null)
@@ -371,6 +392,7 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
       voOverride, hwdecOverride,
     })
     if (seq !== playSeq || disposed || leaving) { api.stopPlayer().catch(() => {}); return } // 快速切集/已关闭：旧响应不覆盖、不复活子窗
+    if (res?.engine) engine.value = res.engine
     applyMediaSource(res?.media_source)
     chapters.value = res?.chapters || []
     if (res?.notice) toast(res.notice) // mpv 降级独立窗口等提示（后端 PlayResultDto.notice）
@@ -765,9 +787,9 @@ function destroyDanmaku() {
 function buildDanmaku() {
   destroyDanmaku()
   if (!danmuList.length) return
-  if (!api.isMock) {
-    // ASS 注入 mpv secondary-sid（0.6.2）：DOM 弹幕被 mpv 原生子窗
-    // 盖住看不见，画面内渲染才真生效；设置变化重生成重注入。
+  if (!api.isMock && engine.value !== 'texture') {
+    // wid：ASS 注入 mpv secondary-sid（0.6.2），DOM 弹幕被子窗盖住。
+    // texture：画面在 canvas，DOM 弹幕直接叠加（下方路径），不注 ASS 防双份。
     if (danmuOn.value) {
       // 同集缓存复用（0.6.4）：ASS 只在弹幕加载完成/设置变化/开关/
       // 重新匹配时生成；seek/暂停/恢复不重生成。key=集+设置+条数+
@@ -792,7 +814,7 @@ function buildDanmaku() {
     }
     return
   }
-  // mock 无 mpv：保留 DOM 弹幕供截图 QA
+  // mock / 纹理引擎：DOM 弹幕叠在画面上
   if (!danmuLayerEl.value) return
   const { fontSize, speed: speedSetting, style: danmuStyle, font, color: danmuForceColor, forceOverride, lineHeight } = danmuSettings.value
   danmaku = new Danmaku({
@@ -1163,6 +1185,25 @@ onMounted(async () => {
   }))
   unlisteners.push(await api.on('media-key', ({ payload }) => { if (disposed) return; if (payload?.action === 'toggle') togglePause(); else if (payload?.action === 'next' && nextItem.value) playNext() }))
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
+  unlisteners.push(await api.on('texture-diag', ({ payload }) => {
+    if (disposed || !payload) return
+    textureDiag.value = payload
+    textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
+  }))
+  unlisteners.push(await api.on('texture-fallback', ({ payload }) => {
+    if (disposed) return
+    engine.value = 'wid'
+    destroyDanmaku()
+    if (danmuOn.value && danmuList.length) buildDanmaku() // 切 ASS 弹幕
+    reportRectBurst()
+    if (payload?.message) toast(payload.message, 'error')
+  }))
+  unlisteners.push(await api.on('texture-notice', ({ payload }) => {
+    if (!disposed && payload?.message) toast(payload.message)
+  }))
+  textureDrawnTimer = setInterval(() => {
+    textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
+  }, 1000)
   unlisteners.push(await api.on('player-escape', () => { if (disposed) return; if (openMenu.value) openMenu.value = null; else exit() }))
   unlisteners.push(await api.on('player-ended', () => {
     if (disposed) return
@@ -1190,6 +1231,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   disposed = true
+  clearInterval(textureDrawnTimer)
   clearTimeout(pendingPauseTimer); clearTimeout(pauseWatchdogTimer); pendingPause = null
   if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
   api.setCaptionColor('light')
@@ -1225,6 +1267,7 @@ onBeforeUnmount(() => {
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
+      <span v-else class="p-capsule static" :title="textureDiagTitle">{{ engineLabel }}<template v-if="engine === 'texture' && textureDiag"> · {{ textureDiag.hwdecCurrent || 'hwdec?' }} · {{ textureDiag.vfFps || '-' }}fps · 丢帧{{ textureDiag.frameDrop || 0 }}</template></span>
       <!-- 加载/缓冲时速率只在中央加载层显示，顶栏徽标隐藏避免重复；无数据不渲染 -->
       <span v-if="rateLabel && !buffering && !error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
       <WindowControls class="on-dark" />
@@ -1236,6 +1279,10 @@ onBeforeUnmount(() => {
         @click="togglePause" @dblclick="toggleFullscreen"
         @wheel.prevent="setVolume(volume + (Math.sign(-$event.deltaY) * 5))"
       >
+        <canvas
+          v-show="engine === 'texture' && !api.isMock"
+          id="yiemby-texture-canvas" class="texture-canvas" aria-hidden="true"
+        />
         <div v-if="api.isMock" class="mock-stage">
           <img decoding="async"
             v-if="current.backdrop_url || current.poster_url" class="mock-bg"
@@ -1550,6 +1597,12 @@ onBeforeUnmount(() => {
   font-weight: 600; line-height: 1.4;
 }
 .danmu-layer > div { font-weight: 600; line-height: 1.4; }
+/* 纹理 canvas：铺满视频区，DOM 控件/弹幕在其上（z-index 3+） */
+.texture-canvas {
+  position: absolute; inset: 0; z-index: 1;
+  width: 100%; height: 100%; display: block;
+  object-fit: contain; background: #000; pointer-events: none;
+}
 </style>
 
 <style scoped>

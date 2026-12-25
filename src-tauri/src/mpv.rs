@@ -23,7 +23,7 @@ use crate::ducklog;
 use crate::util;
 use crate::emby::{EmbyClient, StreamCandidate};
 use crate::playstate::{now_ms, Action, Event as PlayEvent, Outcome};
-use crate::state::{AppState, PlayerStateEvent, SessionInfo, VideoRect};
+use crate::state::{AppState, PlayerStateEvent, SessionInfo, TextureReqSnapshot, VideoRect};
 
 pub struct PlayRequest {
     /// 播放 URL 候选链（至少一条；404/403 时按序换下一种形态重试）
@@ -171,6 +171,23 @@ fn spawn_ipc_writer(
 /// 一并切断。队列满/已断开立即中文报错，原始错误只进日志。
 pub fn send_command(state: &AppState, command: Value) -> Result<(), String> {
     let name = ipc_command_name(&command);
+    // 纹理引擎（0.7.0-beta.1）：没有 mpv 子进程/IPC，命令入队，
+    // 由 player_cmd/texture_event 的返回值带给 Electron 主进程执行
+    // electron-libmpv。状态机落地动作（seek/pause）也走这里统一排队。
+    {
+        let mut player = state.player.lock().unwrap();
+        if player.engine == "texture" && player.session.is_some() {
+            if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
+                return Err("播放器正在停止".to_string());
+            }
+            if player.pending_texture_actions.len() >= 128 {
+                util::log(&format!("[texture] 动作队列满，命令 {name} 被拒"));
+                return Err("播放器响应超时，请重试播放".to_string());
+            }
+            player.pending_texture_actions.push(command);
+            return Ok(());
+        }
+    }
     let (sender, dead) = {
         let player = state.player.lock().unwrap();
         if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
@@ -298,7 +315,6 @@ pub fn request_progress_report(state: &AppState, reason: &str, ducklog_paused: O
 
 /// progress_loop 每秒 tick：到期补报/周期上报决策在状态机。
 /// 返回 false 表示会话已结束/换代，loop 应退出。
-#[cfg(windows)]
 fn tick_progress_report(state: &AppState, generation: u64) -> bool {
     let snapshot = {
         let mut player = state.player.lock().unwrap();
@@ -504,6 +520,8 @@ pub fn finalize_session(
             .unwrap_or(false)
         {
             player.session = None;
+            player.pending_texture_actions.clear();
+            player.texture_req = None;
             player.last_rect = None; // 清 rect：旧矩形不得复活子窗
             player.standalone = false;
             player.stream_candidates = Vec::new();
@@ -873,7 +891,8 @@ pub fn set_video_rect(state: &AppState, rect: VideoRect, scale_factor: f64) {
         ));
     }
     if standalone {
-        // 独立窗口模式：mpv 窗口由用户自己拖放，不做子窗口定位
+        // 独立窗口/纹理模式：不做子窗口定位（纹理 resize 由主进程
+        // 拦截 set_video_rect 后调 libmpv.resize，rect 已在上方记录）
         return;
     }
     #[cfg(windows)]
@@ -1556,6 +1575,9 @@ pub fn start(
                 "[state] gen={} seq={} idle->loading reason=start pos={:.1} dur={:.1}",
                 session.generation, player.machine.seq, req.start_sec, session.duration_sec
             ));
+            player.engine = "wid".to_string();
+            player.pending_texture_actions.clear();
+            player.texture_req = None;
             player.session = Some(session);
             // 0.6.24 IPC 写队列：专职线程串行写管道（见 send_command）
             let (ipc_tx, ipc_rx) = std::sync::mpsc::sync_channel::<String>(64);
@@ -1740,7 +1762,6 @@ fn locate_child_loop(state: AppState, generation: u64) {
     util::log("[mpv] 10 秒内未找到 mpv 子窗口，视频区域定位可能不准");
 }
 
-#[cfg(windows)]
 fn progress_loop(state: AppState, generation: u64) {
     // 1s tick：上报节流/补报/seek 超时决策全在状态机
     // （旧版固定 sleep 15s，暂停/seek 的最后状态可能迟到 15s）
@@ -2157,7 +2178,6 @@ pub fn nonneg_f64(data: &Value) -> f64 {
 }
 
 /// aid/sid 属性值：数字 / "no" / false / 数字字符串 -> i64（-1 表示无/关）
-#[cfg(windows)]
 fn parse_track_id(data: &Value) -> i64 {
     if let Some(n) = data.as_i64() {
         return n;
@@ -2170,6 +2190,312 @@ fn parse_track_id(data: &Value) -> i64 {
     }
     -1
 }
+
+// ---------------------------------------------------------------------------
+// 纹理引擎（0.7.0-beta.1 electron-libmpv）：Rust 仍是状态/上报权威。
+// play 只建会话+上报，内部计划（候选 URL 链等）经 PlayResultDto 的
+// __texture_plan 交 Electron 主进程剥离执行，渲染层永不见 api_key URL。
+// libmpv 属性/事件由主进程节流转发 texture_event 喂同一状态机；
+// player_cmd 的落地动作经 pending_texture_actions 队列返回主进程。
+// ---------------------------------------------------------------------------
+
+pub fn hwdec_mpv_value(setting: &str) -> &'static str {
+    match setting {
+        "d3d11-copy" => "d3d11va-copy",
+        "d3d11" => "d3d11va",
+        "no" => "no",
+        _ => "auto-safe",
+    }
+}
+
+pub fn drain_texture_actions(state: &AppState) -> Vec<Value> {
+    std::mem::take(&mut state.player.lock().unwrap().pending_texture_actions)
+}
+
+pub fn current_engine(state: &AppState) -> String {
+    state.player.lock().unwrap().engine.clone()
+}
+
+/// 纹理模式启动：装会话、状态机 Start、候选链、进度上报线程，
+/// 返回给主进程的内部计划。跨平台（Linux 软件帧验收也走这里）。
+pub fn start_texture(
+    _app: &AppHandle,
+    state: &AppState,
+    mut session: SessionInfo,
+    req: PlayRequest,
+    epoch: u64,
+) -> Result<(StartOutcome, Value), String> {
+    if play_cancelled(state, epoch) {
+        return Err("播放已取消".to_string());
+    }
+    if req.candidates.is_empty() {
+        return Err("服务器未给出可播放地址".to_string());
+    }
+    session.engine = "texture".to_string();
+    let generation = session.generation;
+    let (hwdec, gpu_adapter, sdr_to_hdr, hdr_output, sub_style, sub_font, sub_color,
+         sub2_style, sub2_font, sub2_color) = {
+        let cfg = state.config.lock().unwrap();
+        let s = &cfg.settings;
+        (s.hwdec.clone(), s.gpu_adapter.clone(), s.sdr_to_hdr, s.hdr_output,
+         s.sub_style.clone(), s.sub_font.clone(), s.sub_color.clone(),
+         s.sub2_style.clone(), s.sub2_font.clone(), s.sub2_color.clone())
+    };
+    let hwdec_setting = req.hwdec_override.clone().unwrap_or(hwdec);
+    #[cfg(windows)]
+    let glsl_sep = ';';
+    #[cfg(not(windows))]
+    let glsl_sep = ':';
+    let glsl_paths: Vec<String> = req.glsl_shaders_arg.split(glsl_sep)
+        .map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    let plan = json!({
+        "engine": "texture",
+        "generation": generation,
+        "title": req.title,
+        "candidates": req.candidates.iter().map(|c| json!({
+            "kind": c.kind, "play_method": c.play_method, "url": c.url,
+        })).collect::<Vec<_>>(),
+        "start_sec": req.start_sec,
+        "duration_sec": session.duration_sec,
+        "cache_mb": req.cache_mb,
+        "glsl_paths": glsl_paths,
+        "anime4k_mode": req.anime4k_mode,
+        "video_width": req.video_width,
+        "hwdec": hwdec_mpv_value(&hwdec_setting),
+        "hwdec_setting": hwdec_setting,
+        "gpu_adapter": gpu_adapter,
+        "hdr_output": hdr_output,
+        "sdr_to_hdr": sdr_to_hdr,
+        "proxy": crate::util::current_proxy(),
+        "sub": { "style": sub_style, "font": sub_font, "color": sub_color },
+        "sub2": { "style": sub2_style, "font": sub2_font, "color": sub2_color },
+        "vo_override": req.vo_override,
+    });
+    {
+        let mut player = state.player.lock().unwrap();
+        player.state = PlayerStateEvent::default();
+        player.machine.apply(generation, PlayEvent::Start {
+            start_sec: req.start_sec, duration_sec: session.duration_sec,
+        }, now_ms());
+        player.sync_snapshot();
+        player.engine = "texture".to_string();
+        player.pending_texture_actions.clear();
+        player.texture_req = Some(TextureReqSnapshot {
+            candidates: req.candidates.clone(),
+            title: req.title.clone(),
+            cache_mb: req.cache_mb,
+            glsl_shaders_arg: req.glsl_shaders_arg.clone(),
+            anime4k_mode: req.anime4k_mode.clone(),
+            video_width: req.video_width,
+            vo_override: req.vo_override.clone(),
+            hwdec_override: req.hwdec_override.clone(),
+        });
+        player.session = Some(session);
+        player.child = None;
+        player.ipc_writer = None;
+        player.mpv_hwnd = None;
+        player.main_hwnd = if req.main_hwnd != 0 { Some(req.main_hwnd) } else { None };
+        player.standalone = true; // set_video_rect 不定位子窗
+        player.anime4k_mode = req.anime4k_mode.clone();
+        player.video_width = req.video_width;
+        player.stream_candidates = req.candidates.clone();
+        player.stream_candidate_index = 0;
+        player.stream_start_sec = req.start_sec;
+        player.last_http_error = None;
+        player.last_texture_emit = None;
+    }
+    crate::imgproxy::set_playing(true);
+    {
+        let state = state.clone();
+        std::thread::spawn(move || progress_loop(state, generation));
+    }
+    util::log(&format!(
+        "[texture] 会话已建 gen={generation} 候选 {} 种 start={:.1}s Anime4K={} hwdec={} hdr_output={hdr_output}",
+        req.candidates.len(), req.start_sec, req.anime4k_mode,
+        hwdec_mpv_value(&hwdec_setting),
+    ));
+    Ok((StartOutcome { embedded: true, notice: None }, plan))
+}
+
+fn emit_texture_state(app: &AppHandle, state: &AppState, force: bool) {
+    let event = {
+        let mut player = state.player.lock().unwrap();
+        let now = std::time::Instant::now();
+        let due = player.last_texture_emit
+            .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(250))
+            .unwrap_or(true);
+        if !force && !due { return; }
+        player.last_texture_emit = Some(now);
+        player.state.clone()
+    };
+    let _ = app.emit("player-state", &event);
+}
+
+/// 主进程转发的 libmpv 事件/属性。返回待执行动作（换候选 loadfile、
+/// 状态机落地 seek/pause、弹幕轨认领 secondary-sid 等）。
+/// args: {generation, type, name, value, reason, http_code, file_error, tracks}
+pub fn texture_event(app: &AppHandle, state: &AppState, args: &Value) -> Result<Value, String> {
+    let generation = args.get("generation").and_then(|v| v.as_u64()).unwrap_or(0);
+    let ty = args.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    // 旧代/已停播事件直接丢弃（换集竞态）
+    if current_generation(state) != Some(generation) {
+        return Ok(json!({ "actions": [] }));
+    }
+    if current_engine(state) != "texture" {
+        return Ok(json!({ "actions": [] }));
+    }
+    match ty {
+        "property" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let data = args.get("value").cloned().unwrap_or(Value::Null);
+            let mut important = false;
+            let mut want_pause_report: Option<bool> = None;
+            match name {
+                "time-pos" => if let Some(pos) = data.as_f64() {
+                    important = apply_event(state, generation, PlayEvent::Position(pos)).important;
+                },
+                "duration" => if let Some(dur) = data.as_f64() {
+                    important = apply_event(state, generation, PlayEvent::Duration(dur)).important;
+                },
+                "pause" => if let Some(p) = data.as_bool() {
+                    let out = apply_event(state, generation, PlayEvent::PauseChanged(p));
+                    important = out.important;
+                    if out.want_report { want_pause_report = Some(p); }
+                },
+                "paused-for-cache" => if let Some(b) = data.as_bool() {
+                    important = apply_event(state, generation, PlayEvent::BufferingChanged(b)).important;
+                },
+                "volume" | "speed" | "aid" | "sid" | "secondary-sid"
+                | "cache-speed" | "demuxer-cache-duration" => {
+                    let mut player = state.player.lock().unwrap();
+                    match name {
+                        "volume" => if let Some(v) = data.as_f64() { player.state.volume = v; },
+                        "speed" => if let Some(v) = data.as_f64() { player.state.speed = v; important = true; },
+                        "aid" => { player.state.audio_track = parse_track_id(&data); important = true; },
+                        "sid" => { player.state.subtitle_track = parse_track_id(&data); important = true; },
+                        "secondary-sid" => { player.state.secondary_subtitle_track = parse_track_id(&data); important = true; },
+                        "cache-speed" => player.state.cache_speed_bps = nonneg_f64(&data),
+                        _ => player.state.buffer_sec = nonneg_f64(&data),
+                    }
+                    player.machine.bump_seq();
+                    player.sync_snapshot();
+                }
+                _ => {}
+            }
+            if let Some(p) = want_pause_report {
+                request_progress_report(state, "pause-change", Some(p));
+            }
+            emit_texture_state(app, state, important);
+        }
+        "file-loaded" => {
+            apply_event(state, generation, PlayEvent::FileLoaded);
+            util::log("[texture] file-loaded");
+            emit_texture_state(app, state, true);
+        }
+        "playback-restart" => {
+            let was_first = state.player.lock().unwrap().machine.first_frame;
+            if !was_first { util::log("[texture] 首帧已渲染 (playback-restart)"); }
+            apply_event(state, generation, PlayEvent::FirstFrame);
+            emit_texture_state(app, state, true);
+        }
+        "track-list" => {
+            let tracks = args.get("tracks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let found = tracks.iter().find(|t| {
+                t.get("type").and_then(|x| x.as_str()) == Some("sub")
+                    && t.get("title").and_then(|x| x.as_str()) == Some("yiemby-danmu")
+            }).and_then(|t| t.get("id")).and_then(|x| x.as_i64());
+            if let Some(id) = found {
+                let danmu_lock = state.player.lock().unwrap().danmu_lock.clone();
+                let _guard = danmu_lock.lock().unwrap();
+                let wanted = {
+                    let mut player = state.player.lock().unwrap();
+                    if player.danmu_track_id != Some(id) {
+                        player.danmu_track_id = Some(id);
+                        util::log(&format!("[texture][danmu] ASS 轨已认领 id={id}"));
+                    }
+                    player.danmu_wanted
+                };
+                if wanted {
+                    let _ = set_property(state, "secondary-sid", json!(id));
+                }
+            }
+        }
+        "end-file" => {
+            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            if reason == "eof" {
+                apply_event(state, generation, PlayEvent::Eof);
+                emit_texture_state(app, state, true);
+                let duration = {
+                    let player = state.player.lock().unwrap();
+                    if player.machine.duration_sec > 0.0 { player.machine.duration_sec }
+                    else { player.session.as_ref().map(|s| s.duration_sec).unwrap_or(0.0) }
+                };
+                let app2 = app.clone();
+                let state2 = state.clone();
+                std::thread::spawn(move || {
+                    finalize_session(&state2, Some(&app2), Some(generation), Some(duration), true);
+                });
+            } else if reason == "error" {
+                let file_error = args.get("file_error").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let http_code = args.get("http_code").and_then(|v| v.as_u64())
+                    .map(|c| c as u16).or_else(|| http_error_code(&file_error));
+                // 未 loaded 就打开失败：403/404 明确换链；码未知也换
+                // （libmpv 日志未必给 HTTP 码，候选有限不无限重试）。
+                // 已 loaded 后出错不换链（保位置也救不回，报人话）。
+                let retry = {
+                    let mut player = state.player.lock().unwrap();
+                    let current = player.session.as_ref()
+                        .map(|s| s.generation == generation && !s.stopped_reported)
+                        .unwrap_or(false);
+                    let loaded = player.machine.loaded;
+                    if current && !loaded && player.stream_candidate_index + 1 < player.stream_candidates.len() {
+                        let next = player.stream_candidate_index + 1;
+                        let failed_kind = player.stream_candidates[player.stream_candidate_index].kind.clone();
+                        player.stream_candidate_index = next;
+                        let candidate = player.stream_candidates[next].clone();
+                        if let Some(s) = player.session.as_mut() {
+                            s.play_method = candidate.play_method.clone();
+                        }
+                        let resume_sec = player.state.position_sec.max(player.stream_start_sec);
+                        Some((failed_kind, candidate, next, player.stream_candidates.len(), resume_sec))
+                    } else { None }
+                };
+                if let Some((failed_kind, candidate, next, total, resume_sec)) = retry {
+                    util::log(&format!(
+                        "[texture] 形态 {failed_kind} 打开失败 HTTP {:?}，换下一种形态 {} ({}/{}) start={:.1}s",
+                        http_code, candidate.kind, next + 1, total, resume_sec,
+                    ));
+                    apply_event(state, generation, PlayEvent::CandidateRetry { resume_sec });
+                    // loadfile 动作带候选 URL，只回主进程
+                    state.player.lock().unwrap().pending_texture_actions.push(json!({
+                        "texture_loadfile": {
+                            "url": candidate.url, "kind": candidate.kind,
+                            "start_sec": resume_sec, "index": next,
+                        }
+                    }));
+                    emit_texture_state(app, state, true);
+                } else {
+                    util::log(&format!(
+                        "[texture] end-file error: {} HTTP {:?}",
+                        util::truncate(&util::redact_text(&file_error), 300), http_code,
+                    ));
+                    apply_event(state, generation, PlayEvent::EndError);
+                    let _ = app.emit("player-error",
+                        json!({ "message": "播放失败：服务器流打开出错，请重试或换一集" }));
+                    let state2 = state.clone();
+                    std::thread::spawn(move || {
+                        finalize_session(&state2, None, Some(generation), None, false);
+                    });
+                }
+            }
+        }
+        other => {
+            util::log(&format!("[texture] 未知事件类型 {other}，忽略"));
+        }
+    }
+    Ok(json!({ "actions": drain_texture_actions(state) }))
+}
+
 
 // ---------------------------------------------------------------------------
 // Win32 子窗口查找与定位
@@ -2659,5 +2985,56 @@ mod tests {
         // 非 403/404 不换形态
         assert_eq!(next_candidate_index(Some(500), 0, 3), None);
         assert_eq!(next_candidate_index(None, 0, 3), None);
+    }
+
+    #[test]
+    fn texture_hwdec_mapping() {
+        assert_eq!(hwdec_mpv_value("auto"), "auto-safe");
+        assert_eq!(hwdec_mpv_value("d3d11-copy"), "d3d11va-copy");
+        assert_eq!(hwdec_mpv_value("d3d11"), "d3d11va");
+        assert_eq!(hwdec_mpv_value("no"), "no");
+        assert_eq!(hwdec_mpv_value("bogus"), "auto-safe");
+    }
+
+    #[test]
+    fn texture_send_command_queues_actions() {
+        // 纹理模式 send_command 入队不走 IPC；drain 后清空
+        let st = crate::state::AppState {
+            config: std::sync::Arc::new(std::sync::Mutex::new(crate::config::Config::default())),
+            config_path: PathBuf::from("/tmp/x/config.json"),
+            config_dir: PathBuf::from("/tmp/x"),
+            cache_dir: PathBuf::from("/tmp/x/cache"),
+            resource_dir: None,
+            player: std::sync::Arc::new(std::sync::Mutex::new(crate::state::PlayerShared::default())),
+            next_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            suppress_close_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            closing: std::sync::Arc::new(std::sync::Mutex::new(false)),
+            user_close_requested: std::sync::Arc::new(std::sync::Mutex::new(false)),
+        };
+        {
+            let mut player = st.player.lock().unwrap();
+            player.engine = "texture".to_string();
+            player.session = Some(crate::state::SessionInfo {
+                generation: 7, item_id: "1".into(), title: "t".into(),
+                server: crate::config::StoredServer {
+                    id: "s1".into(), name: "test".into(),
+                    address: "http://127.0.0.1:8096/emby".into(),
+                    username: "u".into(), user_id: "uid".into(),
+                    token: "tok".into(), server_name: None, custom_name: None,
+                },
+                media_source_id: None, play_session_id: None,
+                play_method: "DirectPlay".into(), duration_sec: 100.0,
+                is_episode: false, tmdb_id: None, season_number: None,
+                episode_number: None, stopped_reported: false,
+                intentional_stop: false, engine: "texture".into(),
+            });
+        }
+        set_property(&st, "pause", json!(true)).unwrap();
+        send_command(&st, json!(["seek", 42.0, "absolute"])).unwrap();
+        let actions = drain_texture_actions(&st);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0][0], "set_property");
+        assert_eq!(actions[1][0], "seek");
+        assert!(drain_texture_actions(&st).is_empty());
     }
 }

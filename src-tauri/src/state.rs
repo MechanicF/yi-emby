@@ -91,6 +91,22 @@ pub struct SessionInfo {
     pub stopped_reported: bool,
     /// 主动停播（返回/换集/关窗）：mpv 退出属正常流程，读线程不报 player-error
     pub intentional_stop: bool,
+    /// "texture" | "wid"（0.7.0-beta.1）
+    pub engine: String,
+}
+
+/// 纹理会话快照：纹理初始化失败回退 wid 时重建 PlayRequest 用
+/// （候选链含 api_key URL，只在 Rust/主进程内流转，绝不进渲染层/日志）。
+#[derive(Debug, Clone)]
+pub struct TextureReqSnapshot {
+    pub candidates: Vec<StreamCandidate>,
+    pub title: String,
+    pub cache_mb: i64,
+    pub glsl_shaders_arg: String,
+    pub anime4k_mode: String,
+    pub video_width: i64,
+    pub vo_override: Option<String>,
+    pub hwdec_override: Option<String>,
 }
 
 /// player-state 事件载荷（契约形状）
@@ -219,6 +235,13 @@ pub struct PlayerShared {
     /// 复活子窗（旧守卫只看 session.intentional_stop，会话已清时
     /// 漏放，还会 find_mpv_child 把残留子窗重新 show）。
     pub rect_accepting: bool,
+    /// 当前引擎 "texture"|"wid"（无会话时为上次值，默认 wid 兼容旧路径）
+    pub engine: String,
+    /// 纹理模式待主进程执行的 mpv 动作队列（命令数组 JSON）：
+    /// player_cmd/texture_event 返回时 drain 给主进程，渲染层看不到。
+    pub pending_texture_actions: Vec<serde_json::Value>,
+    pub texture_req: Option<TextureReqSnapshot>,
+    pub last_texture_emit: Option<std::time::Instant>,
 }
 
 impl PlayerShared {
@@ -283,6 +306,10 @@ impl Default for PlayerShared {
             machine: PlayMachine::default(),
             play_epoch: 0,
             rect_accepting: true,
+            engine: "wid".to_string(),
+            pending_texture_actions: Vec::new(),
+            texture_req: None,
+            last_texture_emit: None,
         }
     }
 }

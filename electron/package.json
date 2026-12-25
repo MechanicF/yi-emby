@@ -1,23 +1,26 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.6.24",
+  "version": "0.7.0-beta.1",
   "private": true,
-  "description": "壹Emby Electron shell (Vue frontend + Rust sidecar over JSON Lines)",
+  "description": "壹Emby Electron 测试版（electron-libmpv 纹理引擎 + wid 回退）",
   "main": "src/main.js",
   "author": "MechanicF",
   "license": "GPL-3.0-only",
   "scripts": {
-    "check": "node scripts/check-no-undef.cjs src && node --check src/main.js && node --check src/preload.js && node --check src/sidecar.js && node --check src/window-state.js",
+    "check": "node scripts/check-no-undef.cjs src && node --check src/main.js && node --check src/preload.js && node --check src/sidecar.js && node --check src/texture-player.js && node --check src/window-state.js",
     "dev": "electron .",
     "dist": "electron-builder --win nsis portable",
     "dist:nsis": "electron-builder --win nsis",
     "dist:portable": "electron-builder --win portable",
     "pack": "electron-builder --win --dir",
-    "start": "electron ."
+    "start": "electron .",
+    "postinstall": "node node_modules/electron/install.js",
+    "rebuild": "electron-rebuild -f -w electron-libmpv --version 45.8.2"
   },
   "devDependencies": {
-    "electron": "^35.0.0",
-    "electron-builder": "^26.0.0"
+    "electron": "45.8.2",
+    "electron-builder": "^26.0.0",
+    "@electron/rebuild": "^4.0.6"
   },
   "build": {
     "appId": "lol.1e.nepemby",
@@ -28,10 +31,6 @@
       "output": "dist-electron"
     },
     "extraResources": [
-      {
-        "from": "app-update.yml",
-        "to": "app-update.yml"
-      },
       {
         "from": "../src-tauri/icons/icon.ico",
         "to": "icon.ico"
@@ -60,6 +59,10 @@
         ],
         "from": "../src-tauri/resources/mpv-scripts",
         "to": "mpv-scripts"
+      },
+      {
+        "from": "resources/libmpv-2.dll",
+        "to": "libmpv-2.dll"
       }
     ],
     "files": [
@@ -91,7 +94,7 @@
     "portable": {
       "artifactName": "${productName}-${version}-portable-${arch}.${ext}"
     },
-    "productName": "壹Emby",
+    "productName": "壹Emby测试版",
     "win": {
       "icon": "../src-tauri/icons/icon.ico",
       "target": [
@@ -110,15 +113,13 @@
       ],
       "signExecutable": false
     },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "MechanicF",
-        "repo": "yi-emby"
-      }
+    "asarUnpack": [
+      "node_modules/electron-libmpv/**",
+      "**/*.node"
     ]
   },
   "dependencies": {
+    "electron-libmpv": "github:REVENGE977/electron-libmpv",
     "electron-log": "^5.4.4",
     "electron-updater": "^6.3.9"
   }

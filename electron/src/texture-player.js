@@ -1,0 +1,454 @@
+'use strict'
+
+// 纹理引擎主进程执行器（0.7.0-beta.1 electron-libmpv）。
+// Rust sidecar 是状态/上报权威：本模块只执行内部计划（候选链/属性）
+// 与 player_cmd 动作队列，并把 libmpv 属性/事件节流转发 texture_event。
+// 计划含 api_key URL / 代理地址：只在本进程内存，日志一律脱敏/不记值。
+
+const path = require('node:path')
+const fs = require('node:fs')
+
+let Mpv = null
+let loadErr = ''
+try { Mpv = require('electron-libmpv') } catch (e) { loadErr = String((e && e.stack) || e) }
+
+function redact(s) {
+  return String(s || '')
+    .replace(/([?&](?:api_key|token|password)=)[^&\s"']+/gi, '$1<redacted>')
+    .replace(/(\/\/[^/@\s"']+):[^/@\s"']+@/g, '$1:<redacted>@')
+    .slice(0, 400)
+}
+
+class TexturePlayer {
+  constructor({ getWindow, resourcesDir, log, sendEvent, invokeSidecar, sharedTexture }) {
+    this.getWindow = getWindow
+    this.resourcesDir = resourcesDir
+    this.log = log
+    this.sendEvent = sendEvent
+    this.invokeSidecar = invokeSidecar
+    this.sharedTexture = sharedTexture || null
+    this.player = null
+    this.plan = null
+    this.generation = 0
+    this.candidateIndex = 0
+    this.pendingStartSec = 0
+    this.sending = false
+    this.pollTimer = null
+    this.lastProps = {}
+    this.diag = { frames: 0, sharedFrames: 0, softwareFrames: 0, skipped: 0, importErr: '', sendErr: '', init: null, backendInfo: null }
+    this.receiverReady = null // preload 上报: true/false/null(未知)
+    this.eventChain = Promise.resolve()
+    this.actionChain = Promise.resolve()
+    this.stopped = true
+    this.lastHttpCode = 0
+  }
+
+  get active() { return !!this.player && !this.stopped }
+
+  findLibmpv() {
+    const names = process.platform === 'win32' ? ['libmpv-2.dll']
+      : process.platform === 'darwin' ? ['libmpv.dylib', 'libmpv.2.dylib']
+      : ['libmpv.so', 'libmpv.so.2']
+    const dirs = [
+      path.dirname(process.execPath),
+      process.resourcesPath || '',
+      this.resourcesDir || '',
+      path.join(__dirname, '..', 'resources'),
+      path.join(__dirname, '..'),
+      process.cwd(),
+    ]
+    for (const d of dirs) {
+      if (!d) continue
+      for (const n of names) {
+        const c = path.join(d, n)
+        try { if (fs.existsSync(c)) return c } catch {}
+      }
+    }
+    return '' // 空 = 让原生模块走系统库搜索（Linux NC 验收）
+  }
+
+  prop(name) {
+    try { return this.player ? this.player.getRawProperty(name) : '' } catch { return '' }
+  }
+  setProp(name, value) {
+    if (!this.player) return
+    try { this.player.property(name, String(value)) } catch (e) {
+      this.log(`[texture] property ${name} 设置失败: ${redact(e && e.message)}`)
+    }
+  }
+  command(...args) {
+    if (!this.player) return
+    try { this.player.command(...args.map(String)) } catch (e) {
+      this.log(`[texture] command ${args[0]} 失败: ${redact(e && e.message)}`)
+    }
+  }
+
+  shaderPaths(plan) {
+    const sep = process.platform === 'win32' ? ';' : ':'
+    const out = []
+    for (const p of plan.glsl_paths || []) {
+      if (fs.existsSync(p)) { out.push(p); continue }
+      const alt = path.join(this.resourcesDir || '', 'shaders', path.basename(p))
+      if (fs.existsSync(alt)) out.push(alt)
+      else this.log(`[texture] Anime4K 着色器不存在，跳过: ${path.basename(p)}`)
+    }
+    return out.join(sep)
+  }
+
+  applyPlanProps(plan) {
+    const hwdec = process.platform !== 'win32' && /^d3d11/.test(plan.hwdec || '')
+      ? 'auto-safe' : (plan.hwdec || 'auto-safe')
+    this.setProp('hwdec', hwdec)
+    if (plan.gpu_adapter) this.setProp('d3d11-adapter', plan.gpu_adapter)
+    if (plan.proxy) this.setProp('http-proxy', plan.proxy) // 值不进日志
+    this.setProp('cache', 'yes')
+    this.setProp('demuxer-max-bytes', String(Math.max(64, plan.cache_mb || 1024) * 1024 * 1024))
+    this.setProp('demuxer-max-back-bytes', String(Math.max(32, Math.floor((plan.cache_mb || 1024) / 4)) * 1024 * 1024))
+    this.setProp('cache-secs', '120')
+    this.setProp('demuxer-readahead-secs', '30')
+    this.setProp('audio-buffer', '1')
+    this.setProp('video-sync', 'display-resample')
+    this.setProp('framedrop', 'vo')
+    this.setProp('cache-pause-initial', 'no')
+    this.setProp('keep-open', 'yes')
+    this.setProp('ytdl', 'no')
+    this.setProp('osc', 'no')
+    this.setProp('osd-level', '0')
+    this.setProp('secondary-sub-ass-override', 'no')
+    if (plan.sdr_to_hdr) {
+      this.setProp('inverse-tone-mapping', 'yes')
+      this.setProp('target-peak', '1000')
+    }
+    const sub = plan.sub || {}
+    if (sub.font) this.setProp('sub-font', sub.font)
+    if (sub.color) this.setProp('sub-color', sub.color)
+    if (sub.style === 'box') {
+      this.setProp('sub-border-style', 'background-box')
+      this.setProp('sub-back-color', '#99000000')
+      this.setProp('sub-ass-override', 'force')
+    } else if (sub.style === 'outline') {
+      this.setProp('sub-border-style', 'outline-and-shadow')
+      this.setProp('sub-border-size', '2')
+      this.setProp('sub-shadow-offset', '1')
+      this.setProp('sub-ass-override', 'force')
+    }
+    // 副字幕独立样式：mpv 无完整 secondary-sub-* 样式集，尽力设置，
+    // 不支持的属性 libmpv 会报错被 setProp 吞掉并记日志（不如实假装）。
+    const sub2 = plan.sub2 || {}
+    if (sub2.font) this.setProp('secondary-sub-font', sub2.font)
+    if (sub2.color) this.setProp('secondary-sub-color', sub2.color)
+    const glsl = this.shaderPaths(plan)
+    this.setProp('glsl-shaders', glsl)
+    this.log(`[texture] 属性已应用 hwdec=${hwdec} anime4k=${plan.anime4k_mode} glsl=${glsl ? glsl.split(process.platform === 'win32' ? ';' : ':').length + '个' : '关'} proxy=${plan.proxy ? '有' : '直连'} hdr_output=${!!plan.hdr_output} sdr_to_hdr=${!!plan.sdr_to_hdr}`)
+  }
+
+  makePlayer(width, height) {
+    const libmpvPath = this.findLibmpv()
+    this.log(`[texture] libmpv 路径: ${libmpvPath || '(系统库搜索)'}`)
+    return new Mpv({
+      libmpvPath,
+      width, height,
+      onEvent: (evt) => this.onLibmpvEvent(evt),
+      onFrame: (frame) => this.onFrame(frame),
+    })
+  }
+
+  onFrame(frame) {
+    this.diag.frames++
+    const win = this.getWindow()
+    try {
+      if (frame.kind === 'sharedTexture' && frame.handle && this.sharedTexture && win && !win.isDestroyed()) {
+        this.diag.sharedFrames++
+        if (this.sending) { this.diag.skipped++; return }
+        this.sending = true
+        let imported
+        try {
+          imported = this.sharedTexture.importSharedTexture({
+            textureInfo: {
+              pixelFormat: frame.pixelFormat,
+              codedSize: { width: frame.width, height: frame.height },
+              handle: frame.handle,
+            },
+            allReferencesReleased: () => { try { imported.release() } catch {} },
+          })
+        } catch (e) {
+          this.diag.importErr = redact(e && e.message)
+          this.sending = false
+          return
+        }
+        this.sharedTexture.sendSharedTexture({ frame: win.webContents.mainFrame, importedSharedTexture: imported })
+          .catch((e) => {
+            this.diag.sendErr = redact(e && e.message)
+            try { imported.release() } catch {} // 发送失败渲染端不会释放，主进程兜底防纹理泄漏
+          })
+          .finally(() => { this.sending = false })
+      } else if (frame.kind === 'software' && frame.buffer && win && !win.isDestroyed()) {
+        this.diag.softwareFrames++
+        if (!this.sending) {
+          this.sending = true
+          win.webContents.send('yiemby:sw-frame', frame.buffer, frame.width, frame.height,
+            frame.stride || frame.width * 4, frame.pixelFormat)
+          setTimeout(() => { this.sending = false }, 30)
+        } else this.diag.skipped++
+      }
+    } catch (e) {
+      this.diag.importErr = redact(e && e.message)
+    } finally {
+      try { this.player && this.player.releaseFrame(frame.slotId, frame.generation) } catch {}
+    }
+  }
+
+  onLibmpvEvent(evt) {
+    if (!evt || this.stopped) return
+    const type = String(evt.type || '')
+    // 日志事件里抠 HTTP 码供候选换链（不记原文，防 URL 泄漏）
+    const text = `${evt.name || ''} ${evt.value || ''} ${evt.text || ''} ${evt.message || ''}`
+    const m = text.match(/http(?: error| status|\/|\s)[^\d]{0,12}(403|404)\b/i)
+      || text.match(/returned\s+(403|404)\b/i)
+    if (m) this.lastHttpCode = Number(m[1])
+    if (type === 'file-loaded' || type === 'playback-restart') {
+      if (type === 'file-loaded' && this.pendingStartSec > 1) {
+        const t = this.pendingStartSec
+        this.pendingStartSec = 0
+        this.command('seek', String(t), 'absolute')
+      }
+      this.forwardEvent({ type })
+    } else if (type === 'end-file') {
+      this.forwardEvent({
+        type, reason: String(evt.reason || evt.value || ''),
+        http_code: this.lastHttpCode || undefined,
+        file_error: redact(evt.error || evt.file_error || evt.text || evt.message || ''),
+      })
+      this.lastHttpCode = 0
+    }
+  }
+
+  forwardEvent(payload) {
+    const gen = this.generation
+    this.eventChain = this.eventChain.then(async () => {
+      try {
+        const res = await this.invokeSidecar('texture_event', { generation: gen, ...payload })
+        if (res && Array.isArray(res.actions)) await this.executeActions(res.actions)
+      } catch (e) {
+        this.log(`[texture] texture_event 转发失败 type=${payload.type}: ${redact(e && e.message)}`)
+      }
+    })
+    return this.eventChain
+  }
+
+  parseTrackList(raw) {
+    if (!raw) return null
+    try {
+      const v = JSON.parse(raw)
+      if (Array.isArray(v)) return v
+    } catch {}
+    return null
+  }
+
+  startPolling() {
+    this.stopPolling()
+    let tick = 0
+    this.pollTimer = setInterval(() => {
+      if (!this.active) return
+      tick++
+      const num = (n) => { const v = parseFloat(this.prop(n)); return Number.isFinite(v) ? v : null }
+      const flag = (n) => { const v = String(this.prop(n)).toLowerCase(); return v === 'yes' || v === 'true' ? true : v === 'no' || v === 'false' ? false : null }
+      const track = (n) => { const v = String(this.prop(n)); const i = parseInt(v, 10); return Number.isFinite(i) ? i : -1 }
+      const props = {
+        'time-pos': num('time-pos'),
+        duration: num('duration'),
+        pause: flag('pause'),
+        'paused-for-cache': flag('paused-for-cache'),
+        volume: num('volume'),
+        speed: num('speed'),
+        aid: track('aid'),
+        sid: track('sid'),
+        'secondary-sid': track('secondary-sid'),
+        'cache-speed': num('cache-speed'),
+        'demuxer-cache-duration': num('demuxer-cache-duration'),
+      }
+      for (const [name, value] of Object.entries(props)) {
+        if (value == null) continue
+        const prev = this.lastProps[name]
+        const changed = name === 'time-pos'
+          ? prev == null || Math.abs(value - prev) >= 0.2
+          : prev !== value
+        if (changed) {
+          this.lastProps[name] = value
+          this.forwardEvent({ type: 'property', name, value })
+        }
+      }
+      // track-list 1s 一查：弹幕 ASS 轨认领
+      if (tick % 4 === 0) {
+        let tracks = null
+        try {
+          const node = this.player.getRawProperty('track-list', 'node')
+          if (Array.isArray(node)) tracks = node
+        } catch {}
+        if (!tracks) tracks = this.parseTrackList(this.prop('track-list'))
+        if (tracks) this.forwardEvent({ type: 'track-list', tracks })
+      }
+      if (tick % 4 === 0) this.pushDiag()
+    }, 250)
+    this.pollTimer.unref?.()
+  }
+  stopPolling() {
+    if (this.pollTimer) clearInterval(this.pollTimer)
+    this.pollTimer = null
+  }
+
+  pushDiag() {
+    const p = (n) => this.prop(n)
+    this.sendEvent('texture-diag', {
+      engine: 'texture',
+      generation: this.generation,
+      init: this.diag.init,
+      backendInfo: this.diag.backendInfo,
+      receiverReady: this.receiverReady,
+      frames: this.diag.frames,
+      sharedFrames: this.diag.sharedFrames,
+      softwareFrames: this.diag.softwareFrames,
+      skipped: this.diag.skipped,
+      importErr: this.diag.importErr,
+      sendErr: this.diag.sendErr,
+      hwdecCurrent: p('hwdec-current'),
+      videoCodec: p('video-codec'),
+      vfFps: p('estimated-vf-fps'),
+      displayFps: p('display-fps'),
+      frameDrop: p('frame-drop-count'),
+      voDrop: p('vo-drop-frame-count'),
+      videoParams: p('video-params'),
+      glsl: !!p('glsl-shaders'),
+      candidateIndex: this.candidateIndex,
+      candidateCount: this.plan?.candidates?.length || 0,
+    })
+  }
+
+  // 启动纹理播放。失败抛中文 Error，调用方走 texture_fallback 回 wid。
+  async start(plan, rect) {
+    if (!Mpv) throw new Error(`纹理引擎原生模块加载失败：${redact(loadErr.split('\n')[0])}`)
+    // receiverReady 可能为 null（preload 上报早于执行器创建/尚未上报）：
+    // 等最多 2s，仍非 true 就抛错回退 wid，绝不黑屏无回退。
+    for (let i = 0; i < 20 && this.receiverReady !== true; i++) {
+      if (this.receiverReady === false) break
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    if (this.receiverReady !== true) {
+      throw new Error('纹理接收端不可用（sharedTexture receiver 未就绪）')
+    }
+    this.stop()
+    this.plan = plan
+    this.generation = plan.generation
+    this.candidateIndex = 0
+    this.lastProps = {}
+    this.diag = { frames: 0, sharedFrames: 0, softwareFrames: 0, skipped: 0, importErr: '', sendErr: '', init: null, backendInfo: null }
+    const width = Math.max(320, Math.round(rect?.width || 1280))
+    const height = Math.max(180, Math.round(rect?.height || 720))
+    let hdr = !!plan.hdr_output
+    let init = null
+    let lastErr = null
+    for (const tryHdr of hdr ? [true, false] : [false]) {
+      try {
+        this.player = this.makePlayer(width, height)
+        init = this.player.initialize({ width, height, preferGpu: true, hdr: tryHdr })
+        this.diag.init = init
+        if (init && init.ok === false) throw new Error(init.error || init.gpuError || 'initialize 返回失败')
+        if (tryHdr !== hdr) {
+          this.log('[texture] HDR 初始化失败，已降级 SDR 纹理继续（非静默，界面提示）')
+          this.sendEvent('texture-notice', { message: 'HDR 纹理初始化失败，已降级为 SDR 纹理播放' })
+        }
+        hdr = tryHdr
+        break
+      } catch (e) {
+        lastErr = e
+        this.log(`[texture] initialize hdr=${tryHdr} 失败: ${redact(e && e.message)}`)
+        try { this.player && this.player.destroy() } catch {}
+        this.player = null
+      }
+    }
+    if (!this.player) {
+      throw new Error(`纹理引擎初始化失败：${redact(lastErr && lastErr.message)}`)
+    }
+    try { this.diag.backendInfo = this.player.getBackendInfo() } catch {}
+    this.stopped = false
+    this.log(`[texture] init ok backend=${init?.backend} sharedTexture=${init?.sharedTexture} hdrSupported=${init?.hdrSupported} hdr=${hdr}`)
+    try {
+      this.player.observeProperty('pause', 'flag')
+      this.player.observeProperty('time-pos', 'double')
+    } catch {}
+    this.applyPlanProps(plan)
+    const cand = plan.candidates[0]
+    this.pendingStartSec = plan.start_sec || 0
+    this.log(`[texture] loadfile 形态=${cand.kind} (1/${plan.candidates.length}) start=${(plan.start_sec || 0).toFixed(1)}s`)
+    this.command('loadfile', cand.url, 'replace')
+    this.setProp('pause', 'no')
+    this.startPolling()
+    this.pushDiag()
+  }
+
+  // 执行 Rust 返回的动作队列：命令数组 / texture_loadfile 换链
+  async executeActions(actions) {
+    // 串行化：并发 player_cmd 的动作队列不交错（DS P1）
+    const run = () => this.executeActionsNow(actions)
+    const p = this.actionChain.then(run, run)
+    this.actionChain = p.catch(() => {})
+    return p
+  }
+
+  async executeActionsNow(actions) {
+    for (const a of actions || []) {
+      if (!a) continue
+      if (a.texture_loadfile) {
+        const lf = a.texture_loadfile
+        this.candidateIndex = lf.index || this.candidateIndex + 1
+        this.pendingStartSec = lf.start_sec || 0
+        this.log(`[texture] 换候选形态=${lf.kind} start=${(lf.start_sec || 0).toFixed(1)}s`)
+        this.command('loadfile', lf.url, 'replace')
+        this.setProp('pause', 'no')
+        continue
+      }
+      if (!Array.isArray(a) || !a.length) continue
+      const [cmd, ...rest] = a
+      if (cmd === 'set_property') {
+        const [name, value] = rest
+        this.setProp(name, typeof value === 'boolean' ? (value ? 'yes' : 'no') : value)
+      } else if (cmd === 'seek') {
+        this.command('seek', String(rest[0]), String(rest[1] || 'absolute'))
+      } else if (cmd === 'sub-add') {
+        this.command('sub-add', String(rest[0]), String(rest[1] || 'auto'), String(rest[2] || ''))
+      } else if (cmd === 'sub-remove') {
+        this.command('sub-remove', String(rest[0]))
+      } else if (cmd === 'screenshot-to-file') {
+        this.command('screenshot-to-file', String(rest[0]), String(rest[1] || 'subtitles'))
+      } else if (cmd === 'quit') {
+        this.stop()
+      } else if (cmd === 'script-message-to') {
+        // thumbfast 未在纹理模式加载，忽略（时轴预览走 Trickplay）
+      } else {
+        this.command(cmd, ...rest.map(String))
+      }
+    }
+  }
+
+  resize(width, height) {
+    if (!this.active) return
+    const w = Math.max(16, Math.round(width))
+    const h = Math.max(16, Math.round(height))
+    try { this.player.resize(w, h) } catch (e) {
+      this.log(`[texture] resize ${w}x${h} 失败: ${redact(e && e.message)}`)
+    }
+  }
+
+  stop() {
+    this.stopPolling()
+    this.stopped = true
+    if (this.player) {
+      try { this.player.destroy() } catch {}
+      this.player = null
+    }
+    this.plan = null
+    this.sending = false
+  }
+}
+
+module.exports = { TexturePlayer, redact }

@@ -59,6 +59,7 @@ pub const DEFAULT_DANMU_FONT_SIZE: i64 = 22;
 pub const DEFAULT_DANMU_SPEED: f64 = 1.0;
 
 pub fn default_true() -> bool { true }
+pub fn default_playback_engine() -> String { "texture".to_string() }
 fn default_danmu_enabled() -> bool {
     true
 }
@@ -214,6 +215,13 @@ pub struct StoredSettings {
     /// SDR 转 HDR（逆色调映射，0.5.7）。
     #[serde(default)]
     pub sdr_to_hdr: bool,
+    /// 播放引擎 texture|wid（0.7.0-beta.1 纹理支线默认 texture；
+    /// wid = 旧 mpv --wid 子窗口回退。旧配置缺省 texture。）
+    #[serde(default = "default_playback_engine")]
+    pub playback_engine: String,
+    /// HDR 输出（纹理引擎 initialize hdr；缺省开，初始化失败自动降级 SDR 并提示）。
+    #[serde(default = "default_true")]
+    pub hdr_output: bool,
     /// 主/副字幕样式 default|outline|box + 字体 + 颜色 #RRGGBB。
     #[serde(default)]
     pub sub_style: String,
@@ -280,6 +288,8 @@ impl Default for StoredSettings {
             hwdec: String::new(),
             gpu_adapter: String::new(),
             sdr_to_hdr: false,
+            playback_engine: default_playback_engine(),
+            hdr_output: true,
             sub_style: String::new(),
             sub_font: String::new(),
             sub_color: String::new(),
@@ -520,6 +530,10 @@ pub struct SettingsDto {
     #[serde(default)]
     pub sdr_to_hdr: Option<bool>,
     #[serde(default)]
+    pub playback_engine: Option<String>,
+    #[serde(default)]
+    pub hdr_output: Option<bool>,
+    #[serde(default)]
     pub sub_style: Option<String>,
     #[serde(default)]
     pub sub_font: Option<String>,
@@ -598,6 +612,8 @@ impl Config {
             hwdec: Some(validate_enum(&self.settings.hwdec, &["auto","d3d11-copy","d3d11","no"], "auto")),
             gpu_adapter: Some(self.settings.gpu_adapter.clone()),
             sdr_to_hdr: Some(self.settings.sdr_to_hdr),
+            playback_engine: Some(validate_enum(&self.settings.playback_engine, &["texture","wid"], "texture")),
+            hdr_output: Some(self.settings.hdr_output),
             sub_style: Some(validate_enum(&self.settings.sub_style, &["default","outline","box"], "outline")),
             sub_font: Some(if self.settings.sub_font.trim().is_empty() { "Microsoft YaHei UI".into() } else { self.settings.sub_font.clone() }),
             sub_color: Some(validate_color(&self.settings.sub_color, "#FFFFFF")),
@@ -688,6 +704,8 @@ impl Config {
         if let Some(v) = &dto.hwdec { if !v.trim().is_empty() { self.settings.hwdec = validate_enum(v, &["auto","d3d11-copy","d3d11","no"], "auto"); } }
         if let Some(v) = &dto.gpu_adapter { self.settings.gpu_adapter = validate_short_text(v, 128); }
         if let Some(v) = dto.sdr_to_hdr { self.settings.sdr_to_hdr = v; }
+        if let Some(v) = &dto.playback_engine { if !v.trim().is_empty() { self.settings.playback_engine = validate_enum(v, &["texture","wid"], "texture"); } }
+        if let Some(v) = dto.hdr_output { self.settings.hdr_output = v; }
         if let Some(v) = &dto.sub_style { if !v.trim().is_empty() { self.settings.sub_style = validate_enum(v, &["default","outline","box"], "outline"); } }
         if let Some(v) = &dto.sub_font { self.settings.sub_font = validate_short_text(v, 64); }
         if let Some(v) = &dto.sub_color { if !v.trim().is_empty() { self.settings.sub_color = validate_color(v, "#FFFFFF"); } }

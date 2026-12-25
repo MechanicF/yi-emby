@@ -1169,6 +1169,12 @@ pub struct PlayResultDto {
     /// 降级提示（如嵌入失败改独立窗口）；正常嵌入播放为 None。
     /// 前端可 toast 展示，忽略也不影响播放。
     pub notice: Option<String>,
+    /// "texture" | "wid"（0.7.0-beta.1，渲染层据此显隐 canvas）
+    pub engine: String,
+    /// 内部计划（候选 URL 链等）：Electron 主进程拦截 play 后剥离，
+    /// 绝不下发渲染层。wid 模式为 None 且不序列化。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub __texture_plan: Option<Value>,
 }
 
 #[tauri::command]
@@ -1340,26 +1346,33 @@ pub async fn play(
             episode_number: item.episode_number,
             stopped_reported: false,
             intentional_stop: false,
+            engine: "wid".to_string(),
         };
         let start_sec = (start_ticks.max(0) as f64) / 10_000_000.0;
-        let outcome = mpv::start(
-            &app,
-            &st,
-            session,
-            mpv::PlayRequest {
-                candidates,
-                title: item.name.clone(),
-                start_sec,
-                cache_mb,
-                glsl_shaders_arg: glsl_arg,
-                anime4k_mode,
-                video_width,
-                vo_override: vo_override.filter(|v| ["gpu", "gpu-next"].contains(&v.as_str())),
-                hwdec_override: hwdec_override.filter(|v| ["auto", "d3d11-copy", "d3d11", "no"].contains(&v.as_str())),
-                main_hwnd,
-            },
-            epoch,
-        )?;
+        let engine = {
+            let cfg = st.config.lock().unwrap();
+            crate::config::validate_enum(&cfg.settings.playback_engine, &["texture", "wid"], "texture")
+        };
+        let req = mpv::PlayRequest {
+            candidates,
+            title: item.name.clone(),
+            start_sec,
+            cache_mb,
+            glsl_shaders_arg: glsl_arg,
+            anime4k_mode,
+            video_width,
+            vo_override: vo_override.filter(|v| ["gpu", "gpu-next"].contains(&v.as_str())),
+            hwdec_override: hwdec_override.filter(|v| ["auto", "d3d11-copy", "d3d11", "no"].contains(&v.as_str())),
+            main_hwnd,
+        };
+        // 纹理引擎：Rust 建会话/上报，计划交主进程 libmpv 执行；
+        // wid：旧 mpv --wid 子窗口（回退路径原样保留）。
+        let (outcome, texture_plan) = if engine == "texture" {
+            let (o, plan) = mpv::start_texture(&app, &st, session, req, epoch)?;
+            (o, Some(plan))
+        } else {
+            (mpv::start(&app, &st, session, req, epoch)?, None)
+        };
         // 启动期间被关闭：会话刚装上 stop 可能已错过，这里兜底销毁
         if let Some(e) = cancelled("mpv 启动后") {
             mpv::finalize_session(&st, Some(&app), Some(generation), None, false);
@@ -1422,6 +1435,8 @@ pub async fn play(
             trickplay,
             play_method,
             notice: outcome.notice,
+            engine,
+            __texture_plan: texture_plan,
         })
     })
     .await
@@ -1478,12 +1493,13 @@ pub async fn player_cmd(
     state: State<'_, AppState>,
     cmd: String,
     value: Value,
-) -> Result<(), String> {
-    // 全屏走 Tauri 窗口（mpv 是子窗口，随主窗口一起全屏，前端再上报 rect）
+) -> Result<Value, String> {
+    // 全屏走窗口（wid 子窗口随主窗口全屏；纹理 canvas 同理，前端再上报 rect）
     if cmd == "fullscreen" {
         let fullscreen = value.as_bool().unwrap_or(false);
         return window
             .set_fullscreen(fullscreen)
+            .map(|_| Value::Null)
             .map_err(|e| format!("切换全屏失败: {e}"));
     }
     let st = state.inner().clone();
@@ -1514,7 +1530,7 @@ pub async fn player_cmd(
                         Some(t) => t,
                         None => {
                             crate::util::log("[pause] toggle 被状态机拒绝（终态）");
-                            return Ok(());
+                            return Ok(Value::Null);
                         }
                     }
                 } else {
@@ -1523,7 +1539,7 @@ pub async fn player_cmd(
                         &st, gen, crate::playstate::Event::PauseIntent(t));
                     if out.rejected {
                         crate::util::log("[pause] 意图被状态机拒绝（终态）");
-                        return Ok(());
+                        return Ok(Value::Null);
                     }
                     t
                 };
@@ -1547,7 +1563,7 @@ pub async fn player_cmd(
                     &st, gen, crate::playstate::Event::SeekIntent(target));
                 if out.rejected {
                     crate::util::log("[seek] 意图被状态机拒绝（终态）");
-                    return Ok(());
+                    return Ok(Value::Null);
                 }
                 crate::util::log(&format!("[seek] {cmd} -> target={target:.1}s"));
                 // seek 后位置要变：记 pending，节流到期带新位置补报
@@ -1693,9 +1709,79 @@ pub async fn player_cmd(
             }
             other => return Err(format!("未知播放命令: {other}")),
         }
-        Ok(())
+        // 纹理模式：动作队列带回主进程执行；wid 队列恒空回 null
+        let actions = mpv::drain_texture_actions(&st);
+        if actions.is_empty() { Ok(Value::Null) }
+        else { Ok(json!({ "__texture_actions": actions })) }
     })
     .await
+}
+
+/// 纹理事件入口（主进程转发 libmpv 属性/事件）：喂状态机，
+/// 返回待执行动作。仅主进程调用，渲染层不发此命令。
+#[tauri::command]
+pub async fn texture_event(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    args: Value,
+) -> Result<Value, String> {
+    let st = state.inner().clone();
+    blocking(move || mpv::texture_event(&app, &st, &args)).await
+}
+
+/// 纹理初始化失败回退 wid（主进程调用）：同会话同候选链改走
+/// mpv --wid 子窗口，位置保当前进度。成功回 {engine:"wid"}，
+/// 失败回中文错误（禁静默）。上报不重复（会话已 report_playing）。
+#[tauri::command]
+pub async fn texture_fallback(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    generation: i64,
+    reason: String,
+) -> Result<Value, String> {
+    let st = state.inner().clone();
+    #[cfg(windows)]
+    let main_hwnd: isize = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let main_hwnd: isize = { let _ = &window; 0 };
+    blocking(move || {
+        let (mut session, snap, pos) = {
+            let mut player = st.player.lock().unwrap();
+            let Some(session) = player.session.clone() else {
+                return Err("纹理回退失败：当前没有播放会话".to_string());
+            };
+            if session.generation != generation as u64 || player.engine != "texture" {
+                return Err("纹理回退失败：会话已变化".to_string());
+            }
+            let Some(snap) = player.texture_req.clone() else {
+                return Err("纹理回退失败：缺少播放计划".to_string());
+            };
+            let pos = player.machine.position_sec.max(player.stream_start_sec);
+            player.pending_texture_actions.clear();
+            (session, snap, pos)
+        };
+        crate::util::log(&format!(
+            "[texture] 初始化/运行失败回退 wid gen={generation} pos={pos:.1}s 原因={}",
+            crate::util::truncate(&crate::util::redact_text(&reason), 300),
+        ));
+        session.engine = "wid".to_string();
+        session.intentional_stop = false;
+        let epoch = mpv::begin_play(&st);
+        let outcome = mpv::start(&app, &st, session, mpv::PlayRequest {
+            candidates: snap.candidates,
+            title: snap.title,
+            start_sec: pos,
+            cache_mb: snap.cache_mb,
+            glsl_shaders_arg: snap.glsl_shaders_arg,
+            anime4k_mode: snap.anime4k_mode,
+            video_width: snap.video_width,
+            vo_override: snap.vo_override,
+            hwdec_override: snap.hwdec_override,
+            main_hwnd,
+        }, epoch)?;
+        Ok(json!({ "engine": "wid", "notice": outcome.notice }))
+    }).await
 }
 
 /// 截图当前画面到 cache_dir/screenshots/yiemby-{timestamp}.png，
@@ -1703,7 +1789,7 @@ pub async fn player_cmd(
 /// screenshot-to-file 是异步落盘，发命令后短暂轮询文件出现再返回，
 /// 免得前端拿到路径时文件还没写好。
 #[tauri::command]
-pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, String> {
+pub async fn player_screenshot(state: State<'_, AppState>) -> Result<Value, String> {
     let st = state.inner().clone();
     blocking(move || {
         let playing = st.player.lock().unwrap().session.is_some();
@@ -1725,6 +1811,12 @@ pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, Str
         let timestamp = util::now_nanos() / 1_000_000;
         let path = dir.join(format!("yiemby-{timestamp}.png"));
         let path_str = path.to_string_lossy().to_string();
+        // 纹理模式：动作交主进程执行并等文件，Rust 不阻塞等（会死锁）
+        if mpv::current_engine(&st) == "texture" {
+            mpv::send_command(&st, json!(["screenshot-to-file", path_str.clone(), "subtitles"]))?;
+            let actions = mpv::drain_texture_actions(&st);
+            return Ok(json!({ "__texture_actions": actions, "path": path_str }));
+        }
         // "subtitles" = 画面 + 当前字幕（mpv screenshot 默认口径）
         mpv::send_command(
             &st,
@@ -1742,7 +1834,7 @@ pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, Str
                 if m.is_file() && m.len() > 0 {
                     if m.len() == last_len {
                         util::log(&format!("[screenshot] 已保存 {path_str}"));
-                        return Ok(path_str);
+                        return Ok(Value::String(path_str));
                     }
                     last_len = m.len();
                 }
@@ -1760,6 +1852,9 @@ pub async fn player_screenshot(state: State<'_, AppState>) -> Result<String, Str
 #[tauri::command]
 pub fn player_thumb(state: State<'_, AppState>, time_sec: f64, x: i64, y: i64) -> Result<(), String> {
     let st = state.inner().clone();
+    if mpv::current_engine(&st) == "texture" {
+        return Ok(()); // 纹理模式未加载 thumbfast，时轴预览走 Trickplay/时间气泡
+    }
     let _ = mpv::send_command(&st, mpv::thumbfast_command(time_sec, x, y));
     Ok(())
 }
