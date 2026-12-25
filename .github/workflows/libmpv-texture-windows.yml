@@ -1,0 +1,25 @@
+name: libmpv-texture-windows
+# 纹理测试版 Windows 出包。
+on:
+  workflow_dispatch:
+  push:
+    branches: [libmpv-texture]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build texture test package
+        shell: pwsh
+        run: ./electron/scripts/ci-build-windows.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: YiEmby-0.7.0-beta.1-win-x64
+          path: electron/dist-electron/*.exe
+          retention-days: 14
