@@ -17,46 +17,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Download libmpv-2.dll (shinchiro mpv-dev latest)
+      - name: Build prototype (download libmpv, native rebuild, package)
         shell: pwsh
-        run: |
-          $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest' -Headers @{ 'User-Agent' = 'yiemby-proto' }
-          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d+-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
-          if (-not $asset) { throw 'mpv-dev asset not found' }
-          Write-Host "libmpv asset: $($asset.name)"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
-          & 7z x mpv-dev.7z -ompv-dev -y | Out-Null
-          $dll = Get-ChildItem -Path mpv-dev -Filter 'libmpv-2.dll' -Recurse | Select-Object -First 1
-          if (-not $dll) { throw 'libmpv-2.dll not found in archive' }
-          Copy-Item $dll.FullName .\libmpv-2.dll
-          "LIBMPV_ASSET=$($asset.name)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Get-Item .\libmpv-2.dll | Select-Object Name, Length
-      - name: Install deps (Electron 45.8.2 + electron-libmpv native build)
-        shell: pwsh
-        run: |
-          npm install --no-audit --no-fund
-          npx @electron/rebuild -f -w electron-libmpv --version 45.8.2
-          Get-ChildItem node_modules\electron-libmpv\build\Release
-      - name: Package portable zip
-        shell: pwsh
-        run: |
-          $dist = 'dist\YiEmbyLibmpvProto'
-          New-Item -ItemType Directory -Force -Path "$dist\resources\app\node_modules\electron-libmpv\build\Release" | Out-Null
-          Copy-Item -Recurse -Force node_modules\electron\dist\* $dist
-          Rename-Item "$dist\electron.exe" 'YiEmbyLibmpvProto.exe'
-          Copy-Item main.js, renderer.js, index.html, package.json "$dist\resources\app\"
-          Copy-Item -Recurse -Force shaders "$dist\resources\app\shaders"
-          Copy-Item node_modules\electron-libmpv\index.js, node_modules\electron-libmpv\package.json "$dist\resources\app\node_modules\electron-libmpv\"
-          Copy-Item node_modules\electron-libmpv\build\Release\*.node "$dist\resources\app\node_modules\electron-libmpv\build\Release\"
-          Copy-Item .\libmpv-2.dll "$dist\libmpv-2.dll"
-          @"
-          YiEmby libmpv prototype (Electron 45.8.2)
-          libmpv asset: $env:LIBMPV_ASSET
-          electron-libmpv: github:REVENGE977/electron-libmpv
-          build run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
-          "@ | Out-File -FilePath "$dist\BUILD-INFO.txt" -Encoding utf8
-          Compress-Archive -Path $dist -DestinationPath 'YiEmbyLibmpvProto-win-x64.zip'
-          Get-Item YiEmbyLibmpvProto-win-x64.zip | Select-Object Name, Length
+        run: ./ci-build.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: YiEmbyLibmpvProto-win-x64
