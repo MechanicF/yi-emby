@@ -123,7 +123,7 @@ onMounted(async () => {
   <div class="page">
     <template v-if="isWelcome">
       <div class="welcome">
-        <div class="logo-mark">壹</div>
+        <img class="logo-mark" src="../assets/logo.png" alt="壹Emby" />
         <h1>欢迎使用 壹Emby</h1>
         <p>纯粹的 Emby 桌面播放器：高清直播放、Anime4K 画质增强、DuckLog 观看记录。添加你自己的 Emby 服务器即可开始，账号密码只用于登录验证，不会保存密码。</p>
       </div>

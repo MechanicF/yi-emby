@@ -371,7 +371,7 @@ watch(() => effectiveRoute.value.name, (name) => {
   <div v-if="booting" class="boot" data-tauri-drag-region>
     <WindowControls class="boot-controls" />
     <div>
-      <div class="logo-mark boot-mark">壹</div>
+      <img class="logo-mark boot-mark" src="./assets/logo.png" alt="壹Emby" />
       <div class="spinner" style="margin:0 auto" />
     </div>
   </div>

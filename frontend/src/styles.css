@@ -364,10 +364,10 @@ input[type="range"] { accent-color: var(--accent); min-height: 28px; }
 .top-logo:hover { color: var(--accent); }
 .logo-mark {
   width: 32px; height: 32px; flex: 0 0 32px; border-radius: 8px;
-  display: grid; place-items: center; font-family: var(--serif);
-  font-size: 17px; font-weight: 600; color: var(--accent);
-  background: var(--accent-soft); border: 1px solid var(--accent-line);
+  object-fit: cover; display: block;
 }
+.top-logo { display: inline-flex; align-items: center; gap: 8px; }
+.top-logo-img { width: 28px; height: 28px; border-radius: 7px; object-fit: cover; }
 .topbar-menu-wrap { position: relative; flex: 0 0 auto; }
 .server-pill {
   display: inline-flex; align-items: center; gap: 8px;
@@ -1716,10 +1716,8 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
 /* ---------- 0.5.7 播放加载动效 ---------- */
 .load-brand { display: flex; flex-direction: column; align-items: center; gap: 16px; }
 .load-logo {
-  width: 76px; height: 76px; border-radius: 20px; display: grid; place-items: center;
-  font-family: var(--serif); font-size: 40px; font-weight: 700; color: #fff;
-  background: linear-gradient(145deg, #3b6ef0, #2456e6 55%, #1a3f9e);
-  box-shadow: 0 18px 44px rgba(36,86,230,.45);
+  width: 76px; height: 76px; border-radius: 20px; object-fit: cover; display: block;
+  box-shadow: 0 18px 44px rgba(18,38,76,.45);
   animation: load-breathe 1.8s ease-in-out infinite;
 }
 @keyframes load-breathe { 0%,100% { transform: scale(1); } 50% { transform: scale(1.06); } }

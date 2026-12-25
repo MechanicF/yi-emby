@@ -9,6 +9,7 @@ const activeServer = () => store.activeServer
 import { api } from '../api/client.js'
 import WindowControls from './WindowControls.vue'
 import UiDropdownMenu from './ui/DropdownMenu.vue'
+import logoUrl from '../assets/logo.png'
 
 // H 沉浸顶栏（0.5.0）：无侧栏。左 logo + 服务器切换下拉，中/左动态
 // 分类横排（store.views 动态生成，横向滚动 + 溢出「更多」收纳），
@@ -80,7 +81,7 @@ function onServerMenuSelect(it) {
 <template>
   <header class="topbar" data-tauri-drag-region>
     <button class="top-logo" title="壹Emby 首页" aria-label="壹Emby 首页" @click="navigate('home')">
-      壹<em>Emby</em><span v-if="api.appVersion" class="top-version">v{{ api.appVersion }}</span>
+      <img class="top-logo-img" :src="logoUrl" alt="" />壹<em>Emby</em><span v-if="api.appVersion" class="top-version">v{{ api.appVersion }}</span>
     </button>
 
     <!-- 服务器切换下拉：shadcn-vue DropdownMenu -->

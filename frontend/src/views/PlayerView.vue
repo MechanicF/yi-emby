@@ -1473,7 +1473,7 @@ onBeforeUnmount(() => {
         />
         <div v-if="buffering && !error" class="buffering">
           <div class="load-brand" role="status" aria-label="正在加载影片">
-            <div class="load-logo" aria-hidden="true">壹</div>
+            <img class="load-logo" src="../assets/logo.png" alt="" aria-hidden="true" />
             <div class="load-bar" aria-hidden="true"><i /></div>
             <p class="load-meta">{{ starting ? '正在加载影片…' : '缓冲中…' }}<template v-if="rateLabel"> {{ rateLabel }}</template></p>
             <template v-if="loadStuck">
