@@ -2334,3 +2334,30 @@ html.motion-js .reveal {
 .continue-calib {
   margin: 8px 2px 0; font-size: 12.5px; color: var(--accent); line-height: 1.55;
 }
+
+/* ---- beta.6 封面动画优化：入场更快落位、只动 transform/opacity ----
+   此前错峰延迟最高 14*48=672ms + .55s，封面已加载仍像空白；
+   hover 放大 1.11 大图重绘贵。收紧到感知顺滑但不拖沓。 */
+.poster-card, .ep-card, .cast, .cat-card {
+  animation-duration: .38s;
+  animation-delay: calc(min(var(--i, 0), 10) * 22ms);
+}
+@keyframes card-in { from { opacity: 0; transform: translateY(12px) scale(.988); } }
+.poster { contain: layout paint; }
+.poster img {
+  transform: scale(1.02);
+  transition: opacity .22s ease, transform .34s var(--ease-out);
+  backface-visibility: hidden;
+}
+.poster-card:hover .poster, .poster-card:focus-visible .poster {
+  transform: translateY(-5px);
+  box-shadow: 0 14px 30px rgba(17,24,39,.24), 0 3px 10px rgba(17,24,39,.14);
+}
+.poster-card:hover .poster img.loaded { transform: scale(1.055); }
+.cast:hover { transform: translateY(-4px) scale(1.015); }
+.cat-card:hover { transform: translateY(-4px); }
+.img-fade { transition: opacity .18s ease; }
+.hero-imgs img.bg { transition: opacity .55s ease; }
+.hero-imgs img.bg.on { animation-duration: 9s; will-change: transform; }
+@keyframes hero-kenburns { from { transform: scale(1.055); } to { transform: scale(1.01); } }
+html.motion-js .reveal { transform: translateY(14px); transition-duration: .42s; }

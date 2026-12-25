@@ -24,6 +24,24 @@ function fmtProp(v) {
   return typeof v === 'object' ? JSON.stringify(v) : String(v)
 }
 
+// mpv 字符串格式属性是人读格式：cache-speed="1.494 MiB/s"、
+// demuxer-cache-duration 可能带单位/时间格式。parseFloat 只取到
+// 1.494，徽标恒显 ~0 B/s（beta.5 真机，NC mpv 0.40 实测坐实）。
+// 数值属性一律走 node 格式取原始值；字符串只作兜底并认单位。
+function parseMpvNumber(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v === 'boolean' || v == null) return null
+  const s = String(v).trim()
+  if (!s || s === 'no' || s === 'unavailable') return null
+  const time = s.match(/^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/)
+  if (time) return Number(time[1] || 0) * 3600 + Number(time[2]) * 60 + Number(time[3])
+  const m = s.match(/^(-?[\d.]+)\s*([KMGT]?i?B(?:\/s)?|s|ms)?$/i)
+  if (!m) { const n = parseFloat(s); return Number.isFinite(n) ? n : null }
+  const mult = { b: 1, kb: 1e3, kib: 1024, mb: 1e6, mib: 1048576, gb: 1e9, gib: 1073741824, tb: 1e12, tib: 1099511627776, s: 1, ms: 0.001 }
+  const unit = (m[2] || '').toLowerCase().replace(/\/s$/, '')
+  return Number(m[1]) * (mult[unit] ?? 1)
+}
+
 class TexturePlayer {
   constructor({ getWindow, resourcesDir, log, sendEvent, invokeSidecar, sharedTexture }) {
     this.getWindow = getWindow
@@ -76,6 +94,20 @@ class TexturePlayer {
 
   prop(name) {
     try { return this.player ? this.player.getRawProperty(name) : '' } catch { return '' }
+  }
+  // 原始数值（node 格式）：字符串格式是人读值，数值解析会失真（见上）
+  propNum(name) {
+    if (!this.player) return null
+    try {
+      const v = this.player.getRawProperty(name, 'node')
+      const n = parseMpvNumber(v)
+      if (n != null) return n
+    } catch {}
+    return parseMpvNumber(this.prop(name))
+  }
+  propNode(name) {
+    if (!this.player) return null
+    try { return this.player.getRawProperty(name, 'node') } catch { return null }
   }
   setProp(name, value) {
     if (!this.player) return
@@ -305,11 +337,45 @@ class TexturePlayer {
     this.pollTimer.unref?.()
   }
   pollOnce(tick) {
-      const num = (n) => { const v = parseFloat(this.prop(n)); return Number.isFinite(v) ? v : null }
-      const flag = (n) => { const v = String(this.prop(n)).toLowerCase(); return v === 'yes' || v === 'true' ? true : v === 'no' || v === 'false' ? false : null }
-      const track = (n) => { const v = String(this.prop(n)); const i = parseInt(v, 10); return Number.isFinite(i) ? i : -1 }
+      const num = (n) => this.propNum(n)
+      const flag = (n) => {
+        const v = this.propNode(n)
+        if (typeof v === 'boolean') return v
+        const s = String(this.prop(n)).toLowerCase()
+        return s === 'yes' || s === 'true' ? true : s === 'no' || s === 'false' ? false : null
+      }
+      const track = (n) => { const i = this.propNum(n); return i == null ? -1 : Math.trunc(i) }
+      const timePos = num('time-pos')
+      // 速率/缓冲多路兜底：原始属性优先；缓冲退 cache-time-pos，
+      // 速度退 demuxer-cache-state.total-bytes 差分（1s 采样）。
+      let cacheSpeed = num('cache-speed')
+      let bufferSec = num('demuxer-cache-duration')
+      const cacheTime = num('demuxer-cache-time')
+      if ((bufferSec == null || bufferSec <= 0) && cacheTime != null && timePos != null) {
+        bufferSec = Math.max(0, cacheTime - timePos)
+      }
+      if (tick % 4 === 0) {
+        const cs = this.propNode('demuxer-cache-state')
+        const total = cs && typeof cs === 'object' ? parseMpvNumber(cs['total-bytes']) : null
+        const now = Date.now()
+        if (total != null && this._rateSample && total >= this._rateSample.total) {
+          const dt = (now - this._rateSample.at) / 1000
+          if (dt >= 0.5) this._derivedSpeed = (total - this._rateSample.total) / dt
+        }
+        if (total != null) this._rateSample = { total, at: now }
+        this._cacheIdle = !!(cs && cs.idle)
+        this._cacheEof = !!(cs && cs['eof-cached'])
+      }
+      if ((cacheSpeed == null || cacheSpeed <= 0) && this._derivedSpeed > 0 && !this._cacheIdle) {
+        cacheSpeed = this._derivedSpeed
+      }
+      this._lastRate = { cacheSpeed: cacheSpeed ?? 0, bufferSec: bufferSec ?? 0 }
+      // 速率证据进日志（10s 一行）：真机再报 0 可直接判哪一环
+      if (tick % 40 === 0) {
+        this.log(`[texture] rate cache-speed=${Math.round(cacheSpeed ?? 0)}B/s buffer=${(bufferSec ?? 0).toFixed(1)}s cache-time=${cacheTime ?? '-'} pos=${timePos ?? '-'} idle=${!!this._cacheIdle} eof=${!!this._cacheEof}`)
+      }
       const props = {
-        'time-pos': num('time-pos'),
+        'time-pos': timePos,
         duration: num('duration'),
         pause: flag('pause'),
         'paused-for-cache': flag('paused-for-cache'),
@@ -318,8 +384,8 @@ class TexturePlayer {
         aid: track('aid'),
         sid: track('sid'),
         'secondary-sid': track('secondary-sid'),
-        'cache-speed': num('cache-speed'),
-        'demuxer-cache-duration': num('demuxer-cache-duration'),
+        'cache-speed': cacheSpeed,
+        'demuxer-cache-duration': bufferSec,
       }
       for (const [name, value] of Object.entries(props)) {
         if (value == null) continue
@@ -368,7 +434,7 @@ class TexturePlayer {
 
   pushDiag() {
     const p = (n) => { const v = this.prop(n); return v == null ? '' : String(v) }
-    const num = (n) => { const v = parseFloat(p(n)); return Number.isFinite(v) ? v : null }
+    const num = (n) => this.propNum(n)
     // render API 下 hwdec-current/estimated-vf-fps 可能为空（真机徽标
     // hwdec?/-fps）：退到请求 hwdec 与 container/display fps，不装无数据。
     const fps = num('estimated-vf-fps') ?? num('container-fps') ?? num('estimated-display-fps') ?? num('display-fps')
@@ -398,6 +464,8 @@ class TexturePlayer {
       volume: num('volume'),
       mute: p('mute'),
       glsl: !!p('glsl-shaders'),
+      cacheSpeedBps: this._lastRate?.cacheSpeed ?? num('cache-speed') ?? 0,
+      bufferSec: this._lastRate?.bufferSec ?? num('demuxer-cache-duration') ?? 0,
       candidateIndex: this.candidateIndex,
       candidateCount: this.plan?.candidates?.length || 0,
     })
@@ -421,6 +489,14 @@ class TexturePlayer {
     this.candidateIndex = 0
     this.forwardedLoaded = false
     this.lastProps = {}
+    // 切集诊断重置：速率采样/派生值/日志标记不带到下一集
+    this._rateSample = null
+    this._derivedSpeed = 0
+    this._lastRate = null
+    this._cacheIdle = false
+    this._cacheEof = false
+    this._loggedAid = undefined
+    this._loggedCodec = undefined
     this.diag = { frames: 0, sharedFrames: 0, softwareFrames: 0, skipped: 0, importErr: '', sendErr: '', init: null, backendInfo: null }
     const width = Math.max(320, Math.round(rect?.width || 1280))
     const height = Math.max(180, Math.round(rect?.height || 720))
@@ -484,6 +560,7 @@ class TexturePlayer {
         const lf = a.texture_loadfile
         this.candidateIndex = lf.index || this.candidateIndex + 1
         this.forwardedLoaded = false
+        this._rateSample = null; this._derivedSpeed = 0; this._lastRate = null
         this.pendingStartSec = lf.start_sec || 0
         this.log(`[texture] 换候选形态=${lf.kind} start=${(lf.start_sec || 0).toFixed(1)}s`)
         this.command('loadfile', lf.url, 'replace')
@@ -534,4 +611,4 @@ class TexturePlayer {
   }
 }
 
-module.exports = { TexturePlayer, redact }
+module.exports = { TexturePlayer, redact, parseMpvNumber }

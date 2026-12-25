@@ -90,6 +90,7 @@ const screenshotBusy = ref(false)
 // 初值取设置，play 返回的 engine 为准；回退事件切 wid 并 toast。
 const engine = ref(store.settings?.playback_engine === 'wid' ? 'wid' : 'texture')
 const textureDiag = ref(null)
+let diagGenFloor = -1 // 切集前诊断代次：旧代 diag 迟到不回填新集徽标
 const textureDrawn = ref(0)
 let textureDrawnTimer = null
 const engineLabel = computed(() => engine.value === 'texture' ? '纹理引擎' : '兼容引擎')
@@ -105,7 +106,8 @@ const textureDiagTitle = computed(() => {
     `hwdec=${d.hwdecCurrent || '-'} codec=${d.videoCodec || '-'} vf-fps=${d.vfFps || '-'} display-fps=${d.displayFps || '-'}`,
     `dropped=${d.frameDrop || '-'} vo-dropped=${d.voDrop || '-'} frames=${d.frames} drawn=${textureDrawn.value}`,
     `候选 ${((d.candidateIndex || 0) + 1)}/${d.candidateCount || '-'} Anime4K=${d.glsl ? '开' : '关'}`,
-    `aid=${d.aid ?? '-'} audio=${d.audioCodec || '-'} ${d.audioParams || ''} ao=${d.ao || '-'} vol=${d.volume ?? '-'} mute=${d.mute ?? '-'}`, 
+    `aid=${d.aid ?? '-'} audio=${d.audioCodec || '-'} ${d.audioParams || ''} ao=${d.ao || '-'} vol=${d.volume ?? '-'} mute=${d.mute ?? '-'}`,
+    `cache-speed=${Math.round(d.cacheSpeedBps || 0)}B/s buffer=${(d.bufferSec || 0).toFixed(1)}s`,
     d.videoParams ? `video-params=${d.videoParams}` : '',
     d.importErr ? `importErr=${d.importErr}` : '',
     d.sendErr ? `sendErr=${d.sendErr}` : '',
@@ -426,6 +428,9 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
   snapGen = -1; snapSeq = -1; pendingPause.value = null
   chapters.value = []
   resetRate()
+  // 切集诊断重置：旧集 hwdec/fps/丢帧/速率不残留到新集徽标
+  diagGenFloor = textureDiag.value?.generation ?? diagGenFloor
+  textureDiag.value = null
   clearDanmu(startTicks / 10_000_000)
   // 0.3.0：播放页不取色（G 只进详情氛围）
   try {
@@ -1333,7 +1338,12 @@ onMounted(async () => {
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
   unlisteners.push(await api.on('texture-diag', ({ payload }) => {
     if (disposed || !payload) return
+    if (payload.generation != null && payload.generation <= diagGenFloor) return // 旧集迟到 diag
     textureDiag.value = payload
+    // 速率第二路：diag 直带主进程原始值，快照链万一断徽标仍有数
+    if (payload.cacheSpeedBps != null || payload.bufferSec != null) {
+      updateRate({ cache_speed_bps: payload.cacheSpeedBps ?? 0, buffer_sec: payload.bufferSec ?? 0 })
+    }
     textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
     // 已有纹理帧画到 canvas = 画面确已出现，清加载误报（事件链兜底）
     if (starting.value && (textureDrawn.value > drawnBaseline || (payload.frames || 0) > 0)) {
@@ -1419,9 +1429,9 @@ onBeforeUnmount(() => {
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
-      <span v-else class="p-capsule static engine-badge" :title="textureDiagTitle">{{ engineLabel }}<template v-if="engine === 'texture' && textureDiag"> · {{ textureDiag.hwdecCurrent || 'hwdec?' }} · {{ textureDiag.vfFps || '-' }}fps · 丢帧{{ textureDiag.frameDrop || 0 }}</template></span>
-      <!-- 加载/缓冲时速率只在中央加载层显示，顶栏徽标隐藏避免重复；无数据不渲染 -->
-      <span v-if="rateLabel && !buffering && !error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
+      <span v-else class="p-capsule static engine-badge" :title="textureDiagTitle">{{ engineLabel }}<template v-if="engine === 'texture'"> · {{ textureDiag?.hwdecCurrent || '-' }} · {{ textureDiag?.vfFps || '-' }}fps · 丢帧{{ textureDiag?.frameDrop || 0 }}</template></span>
+      <!-- 速率徽标常驻（beta.6）：缓冲时不再隐藏防时有时无，无数据占位 -- -->
+      <span v-if="!error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel || '↓ -- · 缓冲 --s' }}</span>
       <WindowControls class="on-dark" />
     </header>
 

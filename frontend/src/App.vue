@@ -99,7 +99,9 @@ function setupReveal() {
     })
   }
   setTimeout(failsafe, 900)
-  revealMO = new MutationObserver(scan)
+  // 异步栏目（章节/演职员详情数据后到）也要兜底：每次 scan 后再排一次
+  const scanWithFailsafe = () => { scan(); setTimeout(failsafe, 900) }
+  revealMO = new MutationObserver(scanWithFailsafe)
   revealMO.observe(root, { childList: true, subtree: true })
 }
 

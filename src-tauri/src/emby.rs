@@ -2355,17 +2355,40 @@ impl EmbyClient {
     }
 
     fn search_with(&self, query: &str, policy: ReqPolicy) -> Result<Vec<ItemDto>, String> {
-        let path = format!(
-            "/Users/{}/Items?SearchTerm={}&Recursive=true&IncludeItemTypes=Movie,Series,Episode&Limit=60&Fields={}",
-            self.user_id,
-            url_encode(query),
-            Self::FIELDS
-        );
-        let v = self.get_json_policy(&path, "搜索", policy)?;
-        Ok(arr(&v, "Items")
-            .iter()
-            .map(|item| self.map_item(item, None))
-            .collect())
+        // 分类型各查一轮（beta.6 搜索漏服）：单查 Limit=60 时单集
+        // 命中多的服会把剧集/电影挤出前 60，整服像没结果。
+        // Movie,Series 与 Episode 分开限额合并，按 id 去重；
+        // 一路失败另一路仍出结果，两路都失败才报错。
+        let mut out: Vec<ItemDto> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut last_err: Option<String> = None;
+        let mut any_ok = false;
+        for types in ["Movie,Series", "Episode"] {
+            let path = format!(
+                "/Users/{}/Items?SearchTerm={}&Recursive=true&IncludeItemTypes={}&Limit=100&Fields={}",
+                self.user_id,
+                url_encode(query),
+                types,
+                Self::FIELDS
+            );
+            match self.get_json_policy(&path, "搜索", policy) {
+                Ok(v) => {
+                    any_ok = true;
+                    for item in arr(&v, "Items") {
+                        let dto = self.map_item(item, None);
+                        if seen.insert(dto.id.clone()) {
+                            out.push(dto);
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if any_ok {
+            Ok(out)
+        } else {
+            Err(last_err.unwrap_or_else(|| "搜索失败".to_string()))
+        }
     }
 
     /// 单条目请求带 Trickplay 字段兼容降级：老 Emby 不认 Trickplay

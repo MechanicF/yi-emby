@@ -718,7 +718,7 @@ version = "0.1.0"
 
 [[package]]
 name = "yiemby-sidecar"
-version = "0.7.0-beta.4"
+version = "0.7.0-beta.6"
 dependencies = [
  "rustls",
  "serde",

@@ -1,6 +1,6 @@
 [package]
 name = "nep-emby-player"
-version = "0.7.0-beta.5"
+version = "0.7.0-beta.6"
 description = "壹Emby — 纯 Emby Windows PC 播放器（Tauri 2 + Vue 3，mpv 内嵌）"
 edition = "2021"
 

@@ -26,6 +26,20 @@ watch(candidates, (next, prev) => {
 })
 const loaded = ref(false)
 const imgEl = ref(null)
+// 近视口才挂 src（横滚行原生 lazy 偶发不触发整排空白，beta.6 全查）：
+// IO rootMargin 800 预取 + 700ms 兜底强制挂图，懒加载不能成不显示理由。
+const nearView = ref(false)
+let nearIO = null
+let nearTimer = null
+function armNear() {
+  if (props.eager || !('IntersectionObserver' in window)) { nearView.value = true; return }
+  nearTimer = setTimeout(() => { nearView.value = true }, 700)
+  nearIO = new IntersectionObserver((es) => {
+    if (es.some((e) => e.isIntersecting)) { nearView.value = true; nearIO?.disconnect(); nearIO = null }
+  }, { rootMargin: '800px' })
+  if (imgEl.value) nearIO.observe(imgEl.value)
+  else nearView.value = true
+}
 watch(() => stage.value, () => { loaded.value = false })
 // 缓存图可能在监听挂上前已 complete，load 事件不再发：挂载与
 // src 变化后都核 complete，防 fade 透明层把已加载图藏住（详情封面）。
@@ -33,18 +47,24 @@ function checkComplete() {
   const el = imgEl.value
   if (!el?.complete) return
   if (el.naturalWidth > 0) loaded.value = true
-  else if (el.src) onError()
+  else if (nearView.value && el.getAttribute('src')) onError()
 }
 watch(src, () => { loaded.value = false; requestAnimationFrame(checkComplete) })
-onMounted(() => { checkComplete(); requestAnimationFrame(checkComplete) })
+onMounted(() => { armNear(); checkComplete(); requestAnimationFrame(checkComplete) })
 function onLoad(event) {
   loaded.value = true
   emit('load', event)
 }
 let retryTimer = null
-onBeforeUnmount(() => clearTimeout(retryTimer))
+onBeforeUnmount(() => { clearTimeout(retryTimer); clearTimeout(nearTimer); nearIO?.disconnect() })
 function onError() {
-  if (!retry.value) { retryTimer = setTimeout(() => { retry.value = 1 }, 800); return }
+  // 图片代理冷缓存/并发瞬断：同候选退避重试 3 次再切下一档，
+  // 一次失败就永久占位是章节/演职员整排空白的常见成因（beta.6）。
+  if (retry.value < 3) {
+    const wait = [800, 2000, 4000][retry.value]
+    retryTimer = setTimeout(() => { retry.value += 1 }, wait)
+    return
+  }
   if (stage.value < candidates.value.length - 1) { stage.value += 1; retry.value = 0 }
   else emit('fail') // 父级渲染占位
 }
@@ -52,7 +72,7 @@ function onError() {
 
 <template>
   <img
-    v-if="src" ref="imgEl" decoding="async" :src="src" :alt="alt" :loading="eager ? 'eager' : 'lazy'" :fetchpriority="eager ? 'high' : 'auto'"
+    v-if="src" ref="imgEl" decoding="async" :src="nearView ? src : undefined" :alt="alt" :loading="eager ? 'eager' : 'lazy'" :fetchpriority="eager ? 'high' : 'auto'"
     :class="{ 'img-fade': fade, 'img-loaded': loaded }"
     @error="onError" @load="onLoad"
   />

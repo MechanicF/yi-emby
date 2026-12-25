@@ -25,15 +25,17 @@ const anyLoading = computed(() => groups.value.some((g) => g.status === 'loading
 // 跨服去重按服务器顺序（当前服优先）确定性计算，不按网络返回先后抢结果；
 // 单集先在服内按剧集折叠，再跨服去重。
 const displayGroups = computed(() => {
+  // 不再跨服隐藏重复结果（beta.6 搜索漏服）：同资源多服都有时
+  // 后到服整组被去重吞掉，看着像漏查一台。改为标注重复，
+  // 每台服结果完整保留，点哪台进哪台，详情里再选版本。
   const seen = new Set()
   return groups.value.map((g) => {
-    const items = []
-    for (const it of g.items) {
+    const items = g.items.map((it) => {
       const key = searchDedupeKey(it)
-      if (seen.has(key)) continue
+      const dup = seen.has(key)
       seen.add(key)
-      items.push(it)
-    }
+      return dup ? { ...it, _dupOtherServer: true } : it
+    })
     return { ...g, items }
   })
 })
@@ -42,10 +44,13 @@ const totalCount = computed(() => displayGroups.value.reduce((n, g) => n + g.ite
 async function runSearch(q) {
   const gen = ++generation
   searched.value = true
+  // 每次搜索刷新服务器列表：store 里可能是旧列表，新加/刚登录的
+  // 服务器不在里面就会漏查（beta.6）。
   let servers = store.servers || []
-  if (!servers.length) {
-    try { servers = await api.listServers(); store.servers = servers } catch { servers = [] }
-  }
+  try {
+    const fresh = await api.listServers()
+    if (Array.isArray(fresh) && fresh.length) { servers = fresh; store.servers = fresh }
+  } catch { /* 刷新失败用现有列表继续，不整页挂 */ }
   if (gen !== generation) return
   const activeId = activeServer()?.id
   const ordered = [...servers].sort((a, b) => (b.id === activeId) - (a.id === activeId))
@@ -109,7 +114,7 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
         </div>
         <SkeletonRow v-if="g.status === 'loading'" grid :count="5" />
         <div v-else-if="g.items.length" v-list-animate class="grid">
-          <PosterCard v-for="(it, i) in g.items" :key="it.id" :item="it" :index="Math.min(i, 18)" @open="openResult(g, it)" />
+          <PosterCard v-for="(it, i) in g.items" :key="it.id" :item="it" :index="Math.min(i, 18)" :note="it._dupOtherServer ? '其他服务器也有' : (it.matched_episode_count ? `命中 ${it.matched_episode_count} 集` : '')" @open="openResult(g, it)" />
         </div>
         <p v-else-if="g.status === 'done'" class="sub">该服务器无结果</p>
       </section>

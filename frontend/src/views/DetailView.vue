@@ -772,7 +772,7 @@ async function switchVersion(v) {
               <div class="thumb">
                 <FallbackImg
                   v-if="(ep.poster_url || ep.backdrop_url) && !epImgFailed.has(ep.id)"
-                  :srcs="[ep.poster_url, ep.backdrop_url]" :alt="ep.name"
+                  :srcs="[ep.poster_url, ep.backdrop_url]" :alt="ep.name" :eager="i < 8"
                   @fail="epImgFailed = new Set(epImgFailed).add(ep.id)"
                 />
                 <div
@@ -831,7 +831,7 @@ async function switchVersion(v) {
           <div class="row-head"><h2>演职员</h2></div>
           <div class="cast-row">
             <div v-for="(c, i) in detail.cast" :key="i" class="cast" :style="{ '--i': i }">
-              <FallbackImg v-if="c.poster_url && !castImgFailed.has(i)" :srcs="[c.poster_url]" :alt="c.name" @fail="castImgFailed = new Set(castImgFailed).add(i)" />
+              <FallbackImg v-if="c.poster_url && !castImgFailed.has(i)" :srcs="[c.poster_url]" :alt="c.name" :eager="i < 14" @fail="castImgFailed = new Set(castImgFailed).add(i)" />
               <div v-else class="cast-ph">{{ c.name?.slice(0, 1) }}</div>
               <div class="n" :title="c.name">{{ c.name }}</div>
               <div class="r" :title="c.role">{{ c.role }}</div>
