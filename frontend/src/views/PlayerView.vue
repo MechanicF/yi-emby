@@ -59,6 +59,7 @@ let cmdQueue = [] // 加载期操作排队，loaded 后顺序执行（seek 只�
 // drawn 是 preload 累计计数，每次 start 记基线防上一集误清。
 let drawnBaseline = 0
 let lastSnapPos = null
+let lastSnapAt = 0 // 最近 player-state 到达时刻（看门狗判快照链是否活着）
 function clearStarting(armWatchdog = false) {
   if (!starting.value) return
   firstFrameSeen = true
@@ -73,7 +74,7 @@ function clearStarting(armWatchdog = false) {
 // 前端只读快照、不再散落事件推断；旧快照（同代 seq 不增/旧代）丢弃
 let snapGen = -1
 let snapSeq = -1
-let pendingPause = null // 已发未确认的暂停意图（连点按意图取反，UI 仍等快照）
+const pendingPause = ref(null) // 已发未确认的暂停意图（连点按意图取反；图标即时反馈，快照确认后清）
 let pendingPauseTimer = 0
 const showUi = ref(true)
 const openMenu = ref(null) // speed | audio | subtitle | anime4k
@@ -92,6 +93,9 @@ const textureDiag = ref(null)
 const textureDrawn = ref(0)
 let textureDrawnTimer = null
 const engineLabel = computed(() => engine.value === 'texture' ? '纹理引擎' : '兼容引擎')
+// 暂停图标即时反馈：意图先行显示，快照确认后 pendingPause 清空回事实源。
+// 此前图标只等快照，快照迟到时点暂停看似无反应（beta.3 真机）。
+const displayPaused = computed(() => pendingPause.value ?? paused.value)
 const textureDiagTitle = computed(() => {
   const d = textureDiag.value
   if (!d) return engineLabel.value
@@ -101,6 +105,7 @@ const textureDiagTitle = computed(() => {
     `hwdec=${d.hwdecCurrent || '-'} codec=${d.videoCodec || '-'} vf-fps=${d.vfFps || '-'} display-fps=${d.displayFps || '-'}`,
     `dropped=${d.frameDrop || '-'} vo-dropped=${d.voDrop || '-'} frames=${d.frames} drawn=${textureDrawn.value}`,
     `候选 ${((d.candidateIndex || 0) + 1)}/${d.candidateCount || '-'} Anime4K=${d.glsl ? '开' : '关'}`,
+    `aid=${d.aid ?? '-'} audio=${d.audioCodec || '-'} ${d.audioParams || ''} ao=${d.ao || '-'} vol=${d.volume ?? '-'} mute=${d.mute ?? '-'}`, 
     d.videoParams ? `video-params=${d.videoParams}` : '',
     d.importErr ? `importErr=${d.importErr}` : '',
     d.sendErr ? `sendErr=${d.sendErr}` : '',
@@ -339,13 +344,26 @@ function applyMediaSource(ms) {
 // play() 返回后把预选/已选轨道下发给 mpv。时机风险：若 Rust 的 play
 // 在 mpv loadfile 完成前就返回，轨道命令可能被随后加载的默认轨道
 // 覆盖——player-state 回报会纠正 UI 显示，用户可在菜单重选。
+// Emby 轨道 Index 是绝对流序号，mpv aid/sid 是同类轨道序数（1 起）。
+// 此前混用：音频不在流 1 的文件（如 video0/sub1/audio2）会把 aid 设到
+// 不存在的轨道导致无声（beta.3 特定视频无声）；字幕同理。UI 状态仍存
+// Emby Index，下发时翻译成序数，快照回报时反向翻译。
+function mpvOrdinal(tracks, embyIndex) {
+  if (embyIndex == null || embyIndex < 0) return -1
+  const i = (tracks || []).findIndex((t) => t.index === embyIndex)
+  return i >= 0 ? i + 1 : -1
+}
+function embyIndexFromOrdinal(tracks, ordinal) {
+  if (ordinal == null || ordinal < 1) return -1
+  return tracks?.[ordinal - 1]?.index ?? -1
+}
 async function applyTrackChoices() {
   const ms = mediaSource.value
   if (!ms) return
   // 显式下发最终选择（含默认值与副字幕关闭），UI 与 mpv 一致（DS P2-2）
-  if (curAudio.value != null) await cmd('audio_track', curAudio.value)
-  await cmd('subtitle_track', curSubtitle.value)
-  await cmd('secondary_subtitle_track', curSecondary.value)
+  if (curAudio.value != null) await cmd('audio_track', mpvOrdinal(ms.audio_tracks, curAudio.value))
+  await cmd('subtitle_track', mpvOrdinal(ms.subtitle_tracks, curSubtitle.value))
+  await cmd('secondary_subtitle_track', mpvOrdinal(ms.subtitle_tracks, curSecondary.value))
 }
 
 let playSeq = 0
@@ -399,7 +417,7 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
   duration.value = (item.runtime_min || 0) * 60
   paused.value = false
   phase.value = 'loading'
-  snapGen = -1; snapSeq = -1; pendingPause = null
+  snapGen = -1; snapSeq = -1; pendingPause.value = null
   chapters.value = []
   resetRate()
   clearDanmu(startTicks / 10_000_000)
@@ -471,11 +489,19 @@ async function flushCmdQueue() {
 // 15 秒内只自动恢复一次，防重建后仍卡时无限循环。
 let pauseWatchdogTimer = 0
 let lastIpcRecoverAt = 0
-function armPauseWatchdog(target) {
+function armPauseWatchdog(target, resends = 0) {
   clearTimeout(pauseWatchdogTimer)
   pauseWatchdogTimer = setTimeout(() => {
     if (disposed || leaving || starting.value || error.value) return
-    if (pendingPause !== target || paused.value === target) return
+    if (pendingPause.value !== target || paused.value === target) return
+    // 快照链活着（2s 内有 player-state）只是暂停未翻转：先重发一次命令
+    // 并再等一轮，不直接重建会话（pos=0 误判重建会丢位置，beta.3）。
+    if (resends < 2 && Date.now() - lastSnapAt < 2000) {
+      api.playerCmd('ui_log', `pause watchdog resend target=${target ? 'pause' : 'resume'} pos=${position.value.toFixed(1)}`).catch(() => {})
+      cmd(target ? 'pause' : 'resume')
+      armPauseWatchdog(target, resends + 1)
+      return
+    }
     if (Date.now() - lastIpcRecoverAt < 15000) {
       toast('播放器响应超时，请点重试播放或返回后重新进入', 'error')
       return
@@ -492,16 +518,16 @@ function armPauseWatchdog(target) {
 const togglePause = () => {
   // 0.6.6：只发意图、不乐观翻转 UI；paused 以 sidecar 快照为准。
   // 连点时按已发意图取反，避免快照未回时两次都发同一方向。
-  const target = !(pendingPause ?? paused.value)
-  pendingPause = target
+  const target = !(pendingPause.value ?? paused.value)
+  pendingPause.value = target
   api.playerCmd('ui_log', `togglePause -> ${target ? 'pause' : 'resume'} starting=${starting.value}`).catch(() => {})
   armPauseWatchdog(target)
   cmd(target ? 'pause' : 'resume').then((ok) => {
     // 命令失败且无快照确认：延迟清意图——快速连点仍按意图交替，
     // 停顿后重试则按快照事实重发同方向（0.6.7 验收实锤立即清会同向连发）
-    if (ok === false && pendingPause === target && !starting.value) {
+    if (ok === false && pendingPause.value === target && !starting.value) {
       clearTimeout(pendingPauseTimer)
-      pendingPauseTimer = setTimeout(() => { if (pendingPause === target) pendingPause = null }, 800)
+      pendingPauseTimer = setTimeout(() => { if (pendingPause.value === target) pendingPause.value = null }, 800)
     }
   }); pokeUi()
 }
@@ -514,15 +540,15 @@ function setVolume(v) { volume.value = Math.max(0, Math.min(100, v)); cmd('volum
 function setSpeed(v) { speed.value = v; cmd('speed', v); openMenu.value = null; pokeUi() }
 function setAudio(index) {
   curAudio.value = index; chosenAudio.value = index
-  cmd('audio_track', index); openMenu.value = null; pokeUi()
+  cmd('audio_track', mpvOrdinal(mediaSource.value?.audio_tracks, index)); openMenu.value = null; pokeUi()
 }
 function setSubtitle(index) {
   curSubtitle.value = index; chosenSubtitle.value = index
-  cmd('subtitle_track', index); pokeUi() // 双字幕菜单保持打开，方便接着选副字幕
+  cmd('subtitle_track', mpvOrdinal(mediaSource.value?.subtitle_tracks, index)); pokeUi() // 双字幕菜单保持打开，方便接着选副字幕
 }
 function setSecondary(index) {
   curSecondary.value = index; chosenSecondary.value = index
-  cmd('secondary_subtitle_track', index); pokeUi()
+  cmd('secondary_subtitle_track', mpvOrdinal(mediaSource.value?.subtitle_tracks, index)); pokeUi()
   // 弹幕与副字幕共用 mpv 副字幕槽位（0.6.17 仲裁）：弹幕开着时副
   // 字幕选择先记下、暂不显示，关弹幕自动恢复，明示不让用户猜。
   if (danmuOn.value && index >= 0) toast('弹幕开启时副字幕暂不显示，关弹幕后自动恢复')
@@ -774,6 +800,7 @@ const danmuIsFrozen = computed(() => danmuFrozen({
   on: danmuOn.value, paused: paused.value, buffering: buffering.value,
   error: !!error.value, phase: phase.value,
   bufferSync: danmuSettings.value.bufferSync,
+  started: !starting.value && (loaded.value || position.value > 0 || textureDrawn.value > 0),
 }))
 class FakeMedia extends EventTarget {
   get currentTime() { return danmuClock }
@@ -892,6 +919,33 @@ function buildDanmaku() {
   // 防遮挡开关改变层 inset 后容器尺寸变，下一帧让库按新尺寸重排车道
   requestAnimationFrame(() => { try { danmaku?.resize() } catch { /* noop */ } })
   danmuSyncEvent()
+  scheduleDanmuRenderCheck(domList.length)
+}
+
+// 弹幕渲染自检（beta.4）：匹配成功 1.5s 后数一遍层内可见条目，
+// 诊断进日志（匹配/抽稀保留/已渲染/时钟/冻结/引擎）；时钟附近
+// 本应有弹幕却渲染 0 条且未冻结时自愈重建一次，不静默看不见。
+let danmuRenderCheckTimer = 0
+let danmuHealTried = false
+const danmuRendered = ref(-1)
+function scheduleDanmuRenderCheck(keptCount) {
+  clearTimeout(danmuRenderCheckTimer)
+  danmuRenderCheckTimer = setTimeout(() => {
+    if (disposed || !danmuOn.value || !danmuList.length) return
+    const layer = danmuLayerEl.value
+    const rendered = layer ? layer.querySelectorAll(':scope > div > div').length : 0
+    danmuRendered.value = rendered
+    const due = danmuList.filter((c) => Math.abs(c.time_sec - danmuClock) < 8).length
+    api.playerCmd('ui_log',
+      `danmu render check matched=${danmuList.length} kept=${keptCount} rendered=${rendered} due=${due} clock=${danmuClock.toFixed(1)} pos=${position.value.toFixed(1)} frozen=${danmuIsFrozen.value} phase=${phase.value} engine=${engine.value}`
+    ).catch(() => {})
+    if (rendered === 0 && due > 0 && !danmuIsFrozen.value && !danmuHealTried) {
+      danmuHealTried = true
+      api.playerCmd('ui_log', 'danmu render heal rebuild').catch(() => {})
+      resetDanmuClock(position.value)
+      buildDanmaku()
+    }
+  }, 1500)
 }
 // 字号/速度设置变化时重建（播放中改设置即时生效）
 watch(() => [danmuSettings.value.opacity, danmuSettings.value.fontSize, danmuSettings.value.speed, danmuSettings.value.style, danmuSettings.value.font, danmuSettings.value.color, danmuSettings.value.forceOverride, danmuSettings.value.lineHeight, danmuSettings.value.antiOcclusion], () => {
@@ -899,6 +953,8 @@ watch(() => [danmuSettings.value.opacity, danmuSettings.value.fontSize, danmuSet
 })
 
 function clearDanmu(atSec = 0) {
+  danmuHealTried = false
+  danmuRendered.value = -1
   if (!api.isMock) cmd('danmu_clear')
   danmuSeq++
   danmuList = []
@@ -1076,9 +1132,12 @@ function menuModel(name) {
       : danmuStatus.value === 'ok' ? `已匹配 ${danmuCount.value} 条${danmuSource.value ? ' · ' + danmuSource.value : ''}`
       : danmuStatus.value === 'none' ? '未匹配到弹幕'
       : danmuStatus.value === 'error' ? '匹配失败' : '待匹配'
+    const diag = danmuStatus.value === 'ok'
+      ? `渲染 ${danmuRendered.value < 0 ? '检测中' : danmuRendered.value + ' 条'} · 时钟 ${danmuClock.toFixed(0)}s${danmuIsFrozen.value ? ' · 已冻结' : ''}`
+      : ''
     const step = (label, val, kind) => ({ label, sub: val, value: [kind], keepOpen: true })
     return { title: '弹幕', width: 440, layout: 'list', items: [
-      { header: true, label: '状态', sub: status },
+      { header: true, label: '状态', sub: diag ? `${status} · ${diag}` : status },
       { label: danmuOn.value ? '关闭弹幕' : '开启弹幕', value: ['danmu-toggle'], active: danmuOn.value, keepOpen: true },
       { label: '重新匹配', sub: '绕过缓存重新搜索候选', value: ['danmu-rematch'], keepOpen: true },
       ...(danmuCandidates.value.length ? [{ header: true, label: '候选源（点选手动换源）' }] : []),
@@ -1189,6 +1248,7 @@ onMounted(async () => {
       if (payload.generation === snapGen && payload.seq <= snapSeq) return
       snapGen = payload.generation; snapSeq = payload.seq
     }
+    lastSnapAt = Date.now()
     if (payload.phase) phase.value = payload.phase
     updateRate(payload)
     if (danmuOn.value && payload.position_sec != null && scrubbing.value == null) {
@@ -1201,12 +1261,21 @@ onMounted(async () => {
     if (scrubbing.value == null) position.value = payload.position_sec ?? position.value
     if (payload.duration_sec) duration.value = payload.duration_sec
     paused.value = !!payload.paused
-    if (pendingPause != null && pendingPause === paused.value) pendingPause = null
+    if (pendingPause.value != null && pendingPause.value === paused.value) pendingPause.value = null
     if (payload.volume != null) volume.value = payload.volume
     if (payload.speed != null) speed.value = payload.speed
-    if (payload.audio_track != null) curAudio.value = payload.audio_track
-    if (payload.subtitle_track != null) curSubtitle.value = payload.subtitle_track
-    if (payload.secondary_subtitle_track != null) curSecondary.value = payload.secondary_subtitle_track
+    if (payload.audio_track != null && mediaSource.value?.audio_tracks?.length) {
+      const v = embyIndexFromOrdinal(mediaSource.value.audio_tracks, payload.audio_track)
+      if (v >= 0) curAudio.value = v
+    }
+    if (payload.subtitle_track != null && mediaSource.value?.subtitle_tracks?.length) {
+      curSubtitle.value = embyIndexFromOrdinal(mediaSource.value.subtitle_tracks, payload.subtitle_track)
+    }
+    if (payload.secondary_subtitle_track != null && mediaSource.value?.subtitle_tracks?.length) {
+      // 弹幕 ASS 轨不在字幕列表内，序数超界时不覆盖副字幕选择显示
+      const v = embyIndexFromOrdinal(mediaSource.value.subtitle_tracks, payload.secondary_subtitle_track)
+      if (v >= 0 || payload.secondary_subtitle_track < 1) curSecondary.value = v
+    }
     buffering.value = !!payload.buffering
     if (payload.first_frame) firstFrameSeen = true
     // 首帧/playing 相位/进度推进即证明画面已出：loaded 事件迟到
@@ -1298,7 +1367,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true
   clearInterval(textureDrawnTimer)
-  clearTimeout(pendingPauseTimer); clearTimeout(pauseWatchdogTimer); pendingPause = null
+  clearTimeout(pendingPauseTimer); clearTimeout(pauseWatchdogTimer); pendingPause.value = null
   if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
   api.setCaptionColor('light')
   document.removeEventListener('pointerdown', onDocPointerDown)
@@ -1358,7 +1427,7 @@ onBeforeUnmount(() => {
           <div class="mock-center">
             <div class="mt">{{ title }}</div>
             <div class="ms">{{ subtitle || '壹EMBY PLAYER' }}</div>
-            <button v-if="paused" class="big-play" aria-label="播放" @click.stop="togglePause">▶</button>
+            <button v-if="displayPaused" class="big-play" aria-label="播放" @click.stop="togglePause">▶</button>
           </div>
         </div>
         <!-- 弹幕层：Danmaku 库渲染进此容器，pointer-events none 不挡点击/滚轮 -->
@@ -1485,8 +1554,8 @@ onBeforeUnmount(() => {
 
       <div class="p-controls">
         <button class="p-btn" title="后退 10 秒 (←)" aria-label="后退 10 秒" @click="seekBy(-10)">↺<span class="lbl">10</span></button>
-        <button class="p-btn play-main" :title="paused ? '播放 (空格)' : '暂停 (空格)'" :aria-label="paused ? '播放' : '暂停'" @click="togglePause">
-          {{ paused ? '▶' : '❚❚' }}
+        <button class="p-btn play-main" :title="displayPaused ? '播放 (空格)' : '暂停 (空格)'" :aria-label="displayPaused ? '播放' : '暂停'" @click="togglePause">
+          {{ displayPaused ? '▶' : '❚❚' }}
         </button>
         <button class="p-btn" title="前进 10 秒 (→)" aria-label="前进 10 秒" @click="seekBy(10)">↻<span class="lbl">10</span></button>
         <button v-if="nextItem" class="p-btn" title="下一集 (N)" aria-label="下一集" @click="playNext">⏭</button>

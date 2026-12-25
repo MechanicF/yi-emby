@@ -169,6 +169,9 @@ pub struct ItemDto {
     pub year: Option<i64>,
     pub overview: Option<String>,
     pub poster_url: Option<String>,
+    /// 统一封面（继续观看封面优先用）：单集=剧集海报（Series Primary），
+    /// 其余=自身 Primary。poster_url 对单集仍是分集剧照，不混用。
+    pub cover_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub logo_url: Option<String>,
     pub rating: Option<f64>,
@@ -407,6 +410,7 @@ pub fn detect_anime(genres: &[String], library_hint: Option<&str>) -> bool {
 
 pub struct ImageUrls {
     pub poster: Option<String>,
+    pub cover: Option<String>,
     pub backdrop: Option<String>,
     pub logo: Option<String>,
 }
@@ -459,8 +463,25 @@ impl EmbyClient {
             None
         };
         let logo = logo_tag.map(|tag| self.image_url(item_id, "Logo", 640, Some(&tag)));
+        // 统一封面：单集用剧集海报（无 tag 也试端点，同详情 head_poster
+        // 先例，失败前端候选链退 backdrop/剧照）；无 SeriesId 退自身
+        // Primary。非单集封面即自身 Primary（与 poster 同源）。
+        let cover = if s(v, "Type").as_deref() == Some("Episode") {
+            match s(v, "SeriesId") {
+                Some(series_id) => Some(self.image_url(
+                    &series_id,
+                    "Primary",
+                    300,
+                    s(v, "SeriesPrimaryImageTag").as_deref(),
+                )),
+                None => poster.clone(),
+            }
+        } else {
+            poster.clone()
+        };
         ImageUrls {
             poster,
+            cover,
             backdrop,
             logo,
         }
@@ -491,6 +512,7 @@ impl EmbyClient {
             year: i(v, "ProductionYear"),
             overview: s(v, "Overview"),
             poster_url: images.poster,
+            cover_url: images.cover,
             backdrop_url: images.backdrop,
             logo_url: images.logo,
             rating: f(v, "CommunityRating"),
@@ -3197,7 +3219,7 @@ mod tests {
     fn version_match_tmdb_title_and_episode() {
         let cand = |name: &str, ty: &str, year: Option<i64>, tmdb: Option<i64>| ItemDto {
             id: "x".into(), name: name.into(), item_type: ty.into(), year,
-            overview: None, poster_url: None, backdrop_url: None, logo_url: None,
+            overview: None, poster_url: None, cover_url: None, backdrop_url: None, logo_url: None,
             rating: None, runtime_min: None, progress_pct: None, resume_ticks: 0,
             series_name: None, series_id: None, season_number: None, episode_number: None,
             tmdb_id: tmdb, genres: vec![], is_anime: false, is_favorite: false,
@@ -3500,6 +3522,48 @@ mod tests {
         assert!(head.contains("tag=series-tag"), "{head}");
         // 集列表仍用分集剧照，不被头图优先级污染
         assert!(d.item.poster_url.as_deref().unwrap().contains("/Items/e1/Images/Primary"));
+    }
+
+    #[test]
+    fn cover_url_episode_prefers_series_poster() {
+        // 有剧照+有剧集封面 tag：cover=剧集海报，poster 仍是单集剧照
+        let v: Value = serde_json::from_str(r#"{
+            "Id":"e1","Name":"第一集","Type":"Episode","SeriesId":"s1",
+            "SeriesPrimaryImageTag":"series-tag",
+            "ImageTags":{"Primary":"episode-still-tag"}
+        }"#).unwrap();
+        let it = test_client().map_item(&v, None);
+        let cover = it.cover_url.as_deref().unwrap();
+        assert!(cover.contains("/Items/s1/Images/Primary"), "{cover}");
+        assert!(cover.contains("tag=series-tag"), "{cover}");
+        assert!(it.poster_url.as_deref().unwrap().contains("/Items/e1/Images/Primary"));
+        // 无 SeriesPrimaryImageTag：仍试剧集海报端点（无 tag），不退剧照
+        let v2: Value = serde_json::from_str(r#"{
+            "Id":"e2","Name":"第二集","Type":"Episode","SeriesId":"s1",
+            "ImageTags":{"Primary":"still2"}
+        }"#).unwrap();
+        let it2 = test_client().map_item(&v2, None);
+        let cover2 = it2.cover_url.as_deref().unwrap();
+        assert!(cover2.contains("/Items/s1/Images/Primary"), "{cover2}");
+        assert!(!cover2.contains("&tag="), "{cover2}");
+        // 无 SeriesId：cover 退自身 Primary
+        let v3: Value = serde_json::from_str(r#"{
+            "Id":"e3","Name":"第三集","Type":"Episode",
+            "ImageTags":{"Primary":"still3"}
+        }"#).unwrap();
+        let it3 = test_client().map_item(&v3, None);
+        assert!(it3.cover_url.as_deref().unwrap().contains("/Items/e3/Images/Primary"));
+    }
+
+    #[test]
+    fn cover_url_movie_is_own_primary() {
+        let v: Value = serde_json::from_str(r#"{
+            "Id":"m1","Name":"电影","Type":"Movie",
+            "ImageTags":{"Primary":"movie-tag"}
+        }"#).unwrap();
+        let it = test_client().map_item(&v, None);
+        assert_eq!(it.cover_url, it.poster_url);
+        assert!(it.cover_url.as_deref().unwrap().contains("/Items/m1/Images/Primary"));
     }
 
     #[test]

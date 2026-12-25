@@ -13,6 +13,8 @@ import { imageCached, rememberImage } from '../utils/imageCache.js'
 const props = defineProps({
   item: { type: Object, required: true },
   wide: { type: Boolean, default: false }, // 16:9 thumb (episodes / resume)
+  cover: { type: Boolean, default: false }, // 继续观看封面优先：剧照只作最后兜底
+  note: { type: String, default: '' }, // DuckLog 校准等标注（副标题追加）
   index: { type: Number, default: 0 },
   anime4k: { type: String, default: '' }, // 已确认会应用的档位标签才传
   eager: { type: Boolean, default: false }, // 首屏图：立即加载+高优先级
@@ -28,10 +30,16 @@ const imgFailed = ref(false)
 // Vue 绑定前完成，挂载后主动查 complete/naturalWidth。
 const imgStage = ref(0)
 const imgCandidates = computed(() => {
-  const pair = props.wide
-    ? [props.item.backdrop_url, props.item.poster_url]
-    : [props.item.poster_url, props.item.backdrop_url]
-  return [...new Set(pair.filter(Boolean))]
+  // cover（继续观看）：宽卡 backdrop→剧集封面→剧照，窄卡剧集封面→
+  // backdrop→剧照；统一封面优先，不再有剧照/封面混排。
+  const chain = props.cover
+    ? (props.wide
+      ? [props.item.backdrop_url, props.item.cover_url, props.item.poster_url]
+      : [props.item.cover_url, props.item.backdrop_url, props.item.poster_url])
+    : (props.wide
+      ? [props.item.backdrop_url, props.item.poster_url]
+      : [props.item.poster_url, props.item.backdrop_url])
+  return [...new Set(chain.filter(Boolean))]
 })
 const imgRetry = ref(0)
 const img = computed(() => {
@@ -61,7 +69,7 @@ watch(() => props.eager, (v) => { if (v) { nearView.value = true; io?.disconnect
 onBeforeUnmount(() => { io?.disconnect(); clearTimeout(retryTimer) })
 // 切服后同 id 不同服/同卡换图都必须重置（0.6.3）：只看 id 时
 // imgFailed/imgStage 残留会让新服图片整卡空白。
-watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.item.backdrop_url],
+watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.item.cover_url, props.item.backdrop_url],
   () => {
     clearTimeout(retryTimer); retryTimer = null // DS P2：旧图重试定时器不得串到新图
     imgStage.value = 0; imgRetry.value = 0; imgFailed.value = false; imgLoaded.value = imageCached(img.value)
@@ -97,6 +105,7 @@ const badges = computed(() => itemBadges(props.item, { anime4k: props.anime4k, c
 const title = computed(() => displayTitle(props.item))
 const wideSub = computed(() => {
   const parts = []
+  if (props.note) parts.push(props.note)
   if (props.item.type === 'Episode') parts.push(episodeShort(props.item))
   const left = remainingLabel(props.item)
   if (left) parts.push(left)
@@ -104,6 +113,8 @@ const wideSub = computed(() => {
   return parts.filter(Boolean).join(' · ')
 })
 const remaining = computed(() => remainingLabel(props.item))
+const metaSub = computed(() =>
+  props.wide ? wideSub.value : [props.note, displaySubtitle(props.item)].filter(Boolean).join(' · '))
 const phStyle = computed(() => ({ '--ph-hue': placeholderHue(title.value) }))
 const phSub = computed(() =>
   [props.item.year, '暂无海报'].filter(Boolean).join(' · '))
@@ -154,9 +165,7 @@ function open() {
     </div>
     <div class="poster-meta">
       <div class="t" :title="title">{{ title }}</div>
-      <div class="s" :title="wide ? wideSub : displaySubtitle(item)">
-        {{ wide ? wideSub : displaySubtitle(item) }}
-      </div>
+      <div class="s" :title="metaSub">{{ metaSub }}</div>
     </div>
   </div>
 </template>

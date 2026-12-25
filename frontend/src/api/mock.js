@@ -98,6 +98,7 @@ const items = NAMES.map(([name, type, year, genres, rating, runtime, isAnime, ch
         ? '勇者一行人击败魔王之后，精灵魔法使芙莉莲踏上漫长的旅途。在与人类短暂相遇的岁月里，她开始理解「心」与告别的意义。'
         : `《${name}》的简介（演示数据）：一段关于命运、选择与成长的故事，在光影之间缓缓展开。人物在时代的洪流里寻找自己的位置，每一次抉择都通向未知的远方。`,
     poster_url: NO_IMAGE.has(name) ? null : svgURI(400, 600, hue, hue2, name, `${year} · ${genres[0]}`),
+    cover_url: NO_IMAGE.has(name) ? null : svgURI(400, 600, hue, hue2, name, `${year} · ${genres[0]}`),
     backdrop_url: NO_BACKDROP.has(name) ? null : svgURI(1280, 720, hue, hue2, name, '', { showTitle: false }),
     logo_url: null,
     progress_pct: progress,
@@ -126,6 +127,7 @@ const views = [
 ].map((v, i) => ({
   ...v, type: 'CollectionFolder', year: null, overview: '', rating: null, runtime_min: null,
   poster_url: svgURI(640, 360, (i * 61 + 160) % 360, (i * 61 + 205) % 360, v.name, '', { showTitle: false }),
+  cover_url: svgURI(640, 360, (i * 61 + 160) % 360, (i * 61 + 205) % 360, v.name, '', { showTitle: false }),
   backdrop_url: null, logo_url: null, progress_pct: null, resume_ticks: 0,
   series_name: null, season_number: null, episode_number: null, tmdb_id: null,
   genres: [], is_anime: false,
@@ -196,6 +198,7 @@ function episodesFor(series, seasonNum) {
       type: 'Episode', year: series.year,
       overview: `${series.name} 第 ${seasonNum} 季第 ${epNo} 集（演示数据）。故事继续推进，新的线索浮出水面。`,
       poster_url: i % 4 === 2 ? null : svgURI(640, 360, (series._hue + i * 11) % 360, (series._hue + 48) % 360, series.name, '', { showTitle: false }),
+      cover_url: series.poster_url,
       backdrop_url: i % 4 === 2 ? null : series.backdrop_url, logo_url: null,
       rating: series.rating, runtime_min: series.runtime_min,
       progress_pct: progress,
@@ -525,11 +528,44 @@ export const mock = {
   },
   async get_resume_all() {
     await delay(200)
-    return items.filter((i) => i.progress_pct != null).slice(0, 12).map((i, idx) => ({
-      ...pub(i), server_id: servers[idx % servers.length]?.id,
-      server_name: mockDisplayName(servers[idx % servers.length]),
-      last_played_date: new Date(Date.now() - idx * 3600e3).toISOString(),
-    }))
+    // beta.4 聚合验收样本：双服同剧/同电影去重、缺图跨服借封面、
+    // 三类封面形态（有 backdrop / 有剧照无 backdrop / 无剧照）。
+    const [s1, s2] = servers
+    const frieren = items[0]; const jjk = items[3]
+    const dune = items.find((i) => i.name === '沙丘2')
+    const fanhua = items.find((i) => i.name === '繁花')
+    const manchang = items.find((i) => i.name === '漫长的季节')
+    const zhonggui = items.find((i) => i.id === 'mock-zhonggui')
+    const now = Date.now()
+    const at = (h) => new Date(now - h * 3600e3).toISOString()
+    const tag = (it, srv, h, extra = {}) => ({
+      ...it, server_id: srv.id, server_name: mockDisplayName(srv),
+      last_played_date: at(h), ...extra,
+    })
+    const epFrieren18 = episodesFor(frieren, 1)[17] // 有剧照+backdrop+封面
+    const epFrieren17 = episodesFor(frieren, 1)[16]
+    const epJjk = episodesFor(jjk, 1)[2] // i%4==2：无剧照无 backdrop，只有封面
+    const epFanhua = { ...episodesFor(fanhua, 1)[2], backdrop_url: null,
+      poster_url: svgURI(640, 360, 20, 68, fanhua.name, '', { showTitle: false }) } // 有剧照无 backdrop
+    const epManchang = { ...episodesFor(manchang, 1)[2], poster_url: null, backdrop_url: null } // 无剧照
+    const pool = items.filter((i) => i.progress_pct != null &&
+      !['mock-1', 'mock-4', 'mock-zhonggui', dune.id, fanhua.id, manchang.id].includes(i.id))
+    return {
+      items: [
+        tag(epFrieren18, s1, 1),
+        // 同剧另一服更旧进度：应被去重掉
+        tag(epFrieren17, s2, 30, { cover_url: null, backdrop_url: null }),
+        tag(epFanhua, s1, 2),
+        // 同电影另一服更新但缺图：保留它并从旧条目借封面/backdrop
+        tag(pub(dune), s2, 3, { cover_url: null, backdrop_url: null, poster_url: null }),
+        tag(pub(dune), s1, 40),
+        tag(epJjk, s2, 4),
+        tag(epManchang, s2, 5),
+        tag(pub(zhonggui), s1, 6),
+        ...pool.slice(0, 14).map((i, idx) => tag(pub(i), idx % 3 === 2 ? s2 : s1, 7 + idx)),
+      ],
+      warnings: ['旧 NAS 加载失败，已跳过'],
+    }
   },
   async tmdb_trending() { return [] },
   async cache_stats() { return { metadata_bytes: 184320, image_bytes: 52428800, danmu_bytes: 2097152, play_bytes: 314572800, screenshot_bytes: 7340032 } },
@@ -596,7 +632,7 @@ export const mock = {
     return (list || [])
       .filter((it) => it.season_number === 1 && it.episode_number === 18)
       .map((it) => ({
-        item_id: it.id, watched_season: 1, watched_episode: 20,
+        item_id: it.id, server_id: it.server_id || null, watched_season: 1, watched_episode: 20,
         next_season: 1, next_episode: 21, ahead: true,
       }))
   },
@@ -610,7 +646,7 @@ export const mock = {
     if (!series) return []
     return [1, 2].map((n) => ({
       id: `${series_id}-season-${n}`, name: `第 ${n} 季`, type: 'Season', year: series.year,
-      overview: '', poster_url: series.poster_url, backdrop_url: series.backdrop_url, logo_url: null,
+      overview: '', poster_url: series.poster_url, cover_url: series.poster_url, backdrop_url: series.backdrop_url, logo_url: null,
       rating: null, runtime_min: null, progress_pct: null, resume_ticks: 0,
       series_name: series.name, season_number: n, episode_number: null,
       tmdb_id: series.tmdb_id, genres: series.genres, is_anime: series.is_anime,
@@ -660,7 +696,7 @@ export const mock = {
     const frieren = items.find((i) => i.id === 'mock-1')
     const ep18 = frieren ? episodesFor(frieren, 1)[17] : null
     const rest = items.filter((i) => i.progress_pct != null && i.id !== 'mock-1').map(pub)
-    return ep18 ? [{ ...ep18, poster_url: frieren.backdrop_url || ep18.poster_url }, ...rest] : rest
+    return ep18 ? [ep18, ...rest] : rest
   },
   async remove_resume({ item_id }) {
     await delay(80)

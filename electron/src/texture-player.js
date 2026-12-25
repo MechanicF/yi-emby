@@ -19,6 +19,11 @@ function redact(s) {
     .slice(0, 400)
 }
 
+function fmtProp(v) {
+  if (v == null) return ''
+  return typeof v === 'object' ? JSON.stringify(v) : String(v)
+}
+
 class TexturePlayer {
   constructor({ getWindow, resourcesDir, log, sendEvent, invokeSidecar, sharedTexture }) {
     this.getWindow = getWindow
@@ -109,6 +114,15 @@ class TexturePlayer {
     this.setProp('cache-secs', '120')
     this.setProp('demuxer-readahead-secs', '30')
     this.setProp('audio-buffer', '1')
+    // 音频兼容默认（beta.4）：不直通（spdif 空）、解码后按设备声道
+    // downmix（TrueHD/DTS-HD/E-AC-3 多声道到立体声设备不静默无声）、
+    // 音量/mute 显式初值。wid 子进程同为 mpv 默认，此前纹理路径未显式
+    // 设置，libmpv 宿主默认值差异无法从日志判断，现钉死并进诊断。
+    this.setProp('audio-spdif', '')
+    this.setProp('audio-channels', 'auto-safe')
+    this.setProp('audio-normalize-downmix', 'yes')
+    this.setProp('volume', '100')
+    this.setProp('mute', 'no')
     this.setProp('video-sync', 'display-resample')
     this.setProp('framedrop', 'vo')
     this.setProp('cache-pause-initial', 'no')
@@ -318,6 +332,14 @@ class TexturePlayer {
           this.forwardEvent({ type: 'property', name, value })
         }
       }
+      // aid/编码落地确认进日志：选轨后读回，查无声一眼可判
+      // （aid=-1/no、codec 空、ao 空分别指向选轨/解码/输出问题）
+      const aidNow = props.aid
+      const codecNow = String(this.prop('audio-codec') || '')
+      if (aidNow !== this._loggedAid || (codecNow && codecNow !== this._loggedCodec)) {
+        this._loggedAid = aidNow; this._loggedCodec = codecNow
+        this.log(`[texture] audio aid=${aidNow} codec=${codecNow || '-'} params=${fmtProp(this.prop('audio-params')) || '-'} ao=${String(this.prop('current-ao') || '-')} vol=${props.volume ?? '-'} mute=${String(this.prop('mute') || '-')}`)
+      }
       // file-loaded 事件丢失兜底：已有时长+位置即证明加载完成，
       // 补发一次（真机实证画面已出仍报加载）。seek 续播位置同样成立。
       if (!this.forwardedLoaded && props.duration > 0 && props['time-pos'] != null) {
@@ -369,6 +391,12 @@ class TexturePlayer {
       frameDrop: num('frame-drop-count') ?? 0,
       voDrop: num('vo-drop-frame-count') ?? 0,
       videoParams: p('video-params'),
+      aid: num('aid'),
+      audioCodec: p('audio-codec'),
+      audioParams: fmtProp(this.prop('audio-params')),
+      ao: p('current-ao') || p('ao'),
+      volume: num('volume'),
+      mute: p('mute'),
       glsl: !!p('glsl-shaders'),
       candidateIndex: this.candidateIndex,
       candidateCount: this.plan?.candidates?.length || 0,

@@ -10,19 +10,31 @@ import { resetAccent } from '../utils/color.js'
 import PosterCard from '../components/PosterCard.vue'
 import SkeletonRow from '../components/SkeletonRow.vue'
 import { resumeCalibrationNote } from '../utils/ducklogResume.js'
+import { dedupeResume, calibrationKey } from '../utils/resumeAggregate.js'
 import EmptyState from '../components/EmptyState.vue'
 
 const loading = ref(true)
 const error = ref('')
 const items = ref([])
 const removing = ref(null)
-const calibration = ref({}) // item_id -> DuckLog 校准（0.6.19）
+const calibration = ref({}) // `${server_id}:${item_id}` -> DuckLog 校准
+const warnings = ref([]) // 聚合单服失败/超时标注
 
 async function load() {
   loading.value = true
   error.value = ''
   try {
-    items.value = await api.getResume()
+    // 多服聚合（beta.4）：去重保留最近播放、跨服借封面、来源标注；
+    // 单服失败只标注不整页报错。聚合接口异常退单服列表。
+    try {
+      const res = await api.getResumeAll()
+      const list = Array.isArray(res) ? res : (res?.items || [])
+      warnings.value = Array.isArray(res) ? [] : (res?.warnings || [])
+      items.value = dedupeResume(list)
+    } catch {
+      warnings.value = []
+      items.value = await api.getResume()
+    }
     store.resumeCount = items.value.length
     loadCalibration()
   } catch (e) {
@@ -38,13 +50,13 @@ async function loadCalibration() {
   const eps = items.value
     .filter((it) => it.type === 'Episode' && it.series_id)
     .map((it) => ({
-      id: it.id, series_id: it.series_id,
+      id: it.id, server_id: it.server_id || null, series_id: it.series_id,
       season_number: it.season_number, episode_number: it.episode_number,
     }))
   if (!eps.length || typeof api.calibrateResume !== 'function') return
   try {
     const rows = await api.calibrateResume(eps)
-    calibration.value = Object.fromEntries((rows || []).map((r) => [r.item_id, r]))
+    calibration.value = Object.fromEntries((rows || []).map((r) => [calibrationKey(r.server_id, r.item_id), r]))
   } catch { calibration.value = {} }
 }
 
@@ -52,8 +64,8 @@ async function remove(it) {
   if (removing.value) return
   removing.value = it.id
   try {
-    await api.removeResume(it.id)
-    items.value = items.value.filter((x) => x.id !== it.id)
+    await api.removeResume(it.id, it.server_id || null)
+    items.value = items.value.filter((x) => !(x.id === it.id && x.server_id === it.server_id))
     store.resumeCount = items.value.length
     toast('已移除观看记录')
   } catch (e) {
@@ -61,6 +73,16 @@ async function remove(it) {
   } finally {
     removing.value = null
   }
+}
+
+async function open(it) {
+  try {
+    if (it.server_id && store.activeServer?.id !== it.server_id) {
+      await api.setActiveServer(it.server_id)
+      store.markActiveServer(it.server_id)
+    }
+  } catch (e) { toast(e?.message || '切换服务器失败', 'error'); return }
+  navigate('detail', { itemId: it.id })
 }
 
 onMounted(() => { resetAccent(); load() })
@@ -72,7 +94,7 @@ onMounted(() => { resetAccent(); load() })
       <div style="flex:1;min-width:0">
         <div class="kicker">— 继续观看</div>
         <h1>继续观看</h1>
-        <p class="sub">共 {{ items.length }} 部 · 点卡片接着上次位置看</p>
+        <p class="sub">共 {{ items.length }} 部 · 点卡片接着上次位置看<template v-if="warnings.length"> · {{ warnings.join('；') }}</template></p>
       </div>
       <button class="btn capsule" @click="load">刷新</button>
     </div>
@@ -90,13 +112,13 @@ onMounted(() => { resetAccent(); load() })
         <button class="btn primary" @click="navigate('home')">去首页逛逛</button>
       </EmptyState>
       <div v-else v-list-animate class="grid">
-        <div v-for="(it, i) in items" :key="it.id" class="continue-cell">
+        <div v-for="(it, i) in items" :key="`${it.server_id || ''}-${it.id}`" class="continue-cell">
           <PosterCard
-            :item="it" :index="Math.min(i, 18)"
-            @open="navigate('detail', { itemId: it.id })"
+            :item="it" :index="Math.min(i, 18)" cover
+            @open="open(it)"
           />
-          <p v-if="resumeCalibrationNote(calibration[it.id])" class="continue-calib">
-            {{ resumeCalibrationNote(calibration[it.id]) }}
+          <p v-if="resumeCalibrationNote(calibration[calibrationKey(it.server_id, it.id)])" class="continue-calib">
+            {{ resumeCalibrationNote(calibration[calibrationKey(it.server_id, it.id)]) }}
           </p>
           <button
             class="continue-remove" :disabled="removing === it.id"

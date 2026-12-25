@@ -640,41 +640,73 @@ pub async fn tmdb_trending(state: State<'_, AppState>) -> Result<Vec<TmdbItemDto
     }).await
 }
 
-/// 首页继续观看聚合（0.5.7）：所有已登录服务器并行拉 Resume，
-/// 按 LastPlayedDate 倒序合并，标注来源；单服失败只记日志跳过。
+#[derive(Serialize)]
+pub struct ResumeAllDto {
+    pub items: Vec<ItemDto>,
+    /// 单服失败/超时标注（显示名，不露地址）；前端小字提示不整页报错
+    pub warnings: Vec<String>,
+}
+
+/// 继续观看多服聚合（beta.4）：所有已登录服务器并行拉 Resume，
+/// 按 LastPlayedDate 倒序合并，标注来源；单服失败/超时跳过并标注。
+/// 去重与跨服借图在前端 resumeAggregate 纯逻辑做（保留最近播放一条，
+/// 缺图从被去重条目借 cover/backdrop）；这里多留余量再截断，
+/// 免得去重前截断把独有条目挤掉。
 #[tauri::command]
-pub async fn get_resume_all(state: State<'_, AppState>) -> Result<Vec<ItemDto>, String> {
+pub async fn get_resume_all(state: State<'_, AppState>) -> Result<ResumeAllDto, String> {
     let st = state.inner().clone();
     blocking(move || {
         let servers = { st.config.lock().unwrap().servers.clone() };
+        if servers.is_empty() { return Err("尚未添加服务器".to_string()); }
         let device_id = st.device_id();
-        let mut handles = Vec::new();
+        let total = servers.len();
+        let (tx, rx) = std::sync::mpsc::channel();
         for mut server in servers {
             let device_id = device_id.clone();
             let st = st.clone();
-            handles.push(std::thread::spawn(move || {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
                 let client = EmbyClient::from_server(&server, &device_id);
                 let name = ensure_server_display_name(&st, &mut server, &client);
-                match client.resume() {
-                    Ok(mut items) => {
-                        for it in &mut items {
-                            it.server_id = Some(server.id.clone());
-                            it.server_name = Some(name.clone());
-                        }
-                        items
+                let result = client.resume().map(|mut items| {
+                    for it in &mut items {
+                        it.server_id = Some(server.id.clone());
+                        it.server_name = Some(name.clone());
                     }
-                    Err(e) => {
-                        util::log(&format!("[resume-all] {name} 拉取失败，跳过: {e}"));
-                        Vec::new()
-                    }
-                }
-            }));
+                    items
+                });
+                let _ = tx.send((name, result));
+            });
         }
-        let mut all: Vec<ItemDto> = handles.into_iter()
-            .flat_map(|h| h.join().unwrap_or_default()).collect();
+        drop(tx);
+        // 整体截止 12s：慢服超时跳过标注，不拖列表（同 home-all 口径）
+        let mut all: Vec<ItemDto> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut received = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while received < total {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() { break; }
+            match rx.recv_timeout(remain) {
+                Ok((name, Ok(items))) => { received += 1; all.extend(items); let _ = name; }
+                Ok((name, Err(e))) => {
+                    received += 1;
+                    util::log(&format!("[resume-all] {name} 拉取失败，跳过: {e}"));
+                    warnings.push(format!("{name} 加载失败，已跳过"));
+                }
+                Err(_) => break,
+            }
+        }
+        if received < total {
+            warnings.push(format!("{} 台服务器响应超时，已跳过", total - received));
+        }
         all.sort_by(|a, b| b.last_played_date.cmp(&a.last_played_date));
-        all.truncate(60);
-        Ok(all)
+        all.truncate(180);
+        util::log(&format!(
+            "[resume-all] servers={total} received={received} items={} warnings={}",
+            all.len(), warnings.len()
+        ));
+        Ok(ResumeAllDto { items: all, warnings })
     }).await
 }
 
@@ -1135,11 +1167,29 @@ pub async fn get_resume(state: State<'_, AppState>) -> Result<Vec<ItemDto>, Stri
     blocking(move || active_client(&st)?.resume()).await
 }
 
-/// 移除一条继续观看记录。
+/// 移除一条继续观看记录。聚合列表条目带 server_id 时在所属服移除，
+/// 不切换当前服；不带则按当前服（旧调用兼容）。
 #[tauri::command]
-pub async fn remove_resume(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+pub async fn remove_resume(
+    state: State<'_, AppState>,
+    item_id: String,
+    server_id: Option<String>,
+) -> Result<(), String> {
     let st = state.inner().clone();
-    blocking(move || active_client(&st)?.remove_resume(&item_id)).await
+    blocking(move || {
+        let client = match server_id.filter(|x| !x.trim().is_empty()) {
+            Some(sid) => {
+                let server = {
+                    let cfg = st.config.lock().unwrap();
+                    cfg.servers.iter().find(|sv| sv.id == sid).cloned()
+                        .ok_or_else(|| "服务器不存在".to_string())?
+                };
+                EmbyClient::from_server(&server, &st.device_id())
+            }
+            None => active_client(&st)?,
+        };
+        client.remove_resume(&item_id)
+    }).await
 }
 
 /// 我的收藏列表（与首页 favorites 区块同一查询）。
@@ -2120,6 +2170,8 @@ pub async fn get_ducklog_watched(
 #[derive(Serialize)]
 pub struct ResumeCalibrationDto {
     pub item_id: String,
+    /// 条目所属服务器（聚合列表同 id 跨服不串）；旧调用不带为 None
+    pub server_id: Option<String>,
     /// DuckLog 已看到的最后一集（季/集）
     pub watched_season: i64,
     pub watched_episode: i64,
@@ -2132,10 +2184,37 @@ pub struct ResumeCalibrationDto {
     pub ahead: bool,
 }
 
-/// 继续观看校准（0.6.19）：入参为当前服继续观看条目
-/// [{id, series_id, season_number, episode_number}]（单集），
-/// 后端解析剧集 TMDB 后对照 DuckLog 已看，只回不一致/领先的条目。
-/// 未登录/无记录/解析失败一律回空表，静默用 Emby。
+/// DuckLog 校准纯判定：已看集达到/超过当前续播集才算领先；
+/// Emby 更靠前不回退、不提示。下一集为同季紧邻未看集号
+/// （跨季集表无法确认时由详情页按实际季表定位）。
+/// 返回 (watched_season, watched_episode, next)。
+pub fn calibration_for(
+    watched: &[(i64, i64)],
+    season: i64,
+    episode: i64,
+) -> Option<(i64, i64, Option<(i64, i64)>)> {
+    let &(ws, we) = watched.last()?;
+    if (ws, we) < (season, episode) {
+        return None;
+    }
+    let watched_set: std::collections::HashSet<(i64, i64)> = watched.iter().copied().collect();
+    let mut next = None;
+    let mut probe = we + 1;
+    while probe <= we + 200 {
+        if !watched_set.contains(&(ws, probe)) {
+            next = Some((ws, probe));
+            break;
+        }
+        probe += 1;
+    }
+    Some((ws, we, next))
+}
+
+/// 继续观看校准（0.6.19，beta.4 聚合扩展）：入参为继续观看条目
+/// [{id, server_id, series_id, season_number, episode_number}]（单集），
+/// 按条目所属服务器解析剧集 TMDB 后对照 DuckLog 已看，
+/// 只回不一致/领先的条目。未登录/无记录/解析失败一律回空表，
+/// 静默用 Emby，不阻塞列表；永不回写 Emby 进度。
 #[tauri::command]
 pub async fn calibrate_resume(
     state: State<'_, AppState>,
@@ -2149,32 +2228,35 @@ pub async fn calibrate_resume(
         if watched_map.is_empty() || items.is_empty() {
             return Ok(Vec::new());
         }
-        let client = match active_client(&st) {
-            Ok(c) => c,
-            Err(_) => return Ok(Vec::new()),
-        };
-        // distinct series_id -> tmdb（并行上限内逐个 optional 拉，失败跳过）
-        let mut series_tmdb: std::collections::HashMap<String, Option<i64>> = Default::default();
+        let servers = { st.config.lock().unwrap().servers.clone() };
+        let active_id = { st.config.lock().unwrap().active_server_id.clone() };
+        // distinct (server_id, series_id) -> tmdb；server_id 缺失/未知退当前服
+        let mut series_tmdb: std::collections::HashMap<(Option<String>, String), Option<i64>> =
+            Default::default();
         for it in items.iter().take(200) {
             if let Some(sid) = gv(it, "series_id") {
-                series_tmdb.entry(sid).or_insert(None);
+                series_tmdb.entry((gv(it, "server_id"), sid)).or_insert(None);
             }
         }
-        let sids: Vec<String> = series_tmdb.keys().cloned().collect();
+        let keys: Vec<_> = series_tmdb.keys().cloned().collect();
         let mut handles = Vec::new();
-        for sid in sids {
-            let client = client.clone();
+        for (server_id, sid) in keys {
+            let server = servers
+                .iter()
+                .find(|sv| Some(&sv.id) == server_id.as_ref())
+                .or_else(|| servers.iter().find(|sv| Some(&sv.id) == active_id.as_ref()))
+                .cloned();
+            let Some(server) = server else { continue };
+            let device_id = st.device_id();
             handles.push(std::thread::spawn(move || {
-                let tmdb = client
-                    .favorite_identity(&sid)
-                    .ok()
-                    .and_then(|(_, t)| t);
-                (sid, tmdb)
+                let client = EmbyClient::from_server(&server, &device_id);
+                let tmdb = client.favorite_identity(&sid).ok().and_then(|(_, t)| t);
+                ((server_id, sid), tmdb)
             }));
         }
         for h in handles {
-            if let Ok((sid, tmdb)) = h.join() {
-                series_tmdb.insert(sid, tmdb);
+            if let Ok((key, tmdb)) = h.join() {
+                series_tmdb.insert(key, tmdb);
             }
         }
         let mut out = Vec::new();
@@ -2182,42 +2264,24 @@ pub async fn calibrate_resume(
             let (Some(item_id), Some(sid)) = (gv(it, "id"), gv(it, "series_id")) else {
                 continue;
             };
+            let server_id = gv(it, "server_id");
             let season = it.get("season_number").and_then(|x| x.as_i64());
             let episode = it.get("episode_number").and_then(|x| x.as_i64());
             let (Some(season), Some(episode)) = (season, episode) else {
                 continue;
             };
-            let Some(Some(tmdb)) = series_tmdb.get(&sid) else {
+            let Some(Some(tmdb)) = series_tmdb.get(&(server_id.clone(), sid)) else {
                 continue;
             };
             let Some(watched) = watched_map.get(tmdb) else {
                 continue;
             };
-            let Some(&(ws, we)) = watched.last() else {
+            let Some((ws, we, next)) = calibration_for(watched, season, episode) else {
                 continue;
             };
-            // DuckLog 已看集达到/超过当前续播集才算领先（不一致）；
-            // Emby 更靠前时不回退、不提示。
-            let ahead = (ws, we) >= (season, episode);
-            if !ahead {
-                continue;
-            }
-            // 下一集：已看集合里找 (ws,we) 之后同季紧邻未看集号；
-            // 无法确认跨季集表时 next 为空，前端只提示已看到哪集，
-            // 详情页按实际季/集表定位。
-            let watched_set: std::collections::HashSet<(i64, i64)> =
-                watched.iter().copied().collect();
-            let mut next = None;
-            let mut probe = we + 1;
-            while probe <= we + 200 {
-                if !watched_set.contains(&(ws, probe)) {
-                    next = Some((ws, probe));
-                    break;
-                }
-                probe += 1;
-            }
             out.push(ResumeCalibrationDto {
                 item_id,
+                server_id,
                 watched_season: ws,
                 watched_episode: we,
                 next_season: next.map(|(s, _)| s),
@@ -2604,6 +2668,32 @@ pub async fn danmu_comments(
         Ok(comments)
     })
     .await
+}
+
+#[cfg(test)]
+mod calibration_tests {
+    use super::calibration_for;
+
+    #[test]
+    fn ducklog_ahead_annotates_next_episode() {
+        let watched: Vec<(i64, i64)> = (1..=20).map(|e| (1, e)).collect();
+        assert_eq!(calibration_for(&watched, 1, 18), Some((1, 20, Some((1, 21)))));
+    }
+
+    #[test]
+    fn emby_ahead_never_rolls_back() {
+        let watched: Vec<(i64, i64)> = (1..=10).map(|e| (1, e)).collect();
+        assert_eq!(calibration_for(&watched, 1, 18), None);
+        assert_eq!(calibration_for(&[], 1, 18), None);
+    }
+
+    #[test]
+    fn watched_hole_next_is_first_unwatched_after_last() {
+        // 已看到 S01E20 但 E21 也有记录（空洞在前不倒退找）
+        let mut watched: Vec<(i64, i64)> = (1..=20).map(|e| (1, e)).collect();
+        watched.push((1, 22));
+        assert_eq!(calibration_for(&watched, 1, 18), Some((1, 22, Some((1, 23)))));
+    }
 }
 
 mod danmu_tests {

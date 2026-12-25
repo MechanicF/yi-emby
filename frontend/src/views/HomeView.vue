@@ -17,6 +17,8 @@ import SkeletonRow from '../components/SkeletonRow.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Badges from '../components/Badges.vue'
 import FallbackImg from '../components/FallbackImg.vue'
+import { dedupeResume, calibrationKey } from '../utils/resumeAggregate.js'
+import { resumeCalibrationNote } from '../utils/ducklogResume.js'
 
 const props = defineProps({
   scrollTo: { type: String, default: '' },
@@ -38,6 +40,8 @@ const imgFailedKeys = ref(new Set())
 const heroImgFailed = ref(new Set())
 const error = ref('')
 const home = ref({ views: [], resume: [], latest: [], favorites: [], upcoming: [], warnings: [] })
+const resumeNotes = ref({}) // DuckLog 校准标注 `${server_id}:${id}` -> 文案
+const resumeWarnings = ref([]) // 聚合单服失败/超时标注
 const rootEl = ref(null)
 
 // ---- hero 轮播 ----
@@ -315,7 +319,7 @@ function prefetchHomeImages() {
   // 可见数实测宽卡约5/海报约9-10，多出的 high 只会排队抢 hero。
   const heroFirst = heroItems.value[0]
   if (heroFirst) urls.push(heroFirst.backdrop_url || heroFirst.poster_url)
-  for (const it of (home.value.resume || []).slice(0, 6)) urls.push(it.backdrop_url || it.poster_url)
+  for (const it of (home.value.resume || []).slice(0, 6)) urls.push(it.backdrop_url || it.cover_url || it.poster_url)
   for (const it of (home.value.latest || []).slice(0, 10)) urls.push(it.poster_url)
   for (const u of urls.filter(Boolean)) {
     if (prefetched.has(u)) continue
@@ -360,7 +364,45 @@ async function retrySingleWarning(epoch, first) {
   } catch { /* 静默 */ }
 }
 
-// 聚合继续观看（全服并行、最近播放排序）+ TMDB 热门 hero（无 Key 兜底服务器热门）
+// 继续观看多服聚合（beta.4）：首页其余栏目仍单服，仅继续观看行
+// 聚合所有已登录服务器——去重（同剧/电影保留最近播放）、跨服借封面、
+// 来源标注（卡片 server_name）、DuckLog 校准标注。异步替换不阻塞
+// 首屏；失败静默保留单服 resume，不整页报错。
+async function loadResumeAggregate(epoch) {
+  try {
+    const res = await api.getResumeAll()
+    if (epoch !== store.homeEpoch) return
+    const items = Array.isArray(res) ? res : (res?.items || [])
+    const warnings = Array.isArray(res) ? [] : (res?.warnings || [])
+    if (!items.length) { resumeWarnings.value = warnings; return } // 全服失败保留单服 resume，不清空（DS 二审 P2）
+    home.value = { ...home.value, resume: dedupeResume(items) }
+    store.resumeCount = home.value.resume.length
+    resumeWarnings.value = warnings
+    prefetchHomeImages()
+    loadResumeCalibration(epoch)
+  } catch { /* 静默保留单服继续观看 */ }
+}
+
+async function loadResumeCalibration(epoch) {
+  const eps = (home.value.resume || [])
+    .filter((it) => it.type === 'Episode' && it.series_id)
+    .map((it) => ({
+      id: it.id, server_id: it.server_id || null, series_id: it.series_id,
+      season_number: it.season_number, episode_number: it.episode_number,
+    }))
+  if (!eps.length || typeof api.calibrateResume !== 'function') return
+  try {
+    const rows = await api.calibrateResume(eps)
+    if (epoch !== store.homeEpoch) return
+    const notes = {}
+    for (const r of rows || []) {
+      const note = resumeCalibrationNote(r)
+      if (note) notes[calibrationKey(r.server_id, r.item_id)] = note
+    }
+    resumeNotes.value = notes
+  } catch { resumeNotes.value = {} }
+}
+
 
 async function load(force = false) {
   if (loadInFlight) return
@@ -372,7 +414,7 @@ async function load(force = false) {
   if (!force && cached && store.homeCache?.[homeCacheKey()]?.at && Date.now() - store.homeCache[homeCacheKey()].at < 60_000) {
     applyHome(cached)
     loading.value = false
-    /* 单服首页：无聚合/TMDB hero */
+    loadResumeAggregate(epoch)
     return
   }
   if (cached) {
@@ -392,7 +434,7 @@ async function load(force = false) {
     if (epoch !== store.homeEpoch) return
     applyHome(data, { keepHero: !!cached, anchor: !cached })
     if (!data.warnings?.length) writeHomeCache(data) // 部分失败不缓存，下次重试
-    /* 单服首页：无聚合/TMDB hero */
+    loadResumeAggregate(epoch)
     if (warningCountOf(data) === 1) retrySingleWarning(epoch, data)
   } catch (e) {
     if (epoch !== store.homeEpoch) return
@@ -604,8 +646,9 @@ const isEmpty = computed(() =>
           id="home-resume" :class="{ flash: flashSection === 'resume' }"
         >
           <RowSection
-            title="继续观看" :sub="`${home.resume.length} 部在看`"
-            :items="home.resume" wide :eager-count="6" @open="openItem"
+            title="继续观看"
+            :sub="`${home.resume.length} 部在看${resumeWarnings.length ? ' · ' + resumeWarnings.join('；') : ''}`"
+            :items="home.resume" wide cover :notes="resumeNotes" :eager-count="6" @open="openItem"
           />
         </div>
 

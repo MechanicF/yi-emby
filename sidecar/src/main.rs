@@ -113,7 +113,7 @@ fn dispatch(st: &AppState, cmd: &str, args: &Value) -> Result<Value, String> {
         "get_episodes" => ok!(block_on(commands::get_episodes(state, s(args, "seriesId", "series_id"), s(args, "seasonId", "season_id")))?),
         "set_favorite" => ok!(block_on(commands::set_favorite(state, s(args, "itemId", "item_id"), b(args, "favorite", "favorite")))?),
         "get_resume" => ok!(block_on(commands::get_resume(state))?),
-        "remove_resume" => ok!(block_on(commands::remove_resume(state, s(args, "itemId", "item_id")))?),
+        "remove_resume" => ok!(block_on(commands::remove_resume(state, s(args, "itemId", "item_id"), so(args, "serverId", "server_id")))?),
         "get_favorites" => ok!(block_on(commands::get_favorites(state))?),
         "play" => ok!(block_on(commands::play(app, win, state, s(args, "itemId", "item_id"), so(args, "mediaSourceId", "media_source_id"), i(args, "startTicks", "start_ticks"), { let a = s(args, "anime4k", "anime4k"); if a.is_empty() { "auto".into() } else { a } }, so(args, "voOverride", "vo_override"), so(args, "hwdecOverride", "hwdec_override")))?),
         "player_cmd" => ok!(block_on(commands::player_cmd(win, state, s(args, "cmd", "cmd"), args.get("value").cloned().unwrap_or(Value::Null)))?),

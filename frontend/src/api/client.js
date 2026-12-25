@@ -102,7 +102,7 @@ export const api = {
     call('set_favorite', { itemId, favorite }, { item_id: itemId, favorite }),
   getFavorites: () => call('get_favorites'),
   getResume: () => call('get_resume'),
-  removeResume: (itemId) => call('remove_resume', { itemId }, { item_id: itemId }),
+  removeResume: (itemId, serverId = null) => call('remove_resume', { itemId, serverId }, { item_id: itemId, server_id: serverId }),
   play: ({ itemId, mediaSourceId = null, startTicks = 0, anime4k = 'auto', voOverride = null, hwdecOverride = null }) =>
     call('play', { itemId, mediaSourceId, startTicks, anime4k, voOverride, hwdecOverride },
       { item_id: itemId, media_source_id: mediaSourceId, start_ticks: startTicks, anime4k }),

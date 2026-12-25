@@ -9,11 +9,15 @@
 
 // 是否冻结弹幕时钟。bufferSync 关时 buffering/loading/seeking
 // 不冻结；暂停/错误/结束恒冻结（画面不动弹幕还跑必错位）。
-export function danmuFrozen({ on, paused, buffering, error, phase, bufferSync }) {
+export function danmuFrozen({ on, paused, buffering, error, phase, bufferSync, started }) {
   if (!on || paused || error) return true
   if (phase === 'ended' || phase === 'stopping' || phase === 'error') return true
   if (bufferSync === false) return false
   if (buffering) return true
+  // 已出首帧/已加载后，phase 迟到停在 loading/idle 不再冻结：
+  // 快照链迟到时 phase 可能长时间不翻，弹幕时钟被误冻成
+  // 「匹配了但看不见」（beta.3）。真缓冲由 buffering 标志判定。
+  if (started && (phase === 'loading' || phase === 'idle')) return false
   return phase === 'buffering' || phase === 'loading' || phase === 'seeking' || phase === 'idle'
 }
 
