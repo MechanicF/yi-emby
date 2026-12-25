@@ -29,9 +29,16 @@ Get-ChildItem node_modules\electron-libmpv\build\Release
 
 # 3) package portable zip
 $dist = 'dist\YiEmbyLibmpvProto'
-New-Item -ItemType Directory -Force -Path "$dist\resources\app\node_modules\electron-libmpv\build\Release" | Out-Null
-Copy-Item -Recurse -Force node_modules\electron\dist\* $dist
+if (-not (Test-Path 'node_modules\electron\dist\electron.exe')) { throw 'electron dist missing: node_modules/electron/dist/electron.exe' }
+if (-not (Get-ChildItem 'node_modules\electron-libmpv\build\Release\*.node' -ErrorAction SilentlyContinue)) { throw 'native .node missing' }
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+Write-Host 'copying electron dist...'
+robocopy node_modules\electron\dist $dist /E /NFL /NDL /NJH /NJS | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "robocopy electron dist failed: $LASTEXITCODE" }
+$global:LASTEXITCODE = 0
 Rename-Item "$dist\electron.exe" 'YiEmbyLibmpvProto.exe'
+New-Item -ItemType Directory -Force -Path "$dist\resources\app\node_modules\electron-libmpv\build\Release" | Out-Null
+Write-Host 'copying app files...'
 Copy-Item main.js, renderer.js, index.html, package.json "$dist\resources\app\"
 Copy-Item -Recurse -Force shaders "$dist\resources\app\shaders"
 Copy-Item node_modules\electron-libmpv\index.js, node_modules\electron-libmpv\package.json "$dist\resources\app\node_modules\electron-libmpv\"
