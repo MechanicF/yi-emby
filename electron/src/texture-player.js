@@ -34,6 +34,7 @@ class TexturePlayer {
     this.pendingStartSec = 0
     this.sending = false
     this.pollTimer = null
+    this.diagTimer = null
     this.lastProps = {}
     this.diag = { frames: 0, sharedFrames: 0, softwareFrames: 0, skipped: 0, importErr: '', sendErr: '', init: null, backendInfo: null }
     this.receiverReady = null // preload 上报: true/false/null(未知)
@@ -156,6 +157,8 @@ class TexturePlayer {
 
   onFrame(frame) {
     this.diag.frames++
+    // 首帧立即推 diag：前端据 frames>0 清加载层，不等 1s 轮询
+    if (this.diag.frames === 1) { try { this.pushDiag() } catch {} }
     const win = this.getWindow()
     try {
       if (frame.kind === 'sharedTexture' && frame.handle && this.sharedTexture && win && !win.isDestroyed()) {
@@ -207,6 +210,29 @@ class TexturePlayer {
     const m = text.match(/http(?: error| status|\/|\s)[^\d]{0,12}(403|404)\b/i)
       || text.match(/returned\s+(403|404)\b/i)
     if (m) this.lastHttpCode = Number(m[1])
+    // property-change 直转（observe 的 pause/time-pos 等）：不只靠轮询，
+    // 轮询万一堵住状态机仍有进度。time-pos 节流靠 sidecar 快照节流。
+    if (type === 'property-change' && evt.name) {
+      const name = String(evt.name)
+      if (['pause', 'time-pos', 'duration', 'paused-for-cache'].includes(name)) {
+        let value = evt.value
+        if (name === 'pause' || name === 'paused-for-cache') {
+          value = value === true || value === 'yes' || value === 'true'
+        } else {
+          value = parseFloat(value)
+          if (!Number.isFinite(value)) return
+          if (name === 'time-pos') {
+            const prev = this.lastProps[name]
+            if (prev != null && Math.abs(value - prev) < 0.2) return
+          }
+        }
+        if (this.lastProps[name] !== value) {
+          this.lastProps[name] = value
+          this.forwardEvent({ type: 'property', name, value })
+        }
+      }
+      return
+    }
     if (type === 'file-loaded') this.forwardedLoaded = true
     if (type === 'file-loaded' || type === 'playback-restart') {
       if (type === 'file-loaded' && this.pendingStartSec > 1) {
@@ -250,9 +276,21 @@ class TexturePlayer {
   startPolling() {
     this.stopPolling()
     let tick = 0
+    // diag 独立定时：属性轮询万一异常/堵住，诊断与清加载证据不断流
+    this.diagTimer = setInterval(() => {
+      if (!this.active) return
+      try { this.pushDiag() } catch (e) { this.log(`[texture] pushDiag 失败: ${redact(e && e.message)}`) }
+    }, 1000)
+    this.diagTimer.unref?.()
     this.pollTimer = setInterval(() => {
       if (!this.active) return
-      tick++
+      try { this.pollOnce(++tick) } catch (e) {
+        this.log(`[texture] 属性轮询异常（继续）: ${redact(e && e.message)}`)
+      }
+    }, 250)
+    this.pollTimer.unref?.()
+  }
+  pollOnce(tick) {
       const num = (n) => { const v = parseFloat(this.prop(n)); return Number.isFinite(v) ? v : null }
       const flag = (n) => { const v = String(this.prop(n)).toLowerCase(); return v === 'yes' || v === 'true' ? true : v === 'no' || v === 'false' ? false : null }
       const track = (n) => { const v = String(this.prop(n)); const i = parseInt(v, 10); return Number.isFinite(i) ? i : -1 }
@@ -298,17 +336,20 @@ class TexturePlayer {
         if (!tracks) tracks = this.parseTrackList(this.prop('track-list'))
         if (tracks) this.forwardEvent({ type: 'track-list', tracks })
       }
-      if (tick % 4 === 0) this.pushDiag()
-    }, 250)
-    this.pollTimer.unref?.()
   }
   stopPolling() {
     if (this.pollTimer) clearInterval(this.pollTimer)
     this.pollTimer = null
+    if (this.diagTimer) clearInterval(this.diagTimer)
+    this.diagTimer = null
   }
 
   pushDiag() {
-    const p = (n) => this.prop(n)
+    const p = (n) => { const v = this.prop(n); return v == null ? '' : String(v) }
+    const num = (n) => { const v = parseFloat(p(n)); return Number.isFinite(v) ? v : null }
+    // render API 下 hwdec-current/estimated-vf-fps 可能为空（真机徽标
+    // hwdec?/-fps）：退到请求 hwdec 与 container/display fps，不装无数据。
+    const fps = num('estimated-vf-fps') ?? num('container-fps') ?? num('estimated-display-fps') ?? num('display-fps')
     this.sendEvent('texture-diag', {
       engine: 'texture',
       generation: this.generation,
@@ -321,12 +362,12 @@ class TexturePlayer {
       skipped: this.diag.skipped,
       importErr: this.diag.importErr,
       sendErr: this.diag.sendErr,
-      hwdecCurrent: p('hwdec-current'),
+      hwdecCurrent: p('hwdec-current') || p('hwdec') || this.plan?.hwdec || '',
       videoCodec: p('video-codec'),
-      vfFps: p('estimated-vf-fps'),
-      displayFps: p('display-fps'),
-      frameDrop: p('frame-drop-count'),
-      voDrop: p('vo-drop-frame-count'),
+      vfFps: fps == null ? '' : String(Math.round(fps * 10) / 10),
+      displayFps: p('estimated-display-fps') || p('display-fps'),
+      frameDrop: num('frame-drop-count') ?? 0,
+      voDrop: num('vo-drop-frame-count') ?? 0,
       videoParams: p('video-params'),
       glsl: !!p('glsl-shaders'),
       candidateIndex: this.candidateIndex,
@@ -386,6 +427,8 @@ class TexturePlayer {
     try {
       this.player.observeProperty('pause', 'flag')
       this.player.observeProperty('time-pos', 'double')
+      this.player.observeProperty('duration', 'double')
+      this.player.observeProperty('paused-for-cache', 'flag')
     } catch {}
     this.applyPlanProps(plan)
     const cand = plan.candidates[0]

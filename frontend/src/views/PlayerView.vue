@@ -50,10 +50,25 @@ const loadStuck = ref(false) // mpv 长时间无画面（黑屏卡死）提示
 let loadStuckTimer = null
 function armLoadStuck() {
   clearTimeout(loadStuckTimer); loadStuck.value = false
-  loadStuckTimer = setTimeout(() => { if (starting.value && !firstFrameSeen && textureDrawn.value === 0) loadStuck.value = true }, 25000)
+  loadStuckTimer = setTimeout(() => { if (starting.value && !firstFrameSeen && textureDrawn.value <= drawnBaseline) loadStuck.value = true }, 25000)
 }
 const loaded = ref(false)
 let cmdQueue = [] // 加载期操作排队，loaded 后顺序执行（seek 只留最新）
+// beta.3：画面已出证据多路清加载层。真机日志：续播 seek 时
+// file-loaded 16s 后才到，帧/字幕先出，单等 loaded 必误报。
+// drawn 是 preload 累计计数，每次 start 记基线防上一集误清。
+let drawnBaseline = 0
+let lastSnapPos = null
+function clearStarting(armWatchdog = false) {
+  if (!starting.value) return
+  firstFrameSeen = true
+  loaded.value = true
+  starting.value = false
+  buffering.value = false
+  loadStuck.value = false; clearTimeout(loadStuckTimer)
+  flushCmdQueue()
+  if (armWatchdog) armBlackWatchdog(current.value, Math.round(position.value * 10_000_000), null, playSeq)
+}
 // 0.6.6 状态机快照：phase/seq/generation 来自 sidecar 单一事实源，
 // 前端只读快照、不再散落事件推断；旧快照（同代 seq 不增/旧代）丢弃
 let snapGen = -1
@@ -367,6 +382,8 @@ function armBlackWatchdog(item, startTicks, sourceId, seq) {
 async function start(item, { startTicks = 0, sourceId = null, voOverride = null, hwdecOverride = null, keepBlackRetry = false } = {}) {
   if (!keepBlackRetry) blackRetryIdx = 0
   firstFrameSeen = false
+  drawnBaseline = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
+  lastSnapPos = null
   clearTimeout(blackTimer)
   const seq = ++playSeq
   buffering.value = true
@@ -1192,15 +1209,13 @@ onMounted(async () => {
     if (payload.secondary_subtitle_track != null) curSecondary.value = payload.secondary_subtitle_track
     buffering.value = !!payload.buffering
     if (payload.first_frame) firstFrameSeen = true
-    // 首帧/playing 相位即证明画面已出：loaded 事件丢失时也清加载层，
-    // 防纹理真机「画面已出仍报长时间未出现」误报。
-    if ((payload.loaded || payload.first_frame || payload.phase === 'playing' || payload.phase === 'paused') && starting.value) {
-      loaded.value = true
-      starting.value = false
-      buffering.value = false
-      loadStuck.value = false; clearTimeout(loadStuckTimer)
-      flushCmdQueue()
-      armBlackWatchdog(current.value, Math.round(position.value * 10_000_000), null, playSeq)
+    // 首帧/playing 相位/进度推进即证明画面已出：loaded 事件迟到
+    // （续播 seek 真机 16s）时也清加载层，防「画面已出仍报加载」。
+    const posAdvancing = payload.position_sec != null && lastSnapPos != null
+      && payload.position_sec > lastSnapPos + 0.5
+    if (payload.position_sec != null) lastSnapPos = payload.position_sec
+    if ((payload.loaded || payload.first_frame || payload.phase === 'playing' || payload.phase === 'paused' || posAdvancing) && starting.value) {
+      clearStarting(true)
     }
   }))
   unlisteners.push(await api.on('window-state', ({ payload }) => {
@@ -1235,13 +1250,8 @@ onMounted(async () => {
     textureDiag.value = payload
     textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
     // 已有纹理帧画到 canvas = 画面确已出现，清加载误报（事件链兜底）
-    if (starting.value && (textureDrawn.value > 0 || (payload.frames || 0) > 0)) {
-      firstFrameSeen = true
-      loaded.value = true
-      starting.value = false
-      buffering.value = false
-      loadStuck.value = false; clearTimeout(loadStuckTimer)
-      flushCmdQueue()
+    if (starting.value && (textureDrawn.value > drawnBaseline || (payload.frames || 0) > 0)) {
+      clearStarting()
     }
   }))
   unlisteners.push(await api.on('texture-fallback', ({ payload }) => {
@@ -1257,7 +1267,9 @@ onMounted(async () => {
   }))
   textureDrawnTimer = setInterval(() => {
     textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
-  }, 1000)
+    // diag 事件万一断流，本地 drawn 计数独立兜底清加载层
+    if (starting.value && textureDrawn.value > drawnBaseline) clearStarting()
+  }, 500)
   unlisteners.push(await api.on('player-escape', () => { if (disposed) return; if (openMenu.value) openMenu.value = null; else exit() }))
   unlisteners.push(await api.on('player-ended', () => {
     if (disposed) return

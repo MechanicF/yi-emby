@@ -814,7 +814,7 @@ async function switchVersion(v) {
             >
               <FallbackImg
                 v-if="ch.image_url && !chapterImgFailed.has(i)"
-                :srcs="[ch.image_url]" alt=""
+                :srcs="[ch.image_url]" alt="" eager
                 @fail="chapterImgFailed = new Set(chapterImgFailed).add(i)"
                 @load="onChapterImgLoad(i, $event)"
               />

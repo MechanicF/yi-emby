@@ -278,6 +278,14 @@ impl PlayMachine {
                 if self.phase.is_terminal() || !pos.is_finite() || pos < 0.0 {
                     return Outcome::rejected();
                 }
+                // 进度推进即证明已加载（续播 seek 时 file-loaded 可迟到
+                // 16s、帧先出）：清 loading/buffering 防永久误报。
+                if pos > self.position_sec + 0.5 && !self.paused {
+                    if !self.loaded { important = true; }
+                    self.loaded = true;
+                    self.buffering = false;
+                    self.recompute();
+                }
                 self.position_sec = pos;
                 if self.loaded && !self.loaded_position_seen {
                     self.loaded_position_seen = true;
@@ -538,6 +546,17 @@ mod tests {
         let out = m.apply(1, Event::FirstFrame, 10);
         assert!(out.important);
         assert!(m.loaded && m.first_frame && !m.buffering);
+        assert_eq!(m.phase, Phase::Playing);
+    }
+
+    #[test]
+    fn advancing_position_without_file_loaded_clears_loading() {
+        // 真机：续播 seek file-loaded 迟到 16s，进度先推进
+        let mut m = started();
+        m.apply(1, Event::BufferingChanged(true), 5);
+        let out = m.apply(1, Event::Position(101.0), 10);
+        assert!(out.important);
+        assert!(m.loaded && !m.buffering);
         assert_eq!(m.phase, Phase::Playing);
     }
 

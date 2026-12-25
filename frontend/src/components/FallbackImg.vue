@@ -27,9 +27,16 @@ watch(candidates, (next, prev) => {
 const loaded = ref(false)
 const imgEl = ref(null)
 watch(() => stage.value, () => { loaded.value = false })
-onMounted(() => {
-  if (imgEl.value?.complete && imgEl.value.naturalWidth > 0) loaded.value = true
-})
+// 缓存图可能在监听挂上前已 complete，load 事件不再发：挂载与
+// src 变化后都核 complete，防 fade 透明层把已加载图藏住（详情封面）。
+function checkComplete() {
+  const el = imgEl.value
+  if (!el?.complete) return
+  if (el.naturalWidth > 0) loaded.value = true
+  else if (el.src) onError()
+}
+watch(src, () => { loaded.value = false; requestAnimationFrame(checkComplete) })
+onMounted(() => { checkComplete(); requestAnimationFrame(checkComplete) })
 function onLoad(event) {
   loaded.value = true
   emit('load', event)
