@@ -142,6 +142,8 @@ const nextItem = computed(() => queueItems.value[currentIndex.value + 1] || null
 // EMA 平滑 + UI 最多约 1 秒刷新一次，防数字跳动；无数据「↓ --」。
 const rateBps = ref(null)
 const bufferSec = ref(null)
+const cacheIdle = ref(false)
+const cacheEof = ref(false)
 let rateEma = null
 let pendingBufferSec = null
 let rateUiAt = 0
@@ -156,6 +158,8 @@ function updateRate(payload) {
     pendingBufferSec = payload.buffer_sec ?? null
     dirty = true
   }
+  if ('cache_idle' in payload) cacheIdle.value = !!payload.cache_idle
+  if ('cache_eof' in payload) cacheEof.value = !!payload.cache_eof
   if (!dirty) return
   const now = Date.now()
   if (now - rateUiAt >= 900 || rateBps.value == null || rateEma == null) {
@@ -169,12 +173,17 @@ function resetRate() {
   pendingBufferSec = null
   rateBps.value = null
   bufferSec.value = null
+  cacheIdle.value = false
+  cacheEof.value = false
   rateUiAt = 0
 }
 // 无速率数据时返回空串：不显示「↓ --」占位，徽标与加载文案都不渲染速率段
 const rateLabel = computed(() => {
   const v = rateBps.value
   if (v == null) return ''
+  // 缓冲已满/全片已缓存时下载速率本就为 0，如实标状态不装 0 B/s 故障
+  if (v < 1024 && cacheEof.value) return `已全片缓存 · 缓冲 ${Math.round(bufferSec.value || 0)}s`
+  if (v < 1024 && cacheIdle.value && (bufferSec.value || 0) >= 10) return `缓冲已满 ${Math.round(bufferSec.value)}s`
   const speed = '↓ ' + (v >= 1048576 ? `${(v / 1048576).toFixed(1)} MB/s`
     : v >= 1024 ? `${(v / 1024).toFixed(0)} KB/s`
       : `${Math.round(v)} B/s`)
@@ -1342,7 +1351,7 @@ onMounted(async () => {
     textureDiag.value = payload
     // 速率第二路：diag 直带主进程原始值，快照链万一断徽标仍有数
     if (payload.cacheSpeedBps != null || payload.bufferSec != null) {
-      updateRate({ cache_speed_bps: payload.cacheSpeedBps ?? 0, buffer_sec: payload.bufferSec ?? 0 })
+      updateRate({ cache_speed_bps: payload.cacheSpeedBps ?? 0, buffer_sec: payload.bufferSec ?? 0, cache_idle: payload.cacheIdle, cache_eof: payload.cacheEof })
     }
     textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
     // 已有纹理帧画到 canvas = 画面确已出现，清加载误报（事件链兜底）

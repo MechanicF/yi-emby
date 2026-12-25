@@ -57,11 +57,16 @@ function registerImgProtocol() {
     protocol.handle('yiemby-img', async (request) => {
       try {
         const u = new URL(request.url)
-        // 只允许转发到本机图片代理，防协议被当 SSRF 跳板
-        if (u.hostname !== '127.0.0.1' || !u.port || u.pathname !== '/img') {
+        // beta.9：端口在路径里 yiemby-img://img/<port>/img?u=...
+        // Chromium 规范化自定义协议 URL 时会丢掉端口（beta.8 封面
+        // 零请求根因，NC Electron45 复现：handler 收到无端口 URL）。
+        // 只允许转发到本机图片代理，防协议被当 SSRF 跳板。
+        const m = u.pathname.match(/^\/(\d{2,5})\/img$/)
+        if (!m) {
+          if (imgProtoFail < 5) log.info(`[imgproto] 拒绝非法图片 URL host=${u.hostname} path=${u.pathname}`)
           return new Response(null, { status: 400 })
         }
-        const target = `http://127.0.0.1:${u.port}/img${u.search}`
+        const target = `http://127.0.0.1:${m[1]}/img${u.search}`
         const resp = await net.fetch(target, { bypassCustomProtocolHandlers: true })
         if (resp.ok) {
           imgProtoOk++

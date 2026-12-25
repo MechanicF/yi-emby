@@ -439,7 +439,17 @@ class TexturePlayer {
     const num = (n) => this.propNum(n)
     // render API 下 hwdec-current/estimated-vf-fps 可能为空（真机徽标
     // hwdec?/-fps）：退到请求 hwdec 与 container/display fps，不装无数据。
-    const fps = num('estimated-vf-fps') ?? num('container-fps') ?? num('estimated-display-fps') ?? num('display-fps')
+    // 实测绘制帧率兜底：属性 fps 全空时用 diag.frames 差分，不显 -fps
+    const nowMs = Date.now()
+    let drawnFps = null
+    if (this._fpsSample && nowMs > this._fpsSample.at) {
+      drawnFps = (this.diag.frames - this._fpsSample.frames) * 1000 / (nowMs - this._fpsSample.at)
+      if (!(drawnFps > 0)) drawnFps = null
+    }
+    this._fpsSample = { frames: this.diag.frames, at: nowMs }
+    const fps = num('estimated-vf-fps') ?? num('container-fps') ?? drawnFps ?? num('estimated-display-fps') ?? num('display-fps')
+    const hwdecCur = p('hwdec-current')
+    const hwdecShow = hwdecCur && hwdecCur !== 'no' ? hwdecCur : (this.plan?.hwdec || hwdecCur || '')
     this.sendEvent('texture-diag', {
       engine: 'texture',
       generation: this.generation,
@@ -452,7 +462,7 @@ class TexturePlayer {
       skipped: this.diag.skipped,
       importErr: this.diag.importErr,
       sendErr: this.diag.sendErr,
-      hwdecCurrent: p('hwdec-current') || p('hwdec') || this.plan?.hwdec || '',
+      hwdecCurrent: hwdecShow,
       videoCodec: p('video-codec'),
       vfFps: fps == null ? '' : String(Math.round(fps * 10) / 10),
       displayFps: p('estimated-display-fps') || p('display-fps'),
@@ -468,6 +478,8 @@ class TexturePlayer {
       glsl: !!p('glsl-shaders'),
       cacheSpeedBps: this._lastRate?.cacheSpeed ?? num('cache-speed') ?? 0,
       bufferSec: this._lastRate?.bufferSec ?? num('demuxer-cache-duration') ?? 0,
+      cacheIdle: !!this._cacheIdle,
+      cacheEof: !!this._cacheEof,
       candidateIndex: this.candidateIndex,
       candidateCount: this.plan?.candidates?.length || 0,
     })
@@ -497,6 +509,7 @@ class TexturePlayer {
     this._lastRate = null
     this._cacheIdle = false
     this._cacheEof = false
+    this._fpsSample = null
     this._loggedAid = undefined
     this._loggedCodec = undefined
     this.diag = { frames: 0, sharedFrames: 0, softwareFrames: 0, skipped: 0, importErr: '', sendErr: '', init: null, backendInfo: null }
