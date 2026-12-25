@@ -2361,3 +2361,11 @@ html.motion-js .reveal {
 .hero-imgs img.bg.on { animation-duration: 9s; will-change: transform; }
 @keyframes hero-kenburns { from { transform: scale(1.055); } to { transform: scale(1.01); } }
 html.motion-js .reveal { transform: translateY(14px); transition-duration: .42s; }
+
+/* beta.7 图片深查：图加载出来就必须看得见，不再靠 loaded 类放行 opacity，
+   骨架层压到图片下层；load 事件竞态/缓存命中漏发时不再整排空白。 */
+.poster img { opacity: 1; position: relative; z-index: 1; }
+.poster .poster-ph.skel { z-index: 0; }
+.img-fade { opacity: 1; }
+.cast img { background: var(--surface-2); }
+.shared-fly { box-shadow: 0 10px 28px rgba(10,8,4,.28); }

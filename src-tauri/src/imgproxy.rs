@@ -8,7 +8,9 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::time::Instant;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -18,6 +20,21 @@ static PORT: AtomicU16 = AtomicU16::new(0);
 static CAP_MB: AtomicI64 = AtomicI64::new(512);
 static REFRESH_DAYS: AtomicI64 = AtomicI64::new(7);
 static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+// beta.7 负缓存：上游真 404（章节图/无 tag 人物图）10 分钟内直接回 404，
+// 不再每张重试两轮拖空白；缓存命中计数日志，证明请求真到了代理。
+static NEG: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+static HITS: AtomicU64 = AtomicU64::new(0);
+fn neg_fresh(url: &str) -> bool {
+    let mut g = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    match m.get(url) { Some(t) if t.elapsed() < Duration::from_secs(600) => true, _ => { m.remove(url); false } }
+}
+fn neg_mark(url: &str) {
+    let mut g = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 2000 { m.retain(|_, t| t.elapsed() < Duration::from_secs(600)); }
+    m.insert(url.to_string(), Instant::now());
+}
 
 pub fn normalize_limits(cap_mb: i64, refresh_days: i64) -> (i64, i64) {
     // 旧配置缺字段时 serde default 给 0（真机日志上限 0MB/0天）：
@@ -204,6 +221,10 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
+    if neg_fresh(&url) {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let file = cache_file(dir, &url);
     // 坏缓存自愈（0.6.4）：旧版本可能把网关 HTML/截断图/0 字节写进
     // 缓存且 mtime 很新——此前 fresh() 命中后 is_image 过滤成 None
@@ -226,6 +247,8 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
         std::fs::read(&file).ok().filter(|b| is_complete_image(b))
     } else { None };
     let data: Option<Vec<u8>> = if cached_fresh.is_some() {
+        let n = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 50 == 0 { crate::util::log(&format!("[imgproxy] 磁盘缓存命中累计 {n} 张")); }
         cached_fresh
     } else {
         match fetch(&url) {
@@ -258,8 +281,13 @@ fn handle(mut stream: std::net::TcpStream, dir: &PathBuf) {
             let _ = stream.write_all(&bytes);
         }
         None => {
-            crate::util::log(&format!("[imgproxy] 502 无可用图片 {}", crate::util::redact_url(&url)));
-            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+            if neg_fresh(&url) {
+                crate::util::log(&format!("[imgproxy] 404 上游无此图 {}", crate::util::redact_url(&url)));
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+            } else {
+                crate::util::log(&format!("[imgproxy] 502 无可用图片 {}", crate::util::redact_url(&url)));
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+            }
         }
     }
 }
@@ -439,6 +467,7 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
         match fetch_once(url) {
             Ok(bytes) => return Some(bytes),
             Err(e) => {
+                if e.starts_with("HTTP 404") { neg_mark(url); return None; }
                 crate::util::log(&format!(
                     "[imgproxy] 拉取失败(第{attempt}次) {e} 代理={} {}",
                     crate::util::current_proxy()

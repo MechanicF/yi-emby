@@ -58,10 +58,10 @@ function onLoad(event) {
 let retryTimer = null
 onBeforeUnmount(() => { clearTimeout(retryTimer); clearTimeout(nearTimer); nearIO?.disconnect() })
 function onError() {
-  // 图片代理冷缓存/并发瞬断：同候选退避重试 3 次再切下一档，
+  // 图片代理冷缓存/并发瞬断：同候选只重试 1 次再切下一档（beta.7 真 404 快速占位），
   // 一次失败就永久占位是章节/演职员整排空白的常见成因（beta.6）。
-  if (retry.value < 3) {
-    const wait = [800, 2000, 4000][retry.value]
+  if (retry.value < 1) {
+    const wait = 600
     retryTimer = setTimeout(() => { retry.value += 1 }, wait)
     return
   }

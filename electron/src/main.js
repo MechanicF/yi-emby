@@ -251,6 +251,9 @@ function createWindow() {
   for (const [key, action] of [['MediaPlayPause','toggle'],['MediaNextTrack','next'],['MediaPreviousTrack','prev']]) {
     try { globalShortcut.register(key, () => sendEvent('media-key', { action })) } catch {}
   }
+  win.webContents.on('console-message', (_e, _l, message) => {
+    if (typeof message === 'string' && message.startsWith('[imgdiag]')) log.info(message)
+  })
   win.webContents.on('before-input-event', (event, input) => {
     // mpv 子窗口抢焦点时 DOM 收不到 Esc，主进程转发返回意图
     if (input.type === 'keyDown' && input.key === 'Escape') sendEvent('player-escape', {})

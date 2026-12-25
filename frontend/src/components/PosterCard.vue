@@ -90,9 +90,9 @@ watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.i
 watch(img, (u) => { imgLoaded.value = imageCached(u) }, { immediate: true })
 let retryTimer = null
 function onImgError() {
-  if (imgRetry.value < 3) {
-    // 原地退避重试 3 次（坏缓存自愈/代理冷缓存并发瞬断，beta.6）
-    const wait = [800, 2000, 4000][imgRetry.value]
+  if (imgRetry.value < 1) {
+    // 只重试 1 次（beta.7：真 404 章节/头像重试 3 次要空白约 10 秒；代理内部已重试）
+    const wait = 600
     retryTimer = setTimeout(() => { imgRetry.value += 1 }, wait)
     return
   }

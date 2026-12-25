@@ -355,7 +355,7 @@ class TexturePlayer {
         bufferSec = Math.max(0, cacheTime - timePos)
       }
       if (tick % 4 === 0) {
-        const cs = this.propNode('demuxer-cache-state')
+        const cs = this.propNode('cache-state') // beta.7 Kimi 深研：total-bytes/speed/idle/eof-cached 在 cache-state，demuxer-cache-state 只有 seekable-ranges，差分恒 null
         const total = cs && typeof cs === 'object' ? parseMpvNumber(cs['total-bytes']) : null
         const now = Date.now()
         if (total != null && this._rateSample && total >= this._rateSample.total) {
@@ -365,6 +365,8 @@ class TexturePlayer {
         if (total != null) this._rateSample = { total, at: now }
         this._cacheIdle = !!(cs && cs.idle)
         this._cacheEof = !!(cs && cs['eof-cached'])
+        const csSpeed = cs && typeof cs === 'object' ? parseMpvNumber(cs.speed) : null
+        if (csSpeed != null && csSpeed > 0) this._derivedSpeed = csSpeed
       }
       if ((cacheSpeed == null || cacheSpeed <= 0) && this._derivedSpeed > 0 && !this._cacheIdle) {
         cacheSpeed = this._derivedSpeed

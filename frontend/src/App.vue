@@ -331,28 +331,38 @@ watch(() => effectiveRoute.value.name, async (name) => {
   const sy = t.height / rect.height
   // 图片已预加载完成，淡入后再飞；容器 overflow 裁剪，图不溢出
   requestAnimationFrame(() => img.classList.add('img-loaded'))
-  // 弧线轨迹：中途上抬 + 轻微放大，落位带一点过冲回稳
+  // beta.7：直线短飞（340ms），去掉上抬弧线与落位过冲，遮挡文字时间减半
   const anim = el.animate([
     { transform: 'translate(0,0) scale(1,1)', borderRadius: '12px', opacity: 1, offset: 0 },
     {
-      transform: `translate(${dx * 0.55}px, ${dy * 0.55 - 26}px) scale(${1 + (sx - 1) * 0.55}, ${1 + (sy - 1) * 0.55})`,
+      transform: `translate(${dx * 0.55}px, ${dy * 0.55}px) scale(${1 + (sx - 1) * 0.55}, ${1 + (sy - 1) * 0.55})`,
       borderRadius: '14px', opacity: 1, offset: 0.55,
     },
     {
-      transform: `translate(${dx}px, ${dy}px) scale(${sx * 1.012}, ${sy * 1.012})`,
+      transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
       borderRadius: '16px', opacity: 1, offset: 0.88,
     },
     {
       transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`,
       borderRadius: '16px', opacity: 1, offset: 1,
     },
-  ], { duration: 540, easing: 'cubic-bezier(.22,.9,.26,1)' })
+  ], { duration: 340, easing: 'cubic-bezier(.22,.9,.26,1)' })
   clearTimeout(flyTimer)
   anim.onfinish = () => {
     document.querySelectorAll('[data-shared-target]').forEach((n) => { n.style.visibility = '' })
     el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140 }).onfinish = finish
   }
-  flyTimer = setTimeout(finish, 1000) // 兜底清理
+  flyTimer = setTimeout(finish, 560) // 兜底清理（beta.7 飞入 340ms）
+})
+// beta.7 图片诊断：路由稳定 3 秒后数一遍页面图片真加载情况进主日志，
+// 下次空白不用猜是请求没发、代理没回还是渲染藏图。
+watch(() => effectiveRoute.value.name, (name) => {
+  setTimeout(() => {
+    const imgs = [...document.images]
+    const ok = imgs.filter((i) => i.complete && i.naturalWidth > 0).length
+    const broken = imgs.filter((i) => i.complete && i.naturalWidth === 0 && i.src).length
+    console.log(`[imgdiag] route=${name} total=${imgs.length} ok=${ok} broken=${broken} pending=${imgs.length - ok - broken}`)
+  }, 3000)
 })
 </script>
 
