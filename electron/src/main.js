@@ -19,7 +19,7 @@
 
 const path = require('node:path')
 const fs = require('node:fs')
-const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker, dialog, Notification, sharedTexture } = require('electron')
+const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker, dialog, Notification, sharedTexture, protocol, net } = require('electron')
 const log = require('electron-log/main')
 log.initialize()
 log.transports.file.level = 'info'
@@ -41,6 +41,49 @@ const isDev = !app.isPackaged
 // 时 invalidate 强制重绘双保险。必须在 app ready 前设置。
 try { app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion') } catch {}
 try { app.commandLine.appendSwitch('ignore-gpu-blocklist') } catch {} // 纹理引擎 GPU 路径（原型同款）
+// beta.8 封面链：图片改走 yiemby-img:// 自定义协议，主进程转发到
+// sidecar 本地图片代理。渲染层直连 http://127.0.0.1:<随机端口> 在
+// Electron45/Chromium156 下会被系统代理/LNA/混合内容任一环吞掉，
+// 真机表现为代理日志几乎无请求、封面整排空白（beta.7 日志实证）。
+try {
+  protocol.registerSchemesAsPrivileged([
+    { scheme: 'yiemby-img', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
+  ])
+} catch (e) { try { log.error('[imgproto] registerSchemesAsPrivileged failed:', e.message) } catch {} }
+let imgProtoOk = 0
+let imgProtoFail = 0
+function registerImgProtocol() {
+  try {
+    protocol.handle('yiemby-img', async (request) => {
+      try {
+        const u = new URL(request.url)
+        // 只允许转发到本机图片代理，防协议被当 SSRF 跳板
+        if (u.hostname !== '127.0.0.1' || !u.port || u.pathname !== '/img') {
+          return new Response(null, { status: 400 })
+        }
+        const target = `http://127.0.0.1:${u.port}/img${u.search}`
+        const resp = await net.fetch(target, { bypassCustomProtocolHandlers: true })
+        if (resp.ok) {
+          imgProtoOk++
+          if (imgProtoOk % 50 === 0) log.info(`[imgproto] 转发成功累计 ${imgProtoOk} 张，失败 ${imgProtoFail}`)
+        } else {
+          imgProtoFail++
+          if (imgProtoFail <= 5 || imgProtoFail % 50 === 0) log.info(`[imgproto] 上游 ${resp.status} 累计失败 ${imgProtoFail}`)
+        }
+        const headers = new Headers()
+        const ct = resp.headers.get('content-type')
+        if (ct) headers.set('content-type', ct)
+        headers.set('cache-control', 'private, max-age=3600')
+        return new Response(resp.body, { status: resp.status, headers })
+      } catch (e) {
+        imgProtoFail++
+        if (imgProtoFail <= 5 || imgProtoFail % 50 === 0) log.error('[imgproto] 转发失败:', e && e.message)
+        return new Response(null, { status: 502 })
+      }
+    })
+    log.info('[imgproto] yiemby-img:// 已注册')
+  } catch (e) { log.error('[imgproto] protocol.handle failed:', e && e.message) }
+}
 
 // ---------------------------------------------------------------- paths
 
@@ -844,7 +887,7 @@ if (!app.requestSingleInstanceLock()) {
     // danmu API, update checks). Explicit even though it is Chromium's
     // default, so a future partition/session change can't silently lose it.
     try {
-      await session.defaultSession.setProxy({ mode: 'system' })
+      await session.defaultSession.setProxy({ mode: 'system', proxyBypassRules: '<local>;127.0.0.1;localhost' }) // 本地图片代理/回环绝不走系统代理（beta.8 封面空白根因之一）
     } catch (err) {
       log.error('[main] setProxy(system) failed:', err.message)
     }
@@ -854,6 +897,7 @@ if (!app.requestSingleInstanceLock()) {
       callback(permission === 'notifications')
     })
 
+    registerImgProtocol()
     registerIpc()
     const win = createWindow()
     // 增量 helper 结果标记（0.6.20）：替换失败回滚不再静默，

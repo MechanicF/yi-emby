@@ -361,7 +361,8 @@ watch(() => effectiveRoute.value.name, (name) => {
     const imgs = [...document.images]
     const ok = imgs.filter((i) => i.complete && i.naturalWidth > 0).length
     const broken = imgs.filter((i) => i.complete && i.naturalWidth === 0 && i.src).length
-    console.log(`[imgdiag] route=${name} total=${imgs.length} ok=${ok} broken=${broken} pending=${imgs.length - ok - broken}`)
+    const sample = imgs.filter((i) => i.complete && i.naturalWidth === 0 && i.src).slice(0, 3).map((i) => { try { const u = new URL(i.src); return `${u.protocol}//${u.host}` } catch { return 'bad-url' } }).join(',')
+    console.log(`[imgdiag] route=${name} total=${imgs.length} ok=${ok} broken=${broken} pending=${imgs.length - ok - broken} brokenSrc=${sample || '-'}`)
   }, 3000)
 })
 </script>

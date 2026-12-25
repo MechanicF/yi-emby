@@ -1272,7 +1272,7 @@ onMounted(async () => {
     }
     lastSnapAt = Date.now()
     if (payload.phase) phase.value = payload.phase
-    updateRate(payload)
+    if (engine.value !== 'texture') updateRate(payload) // 纹理模式速率以 diag 为准：快照 cache_speed 恒 0 时会把 EMA 拉没（beta.7 第二集网速消失）
     if (danmuOn.value && payload.position_sec != null && scrubbing.value == null) {
       // 弹幕时钟校准：大跳变（外部 seek/切集）重排，小漂移平滑靠拢
       const drift = payload.position_sec - danmuClock
@@ -1338,7 +1338,7 @@ onMounted(async () => {
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
   unlisteners.push(await api.on('texture-diag', ({ payload }) => {
     if (disposed || !payload) return
-    if (payload.generation != null && payload.generation <= diagGenFloor) return // 旧集迟到 diag
+    if (payload.generation != null && textureDiag.value && payload.generation < textureDiag.value.generation) return // 旧集迟到 diag（无当前 diag 时一律接受，防代次重置误杀）
     textureDiag.value = payload
     // 速率第二路：diag 直带主进程原始值，快照链万一断徽标仍有数
     if (payload.cacheSpeedBps != null || payload.bufferSec != null) {

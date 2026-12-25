@@ -66,7 +66,7 @@ pub fn rewrite(url: &str) -> String {
     if port == 0 || !(url.starts_with("http://") || url.starts_with("https://")) {
         return url.to_string();
     }
-    format!("http://127.0.0.1:{port}/img?u={}", crate::util::base64url(url.as_bytes()))
+    format!("yiemby-img://127.0.0.1:{port}/img?u={}", crate::util::base64url(url.as_bytes())) // beta.8：主进程协议转发，渲染层不再直连回环 HTTP
 }
 
 pub fn start(dir: PathBuf, cap_mb: i64, refresh_days: i64) {
