@@ -23,6 +23,13 @@ Get-Item .\libmpv-2.dll | Select-Object Name, Length
 # 2) deps + native rebuild for Electron 45.8.2
 npm install --no-audit --no-fund
 if ($LASTEXITCODE -ne 0) { throw "npm install failed: $LASTEXITCODE" }
+if (-not (Test-Path 'node_modules\electron\dist\electron.exe')) {
+  Write-Host 'electron dist missing, running install.js explicitly...'
+  node node_modules/electron/install.js
+  if ($LASTEXITCODE -ne 0) { throw "electron install.js failed: $LASTEXITCODE" }
+}
+if (-not (Test-Path 'node_modules\electron\dist\electron.exe')) { throw 'electron dist still missing after install.js' }
+Get-Item node_modules\electron\dist\electron.exe | Select-Object Name, Length
 npx @electron/rebuild -f -w electron-libmpv --version 45.8.2
 if ($LASTEXITCODE -ne 0) { throw "electron-rebuild failed: $LASTEXITCODE" }
 Get-ChildItem node_modules\electron-libmpv\build\Release
