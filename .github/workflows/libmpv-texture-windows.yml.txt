@@ -20,8 +20,11 @@ jobs:
       - name: Build texture test package
         shell: pwsh
         run: ./electron/scripts/ci-build-windows.ps1
+      - id: ver
+        shell: pwsh
+        run: '"v=$((Get-Content electron/package.json -Raw | ConvertFrom-Json).version)" >> $env:GITHUB_OUTPUT'
       - uses: actions/upload-artifact@v7
         with:
-          name: YiEmby-0.7.0-beta.4-win-x64
+          name: YiEmby-${{ steps.ver.outputs.v }}-win-x64
           path: electron/dist-electron/*.exe
           retention-days: 14
