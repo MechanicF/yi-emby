@@ -1,0 +1,37 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>壹Emby libmpv 原型</title>
+<style>
+html,body{margin:0;height:100%;background:#eef1f5;font-family:"Microsoft YaHei",sans-serif;overflow:hidden}
+#wrap{position:relative;width:100%;height:calc(100vh - 240px);background:#000}
+#video{width:100%;height:100%;display:block;object-fit:contain}
+#danmu{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.dm{position:absolute;white-space:nowrap;color:#fff;font-size:26px;font-weight:700;text-shadow:0 1px 3px #000;animation:fly 7s linear infinite}
+@keyframes fly{from{left:100%}to{left:-40%}}
+#controls{position:absolute;left:16px;right:16px;bottom:14px;min-height:46px;background:rgba(20,24,32,.85);border-radius:12px;color:#fff;display:flex;align-items:center;gap:8px;padding:6px 12px;font-size:14px;flex-wrap:wrap}
+button{background:#2456e6;color:#fff;border:0;border-radius:8px;padding:7px 12px;font-size:14px;cursor:pointer}
+button.ghost{background:rgba(255,255,255,.14)}
+button:hover{filter:brightness(1.15)}
+#diag{height:240px;box-sizing:border-box;padding:10px 16px;background:#fff;color:#223;font:13px/1.55 Consolas,"Microsoft YaHei",monospace;white-space:pre-wrap;overflow:auto}
+#hint{color:#667}
+</style></head><body>
+<div id="wrap"><canvas id="video" width="1280" height="720"></canvas>
+<div id="danmu">
+<div class="dm" style="top:8%;animation-delay:0s">DOM弹幕叠在视频上啦</div>
+<div class="dm" style="top:18%;animation-delay:-2s;color:#ffe27a">纹理进DOM 不再被子窗盖住</div>
+<div class="dm" style="top:28%;animation-delay:-4s;color:#9fe8ff">控制条菜单随便叠</div>
+</div>
+<div id="controls">
+<button id="open">打开文件</button>
+<button id="pause" class="ghost">暂停/播放</button>
+<button id="back" class="ghost">-10s</button>
+<button id="fwd" class="ghost">+10s</button>
+<button id="hdr" class="ghost">HDR 开/关</button>
+<button id="a4k" class="ghost">Anime4K 开/关</button>
+<button id="sub" class="ghost">字幕轨</button>
+<button id="audio" class="ghost">音轨</button>
+<button id="fs" class="ghost">全屏</button>
+<button id="savelog" class="ghost">存日志</button>
+<span id="hint">也可把视频文件拖进窗口</span>
+</div>
+</div>
+<div id="diag">init…</div>
+<script src="renderer.js"></script></body></html>
