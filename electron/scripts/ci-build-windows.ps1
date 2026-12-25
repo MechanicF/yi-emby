@@ -7,8 +7,9 @@ Set-Location $Root
 
 # 1) 前端
 Set-Location (Join-Path $Root 'frontend')
-npm ci --no-audit --no-fund
-if ($LASTEXITCODE -ne 0) { throw "frontend npm ci failed: $LASTEXITCODE" }
+# lockfile 缺跨平台 optional 依赖（esbuild/rollup），npm ci 严格校验会挂，用 install
+npm install --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw "frontend npm install failed: $LASTEXITCODE" }
 npm run build
 if ($LASTEXITCODE -ne 0) { throw "frontend build failed: $LASTEXITCODE" }
 
