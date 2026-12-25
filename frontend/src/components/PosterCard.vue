@@ -52,21 +52,33 @@ const showImg = computed(() => !!img.value && !imgFailed.value)
 // 才挂 src，首页不再 56 张同时抢并发；eager 卡直接加载。
 const nearView = ref(false)
 let io = null
+let nearTimer = null
 function armObserver() {
   io?.disconnect(); io = null
+  clearTimeout(nearTimer)
   if (props.eager || !('IntersectionObserver' in window)) { nearView.value = true; return }
+  // IO 在横滚/虚拟容器里偶发不触发会整排封面空白（beta.4 继续观看）：
+  // 700ms 兜底强制挂图，懒加载只是优化不能成为不显示的理由。
+  nearTimer = setTimeout(() => { nearView.value = true }, 700)
   io = new IntersectionObserver((es) => {
     if (es.some((e) => e.isIntersecting)) { nearView.value = true; io?.disconnect(); io = null }
   }, { rootMargin: '800px' })
   if (rootEl.value) io.observe(rootEl.value)
   else nearView.value = true
 }
-onMounted(armObserver)
+onMounted(() => {
+  armObserver()
+  // 缓存图 load 可能早于监听：挂载后复核 complete，防骨架/透明层藏图
+  setTimeout(() => {
+    const el = rootEl.value?.querySelector('img')
+    if (el?.complete && el.naturalWidth > 0) { imgLoaded.value = true; rememberImage(img.value) }
+  }, 350)
+})
 // DS P2：nearView 是单向闩锁——切服/换 item 复用同一卡时必须重置并
 // 重新观察，否则新服整排图绕过懒加载同时抢并发；eager 后变 true
 // （首行数据补齐）也要立即加载。
 watch(() => props.eager, (v) => { if (v) { nearView.value = true; io?.disconnect(); io = null } })
-onBeforeUnmount(() => { io?.disconnect(); clearTimeout(retryTimer) })
+onBeforeUnmount(() => { io?.disconnect(); clearTimeout(retryTimer); clearTimeout(nearTimer) })
 // 切服后同 id 不同服/同卡换图都必须重置（0.6.3）：只看 id 时
 // imgFailed/imgStage 残留会让新服图片整卡空白。
 watch(() => [props.item.server_id, props.item.id, props.item.poster_url, props.item.cover_url, props.item.backdrop_url],

@@ -319,7 +319,7 @@ function prefetchHomeImages() {
   // 可见数实测宽卡约5/海报约9-10，多出的 high 只会排队抢 hero。
   const heroFirst = heroItems.value[0]
   if (heroFirst) urls.push(heroFirst.backdrop_url || heroFirst.poster_url)
-  for (const it of (home.value.resume || []).slice(0, 6)) urls.push(it.backdrop_url || it.cover_url || it.poster_url)
+  for (const it of (home.value.resume || []).slice(0, 6)) urls.push(it.cover_url || it.backdrop_url || it.poster_url)
   for (const it of (home.value.latest || []).slice(0, 10)) urls.push(it.poster_url)
   for (const u of urls.filter(Boolean)) {
     if (prefetched.has(u)) continue

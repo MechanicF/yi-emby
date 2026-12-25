@@ -1,6 +1,6 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.7.0-beta.4",
+  "version": "0.7.0-beta.5",
   "private": true,
   "description": "壹Emby Electron 测试版（electron-libmpv 纹理引擎 + wid 回退）",
   "main": "src/main.js",

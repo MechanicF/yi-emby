@@ -129,6 +129,12 @@ const subtitle = computed(() => {
 })
 const shownPosition = computed(() => scrubbing.value ?? position.value)
 const fillPct = computed(() => duration.value ? Math.min(100, (shownPosition.value / duration.value) * 100) : 0)
+// 预加载/缓冲段：buffer_sec 是当前位置前方已缓存秒数，此前只进速率徽标、
+// 进度条没画缓冲段，用户看不到预加载到哪（beta.4 真机）。
+const bufferedPct = computed(() => {
+  if (!duration.value || bufferSec.value == null) return fillPct.value
+  return Math.min(100, Math.max(fillPct.value, ((position.value + Math.max(0, bufferSec.value)) / duration.value) * 100))
+})
 const nextItem = computed(() => queueItems.value[currentIndex.value + 1] || null)
 // 右上角实时速率徽标：player-state 的 cache_speed_bps / buffer_sec。
 // EMA 平滑 + UI 最多约 1 秒刷新一次，防数字跳动；无数据「↓ --」。
@@ -583,9 +589,10 @@ function toggleA4kOpt(kind, value) {
   }
   pokeUi()
 }
-function toggleMenu(name) { openMenu.value = openMenu.value === name ? null : name; if (openMenu.value) queueOpen.value = false; pokeUi() }
+function toggleMenu(name) { hideOverlayMenu(); openMenu.value = openMenu.value === name ? null : name; if (openMenu.value) queueOpen.value = false; pokeUi() }
 
 async function screenshot() {
+  openMenu.value = null; hideOverlayMenu()
   if (screenshotBusy.value) return
   screenshotBusy.value = true
   try {
@@ -601,6 +608,7 @@ async function screenshot() {
 }
 
 function toggleQueue() {
+  openMenu.value = null; hideOverlayMenu()
   queueOpen.value = !queueOpen.value
   // 队列收起/展开改变 video rect：RO 跟随动画上报，burst 补最终尺寸
   reportRectBurst()
@@ -613,12 +621,16 @@ function scrollQueueToCurrent() {
 }
 
 async function toggleFullscreen() {
+  openMenu.value = null; hideOverlayMenu()
+  // Electron 走主进程窗口全屏（document.requestFullscreen 在无边框窗
+  // + 纹理 canvas 下真机无效，beta.4）；mock/浏览器退回 DOM 全屏。
   try {
-    if (document.fullscreenElement) await document.exitFullscreen()
+    if (typeof window.yiemby?.window?.toggleFullscreen === 'function') {
+      await window.yiemby.window.toggleFullscreen()
+    } else if (document.fullscreenElement) await document.exitFullscreen()
     else await rootEl.value?.requestFullscreen()
-    await cmd('fullscreen', !!document.fullscreenElement)
-  } catch {
-    await cmd('fullscreen', true) // let Rust/mpv handle it
+  } catch (e) {
+    toast(`切换全屏失败：${e.message || e}`, 'error')
   }
   reportRectBurst()
   pokeUi()
@@ -1099,7 +1111,12 @@ const menuEl = ref(null)
 const bottomEl = ref(null)
 // Electron 下菜单走独立置顶浮层窗口（覆盖 mpv，rect 零变化）；
 // 浏览器 mock 无原生子窗口，保留 DOM popover。
-const useOverlayMenu = typeof window !== 'undefined' && !!window.yiemby?.menu
+// 兼容(wid)视频是原生子窗，DOM 菜单会被盖，必须走独立浮层窗；
+// 纹理视频是 DOM canvas，菜单直接 DOM 叠加。beta.4 真机除音量外
+// 控件全无效：浮层窗在纹理模式透明常驻右下、菜单不显形还吞点击。
+const hasOverlayMenu = typeof window !== 'undefined' && !!window.yiemby?.menu
+const useOverlayMenu = computed(() => hasOverlayMenu && engine.value === 'wid')
+function hideOverlayMenu() { if (hasOverlayMenu) window.yiemby.menu.hide().catch(() => {}) }
 function menuModel(name) {
   const sub = (tr, kind) => [tr.codec, tr.channels ? tr.channels + ' 声道' : '', tr.is_external ? '外挂' : ''].filter(Boolean).join(' · ')
   if (name === 'speed') return { title: '播放速度', width: 420, layout: 'chips', items: [
@@ -1184,7 +1201,7 @@ function menuModel(name) {
   return { title: 'ANIME4K 超分', width: 520, layout: 'a4k', items }
 }
 async function showOverlayMenu() {
-  if (!useOverlayMenu || !openMenu.value) return
+  if (!useOverlayMenu.value || !openMenu.value) { hideOverlayMenu(); return }
   const bottomH = bottomEl.value?.offsetHeight || 120
   await window.yiemby.menu.show({
     ...menuModel(openMenu.value),
@@ -1192,8 +1209,8 @@ async function showOverlayMenu() {
   }).catch(() => {})
 }
 watch(openMenu, async (m) => {
-  if (!useOverlayMenu) return
-  if (!m) { window.yiemby.menu.hide().catch(() => {}); return }
+  if (!useOverlayMenu.value) { hideOverlayMenu(); return }
+  if (!m) { hideOverlayMenu(); return }
   await nextTick()
   showOverlayMenu()
 })
@@ -1368,7 +1385,7 @@ onBeforeUnmount(() => {
   disposed = true
   clearInterval(textureDrawnTimer)
   clearTimeout(pendingPauseTimer); clearTimeout(pauseWatchdogTimer); pendingPause.value = null
-  if (useOverlayMenu) window.yiemby.menu.hide().catch(() => {})
+  hideOverlayMenu()
   api.setCaptionColor('light')
   document.removeEventListener('pointerdown', onDocPointerDown)
   document.removeEventListener('pointermove', onPointerMove)
@@ -1402,7 +1419,7 @@ onBeforeUnmount(() => {
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
-      <span v-else class="p-capsule static" :title="textureDiagTitle">{{ engineLabel }}<template v-if="engine === 'texture' && textureDiag"> · {{ textureDiag.hwdecCurrent || 'hwdec?' }} · {{ textureDiag.vfFps || '-' }}fps · 丢帧{{ textureDiag.frameDrop || 0 }}</template></span>
+      <span v-else class="p-capsule static engine-badge" :title="textureDiagTitle">{{ engineLabel }}<template v-if="engine === 'texture' && textureDiag"> · {{ textureDiag.hwdecCurrent || 'hwdec?' }} · {{ textureDiag.vfFps || '-' }}fps · 丢帧{{ textureDiag.frameDrop || 0 }}</template></span>
       <!-- 加载/缓冲时速率只在中央加载层显示，顶栏徽标隐藏避免重复；无数据不渲染 -->
       <span v-if="rateLabel && !buffering && !error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel }}</span>
       <WindowControls class="on-dark" />
@@ -1539,6 +1556,7 @@ onBeforeUnmount(() => {
               }"
               title="片头"
             />
+            <div class="seek-buffered" :style="{ width: bufferedPct + '%' }" title="已预加载" />
             <div class="seek-fill" :style="{ width: fillPct + '%' }" />
             <span
               v-for="(ch, i) in chapters" :key="i" class="seek-chapter"
@@ -1686,10 +1704,15 @@ onBeforeUnmount(() => {
    所以预览缩小后与菜单一起做底栏内部覆盖层，代价是展开时短暂
    遮住控件行——hover 预览/开菜单时本来就不点控件，可接受；
    换来的是零常驻高度预留（固定预留 118px 会永久吃掉视频高度）。 */
-.p-bottom { position: relative; flex: 0 0 auto; }
-.seek-row { height: 36px; }
+.p-bottom { position: relative; flex: 0 0 auto; padding: 2px 22px 8px; }
+/* 进度条贴近控件行：此前 seek36+controls52+padding 约 112px，时间/
+   进度条离按钮太远（beta.4 真机）。收紧 seek28 + controls46。 */
+.seek-row { height: 28px; min-height: 28px; }
+.seek-bar { height: 22px; }
+.engine-badge { max-width: none; overflow: visible; text-overflow: clip; flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.seek-buffered { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: rgba(255,255,255,.42); }
 .p-controls {
-  height: 52px; flex-wrap: nowrap;
+  height: 46px; min-height: 46px; flex-wrap: nowrap;
   overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
 }
 .p-controls::-webkit-scrollbar { display: none; }

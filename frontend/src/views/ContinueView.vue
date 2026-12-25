@@ -114,7 +114,7 @@ onMounted(() => { resetAccent(); load() })
       <div v-else v-list-animate class="grid">
         <div v-for="(it, i) in items" :key="`${it.server_id || ''}-${it.id}`" class="continue-cell">
           <PosterCard
-            :item="it" :index="Math.min(i, 18)" cover
+            :item="it" :index="Math.min(i, 18)" cover :eager="i < 12"
             @open="open(it)"
           />
           <p v-if="resumeCalibrationNote(calibration[calibrationKey(it.server_id, it.id)])" class="continue-calib">

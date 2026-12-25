@@ -784,6 +784,12 @@ function registerIpc() {
     else w.maximize()
     return w.isMaximized()
   })
+  ipcMain.handle('yiemby:window:toggle-fullscreen', () => {
+    const w = win(); if (!w) return false
+    hideMenu()
+    w.setFullScreen(!w.isFullScreen())
+    return w.isFullScreen()
+  })
   ipcMain.handle('yiemby:window:close', () => win()?.close())
   ipcMain.handle('yiemby:window:is-maximized', () => !!win()?.isMaximized())
   ipcMain.handle('yiemby:window:get-state', () => (win() ? windowStatePayload(win()) : null))

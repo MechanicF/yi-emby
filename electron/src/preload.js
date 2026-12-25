@@ -133,6 +133,7 @@ function on(event, cb) {
 const windowControls = {
   minimize: () => invokeClean('yiemby:window:minimize'),
   toggleMaximize: () => invokeClean('yiemby:window:toggle-maximize'),
+  toggleFullscreen: () => invokeClean('yiemby:window:toggle-fullscreen'),
   close: () => invokeClean('yiemby:window:close'),
   isMaximized: () => invokeClean('yiemby:window:is-maximized'),
   /** -> { maximized, fullscreen, focused, bounds, scaleFactor } */
