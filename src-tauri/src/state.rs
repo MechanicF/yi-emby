@@ -240,6 +240,9 @@ pub struct PlayerShared {
     /// 纹理模式待主进程执行的 mpv 动作队列（命令数组 JSON）：
     /// player_cmd/texture_event 返回时 drain 给主进程，渲染层看不到。
     pub pending_texture_actions: Vec<serde_json::Value>,
+    /// 控制直达对账序号（0.7.4-beta.1）：主进程单调递增，sidecar
+    /// 按 seq 去重防重放；seek 合并造成的序号空缺允许（只判 <=）。
+    pub last_direct_seq: u64,
     pub texture_req: Option<TextureReqSnapshot>,
     pub last_texture_emit: Option<std::time::Instant>,
 }
@@ -308,6 +311,7 @@ impl Default for PlayerShared {
             rect_accepting: true,
             engine: "wid".to_string(),
             pending_texture_actions: Vec::new(),
+            last_direct_seq: 0,
             texture_req: None,
             last_texture_emit: None,
         }

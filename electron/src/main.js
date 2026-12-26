@@ -157,6 +157,71 @@ let textureReceiverReady = null // preload 上报可能早于执行器创建，�
 let lastVideoRect = null
 const isTestBuild = app.getVersion().includes('-') || process.env.YIEMBY_DISABLE_UPDATE === '1'
 
+// 控制直达（0.7.4-beta.1）：纹理模式 pause/seek/volume/speed 主进程
+// 先执行 libmpv，再异步通知 sidecar 对账（状态机/上报仍以 sidecar
+// 为事实源）。对账带单调 seq 可重放（sidecar 按 seq 去重）；seek
+// 待对账只留最新；切集/停播过渡期 directSuspended 期间走原路径，
+// 防旧代命令串到新集。直达失败回退原路径并中文提示，禁静默。
+const DIRECT_CMDS = new Set(['pause', 'resume', 'seek_to', 'seek_by', 'volume', 'speed'])
+let directSeq = 0
+let directSuspendCount = 0 // 计数器防并发 play/stop 过早解除挂起（DS P1）
+const directSuspended = () => directSuspendCount > 0
+const reconcileQueue = []
+let reconcileRunning = false
+function queueDirectReconcile(item) {
+  if (item.cmd === 'seek_to') {
+    for (let i = reconcileQueue.length - 1; i >= 0; i--) {
+      const q = reconcileQueue[i]
+      if (q.cmd === 'seek_to' && q.generation === item.generation) {
+        log.info(`[direct] seek 对账合并 seq=${q.seq} 被 seq=${item.seq} 取代（只留最新）`)
+        reconcileQueue.splice(i, 1)
+      }
+    }
+  }
+  reconcileQueue.push(item)
+  pumpDirectReconcile()
+}
+async function pumpDirectReconcile() {
+  if (reconcileRunning) return
+  reconcileRunning = true
+  try {
+    while (reconcileQueue.length) {
+      const item = reconcileQueue.shift()
+      let lastErr = null
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const result = await sidecar.invoke('player_cmd', {
+            cmd: item.cmd, value: item.value,
+            direct: { seq: item.seq, generation: item.generation, applied: true },
+          })
+          if (result?.__texture_actions) await texturePlayer?.executeActions(result.__texture_actions)
+          log.info(`[direct] 对账完成 seq=${item.seq} cmd=${item.cmd} gen=${item.generation}${attempt ? ` attempt=${attempt + 1}` : ''}`)
+          lastErr = null
+          break
+        } catch (e) {
+          lastErr = e
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 300 * (attempt + 1)))
+        }
+      }
+      if (lastErr) {
+        const msg = String((lastErr && lastErr.message) || lastErr)
+        log.error(`[direct] 对账失败 seq=${item.seq} cmd=${item.cmd} gen=${item.generation}: ${msg}`)
+        if (!item.requeued) {
+          // 延迟同 seq 重放一次：若其实已对账成功只是响应丢失，
+          // sidecar 按 seq 去重，不会双记意图（DS P2 自愈）
+          item.requeued = true
+          setTimeout(() => queueDirectReconcile(item), 2000).unref?.()
+          log.info(`[direct] 对账将延迟重放 seq=${item.seq} cmd=${item.cmd}`)
+        } else {
+          sendEvent('texture-notice', { message: '控制已生效，但播放状态同步失败，进度上报可能延迟；仍异常请重新进入播放' })
+        }
+      }
+    }
+  } finally {
+    reconcileRunning = false
+  }
+}
+
 function sendEvent(event, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('yiemby:event', { event, payload })
@@ -770,6 +835,10 @@ function registerIpc() {
       return sidecar.invoke(cmd, args)
     }
     if (cmd === 'play') {
+      // 切集过渡期挂起直达：sidecar 已建新代会话而纹理执行器还是
+      // 旧代时，直达命令会串集；过渡期命令走原 sidecar 路径排队。
+      directSuspendCount++
+      try {
       const result = await sidecar.invoke(cmd, args ?? {})
       const plan = result?.__texture_plan
       if (plan) {
@@ -806,8 +875,24 @@ function registerIpc() {
         texturePlayer.stop() // wid 播放前停掉旧纹理会话
       }
       return result
+      } finally { directSuspendCount = Math.max(0, directSuspendCount - 1) }
     }
     if (cmd === 'player_cmd') {
+      // 控制直达：纹理模式先执行、异步对账；失败回退原路径+中文提示
+      if (texturePlayer?.active && !directSuspended() && DIRECT_CMDS.has(args?.cmd)) {
+        const generation = texturePlayer.generation
+        const seq = ++directSeq
+        try {
+          const effective = texturePlayer.directControl(args.cmd, args.value, generation)
+          log.info(`[direct] 已执行 seq=${seq} cmd=${args.cmd} gen=${generation}`)
+          queueDirectReconcile({ seq, generation, cmd: effective.cmd, value: effective.value })
+          return null
+        } catch (e) {
+          const reason = String((e && e.message) || e)
+          log.error(`[direct] 直达失败 seq=${seq} cmd=${args.cmd} gen=${generation}，回退原控制路径: ${reason}`)
+          sendEvent('texture-notice', { message: `控制直达失败（${reason}），已改走原控制路径` })
+        }
+      }
       const result = await sidecar.invoke(cmd, args ?? {})
       if (result?.__texture_actions) {
         await texturePlayer?.executeActions(result.__texture_actions)
@@ -836,8 +921,9 @@ function registerIpc() {
       return result
     }
     if (cmd === 'stop_player') {
+      directSuspendCount++
       try { return await sidecar.invoke(cmd, args ?? {}) }
-      finally { try { texturePlayer?.stop() } catch {} }
+      finally { directSuspendCount = Math.max(0, directSuspendCount - 1); try { texturePlayer?.stop() } catch {} }
     }
     return sidecar.invoke(cmd, args ?? {})
   })

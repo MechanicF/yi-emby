@@ -33,5 +33,5 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173"
   },
   "type": "module",
-  "version": "0.7.3"
+  "version": "0.7.4-beta.1"
 }

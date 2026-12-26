@@ -3,7 +3,7 @@ name: libmpv-texture-windows
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, direct-control]
 permissions:
   contents: read
 jobs:

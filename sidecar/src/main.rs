@@ -116,7 +116,7 @@ fn dispatch(st: &AppState, cmd: &str, args: &Value) -> Result<Value, String> {
         "remove_resume" => ok!(block_on(commands::remove_resume(state, s(args, "itemId", "item_id"), so(args, "serverId", "server_id")))?),
         "get_favorites" => ok!(block_on(commands::get_favorites(state))?),
         "play" => ok!(block_on(commands::play(app, win, state, s(args, "itemId", "item_id"), so(args, "mediaSourceId", "media_source_id"), i(args, "startTicks", "start_ticks"), { let a = s(args, "anime4k", "anime4k"); if a.is_empty() { "auto".into() } else { a } }, so(args, "voOverride", "vo_override"), so(args, "hwdecOverride", "hwdec_override")))?),
-        "player_cmd" => ok!(block_on(commands::player_cmd(win, state, s(args, "cmd", "cmd"), args.get("value").cloned().unwrap_or(Value::Null)))?),
+        "player_cmd" => ok!(block_on(commands::player_cmd(win, state, s(args, "cmd", "cmd"), args.get("value").cloned().unwrap_or(Value::Null), args.get("direct").cloned()))?),
         "texture_event" => ok!(block_on(commands::texture_event(app, state, args.clone()))?),
         "texture_fallback" => ok!(block_on(commands::texture_fallback(app, win, state, i(args, "generation", "generation"), s(args, "reason", "reason")))?),
         "player_screenshot" => ok!(block_on(commands::player_screenshot(state))?),

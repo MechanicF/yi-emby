@@ -110,15 +110,69 @@ class TexturePlayer {
     try { return this.player.getRawProperty(name, 'node') } catch { return null }
   }
   setProp(name, value) {
-    if (!this.player) return
-    try { this.player.property(name, String(value)) } catch (e) {
+    if (!this.player) return false
+    try { this.player.property(name, String(value)); return true } catch (e) {
       this.log(`[texture] property ${name} 设置失败: ${redact(e && e.message)}`)
+      return false
     }
   }
   command(...args) {
-    if (!this.player) return
-    try { this.player.command(...args.map(String)) } catch (e) {
+    if (!this.player) return false
+    try { this.player.command(...args.map(String)); return true } catch (e) {
       this.log(`[texture] command ${args[0]} 失败: ${redact(e && e.message)}`)
+      return false
+    }
+  }
+
+  // 控制直达（0.7.4-beta.1）：pause/seek/volume/speed 在主进程先执行，
+  // sidecar 异步对账记意图/上报。generation 守卫防切集串集；失败抛
+  // 中文错误，调用方回退原 sidecar 路径并提示，禁静默。
+  // 返回对账用的有效命令（seek_by 换算成绝对 seek_to，与已执行一致）。
+  directControl(cmd, value, generation) {
+    if (!this.active) throw new Error('纹理播放器未运行')
+    if (generation !== this.generation) {
+      throw new Error(`控制命令已过期（集数已切换 gen=${generation}->${this.generation}）`)
+    }
+    const num = Number(value)
+    switch (cmd) {
+      case 'pause':
+      case 'resume': {
+        const target = cmd === 'pause'
+        if (!this.setProp('pause', target ? 'yes' : 'no')) throw new Error('暂停控制执行失败')
+        // 立即更新本地属性缓存，轮询/property-change 对账不回滚
+        this.lastProps.pause = target
+        return { cmd, value: null }
+      }
+      case 'seek_to': {
+        if (!Number.isFinite(num)) throw new Error('seek 需要秒数')
+        const target = Math.max(0, num)
+        if (!this.command('seek', String(target), 'absolute')) throw new Error('seek 执行失败')
+        return { cmd: 'seek_to', value: target }
+      }
+      case 'seek_by': {
+        if (!Number.isFinite(num)) throw new Error('seek 需要秒数')
+        const pos = this.propNum('time-pos')
+        if (pos == null) throw new Error('当前播放位置未知，seek 未执行')
+        const target = Math.max(0, pos + num)
+        if (!this.command('seek', String(target), 'absolute')) throw new Error('seek 执行失败')
+        return { cmd: 'seek_to', value: target }
+      }
+      case 'volume': {
+        if (!Number.isFinite(num)) throw new Error('音量需要 0-100')
+        const vol = Math.max(0, Math.min(100, num))
+        if (!this.setProp('volume', String(vol))) throw new Error('音量控制执行失败')
+        this.lastProps.volume = vol
+        return { cmd, value: vol }
+      }
+      case 'speed': {
+        if (!Number.isFinite(num)) throw new Error('倍速需要数值')
+        const speed = Math.max(0.25, Math.min(4, num))
+        if (!this.setProp('speed', String(speed))) throw new Error('倍速控制执行失败')
+        this.lastProps.speed = speed
+        return { cmd, value: speed }
+      }
+      default:
+        throw new Error(`不支持直达的控制命令: ${cmd}`)
     }
   }
 

@@ -169,6 +169,26 @@ fn spawn_ipc_writer(
 /// 用户。入队后读线程（track-list 认领等）与命令线程永不被写
 /// 阻塞，死锁环（读线程等写锁->不读管道->mpv 输出堵->不读命令）
 /// 一并切断。队列满/已断开立即中文报错，原始错误只进日志。
+thread_local! {
+    /// 控制直达对账抑制（0.7.4-beta.1）：主进程已先执行 libmpv，
+    /// 对账线程内状态机落地动作不再入队，避免 seek_by/pause 双执行。
+    /// 线程本地而非全局标志：player_cmd 每命令一线程，并发其他命令
+    /// （弹幕/Anime4K）的动作不受影响。
+    static SUPPRESS_TEXTURE_ACTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 抑制纹理动作入队的 RAII 守卫（直达对账专用）：Drop 恢复原值，
+/// 命令处理早期 return 也不漏清（spawn_blocking 线程池会复用线程）。
+pub struct SuppressTextureActionsGuard(bool);
+pub fn suppress_texture_actions_guard() -> SuppressTextureActionsGuard {
+    SuppressTextureActionsGuard(SUPPRESS_TEXTURE_ACTIONS.with(|c| c.replace(true)))
+}
+impl Drop for SuppressTextureActionsGuard {
+    fn drop(&mut self) {
+        SUPPRESS_TEXTURE_ACTIONS.with(|c| c.set(self.0));
+    }
+}
+
 pub fn send_command(state: &AppState, command: Value) -> Result<(), String> {
     let name = ipc_command_name(&command);
     // 纹理引擎（0.7.0-beta.1）：没有 mpv 子进程/IPC，命令入队，
@@ -177,6 +197,9 @@ pub fn send_command(state: &AppState, command: Value) -> Result<(), String> {
     {
         let mut player = state.player.lock().unwrap();
         if player.engine == "texture" && player.session.is_some() {
+            if SUPPRESS_TEXTURE_ACTIONS.with(|c| c.get()) {
+                return Ok(());
+            }
             if player.session.as_ref().map(|s| s.intentional_stop).unwrap_or(false) {
                 return Err("播放器正在停止".to_string());
             }
@@ -3036,5 +3059,15 @@ mod tests {
         assert_eq!(actions[0][0], "set_property");
         assert_eq!(actions[1][0], "seek");
         assert!(drain_texture_actions(&st).is_empty());
+        // 控制直达对账抑制：主进程已执行，动作不再入队防双执行；
+        // guard 释放后恢复入队（线程池复用不漏抑制）
+        {
+            let _guard = suppress_texture_actions_guard();
+            set_property(&st, "pause", json!(false)).unwrap();
+            send_command(&st, json!(["seek", 10.0, "absolute"])).unwrap();
+            assert!(drain_texture_actions(&st).is_empty());
+        }
+        set_property(&st, "volume", json!(80)).unwrap();
+        assert_eq!(drain_texture_actions(&st).len(), 1);
     }
 }

@@ -346,6 +346,14 @@ impl PlayMachine {
                     // loading 期排队（只留最新），loaded 后落地
                     self.pending_seek = Some(t);
                     action = Action::None;
+                } else if (self.position_sec - t).abs() <= 1.5 {
+                    // 控制直达：seek 已先执行、位置事件可能先于对账
+                    // 到达，位置已在目标就不再挂 seeking 相位等超时
+                    // （暂停态 seek 后位置不变，无新 Position 事件清）。
+                    self.seeking = false;
+                    self.seek_target = None;
+                    action = Action::SeekTo(t);
+                    self.recompute();
                 } else {
                     self.seeking = true;
                     self.seek_target = Some(t);
@@ -616,6 +624,17 @@ mod tests {
         assert_eq!(m.phase, Phase::Seeking);
         m.tick(300 + SEEK_TIMEOUT_MS);
         assert_eq!(m.phase, Phase::Playing);
+    }
+
+    #[test]
+    fn seek_intent_already_at_target_not_seeking() {
+        // 控制直达对账迟到：位置已到目标，意图到达不挂 seeking
+        let mut m = loaded();
+        m.apply(1, Event::Position(300.0), 100);
+        let out = m.apply(1, Event::SeekIntent(300.5), 110);
+        assert_eq!(out.action, Action::SeekTo(300.5));
+        assert_eq!(m.phase, Phase::Playing);
+        assert!(!m.seeking);
     }
 
     #[test]

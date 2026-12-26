@@ -1543,6 +1543,7 @@ pub async fn player_cmd(
     state: State<'_, AppState>,
     cmd: String,
     value: Value,
+    direct: Option<Value>,
 ) -> Result<Value, String> {
     // 全屏走窗口（wid 子窗口随主窗口全屏；纹理 canvas 同理，前端再上报 rect）
     if cmd == "fullscreen" {
@@ -1554,6 +1555,32 @@ pub async fn player_cmd(
     }
     let st = state.inner().clone();
     blocking(move || {
+        // 控制直达对账（0.7.4-beta.1）：主进程已先执行 libmpv，这里
+        // 只记意图进状态机/上报，不再下发动作（抑制入队防双执行）。
+        // seq 去重防重放，generation 不符的旧代对账直接丢弃不串集。
+        let direct_applied = direct.as_ref()
+            .and_then(|d| d.get("applied")).and_then(|v| v.as_bool()).unwrap_or(false);
+        let _suppress_guard = if direct_applied {
+            let seq = direct.as_ref().and_then(|d| d.get("seq")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let gen = direct.as_ref().and_then(|d| d.get("generation")).and_then(|v| v.as_u64()).unwrap_or(0);
+            {
+                let mut p = st.player.lock().unwrap();
+                if seq == 0 || seq <= p.last_direct_seq {
+                    crate::util::log(&format!("[direct] 对账重放丢弃 seq={seq} cmd={cmd} last={}", p.last_direct_seq));
+                    return Ok(Value::Null);
+                }
+                // 旧代丢弃也推进序号：同 seq 重放不再重复处理；
+                // 主进程对账串行且 seq 单调，不会误杀后续合法对账
+                p.last_direct_seq = seq;
+                let cur_gen = p.session.as_ref().map(|s| s.generation);
+                if cur_gen != Some(gen) {
+                    crate::util::log(&format!("[direct] 对账旧代丢弃 seq={seq} cmd={cmd} gen={gen} cur={cur_gen:?}"));
+                    return Ok(Value::Null);
+                }
+            }
+            crate::util::log(&format!("[direct] 对账 seq={seq} cmd={cmd} gen={gen}"));
+            Some(mpv::suppress_texture_actions_guard())
+        } else { None };
         match cmd.as_str() {
             "ui_log" => {
                 // 前端关键操作落日志（0.6.4 暂停逐环定位）：只记短文本
@@ -1620,12 +1647,25 @@ pub async fn player_cmd(
                 st.player.lock().unwrap().machine.request_report_deferred();
             }
             "volume" => {
-                let vol = value_f64(&value).ok_or("volume 需要 0-100")?;
-                mpv::set_property(&st, "volume", json!(vol.clamp(0.0, 100.0)))?;
+                let vol = value_f64(&value).ok_or("volume 需要 0-100")?.clamp(0.0, 100.0);
+                mpv::set_property(&st, "volume", json!(vol))?;
+                if direct_applied {
+                    // 直达已执行、动作被抑制：快照同步靠这里，不等轮询
+                    let mut p = st.player.lock().unwrap();
+                    p.state.volume = vol;
+                    p.machine.bump_seq();
+                    p.sync_snapshot();
+                }
             }
             "speed" => {
-                let speed = value_f64(&value).ok_or("speed 需要倍速数值")?;
-                mpv::set_property(&st, "speed", json!(speed.clamp(0.25, 4.0)))?;
+                let speed = value_f64(&value).ok_or("speed 需要倍速数值")?.clamp(0.25, 4.0);
+                mpv::set_property(&st, "speed", json!(speed))?;
+                if direct_applied {
+                    let mut p = st.player.lock().unwrap();
+                    p.state.speed = speed;
+                    p.machine.bump_seq();
+                    p.sync_snapshot();
+                }
             }
             "audio_track" => {
                 let index = value_i64(&value).ok_or("audio_track 需要轨道 index")?;
