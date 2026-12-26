@@ -3,6 +3,11 @@
 // 只下载 sha256 变化的文件（app.asar / sidecar 等）；清单缺失/验签失败/
 // 下载校验失败一律回退 electron-updater 全量安装包。
 const fs = require('fs')
+// Electron asar 集成会拦截 fs 读 resources/app.asar（当目录往里找，
+// ENOENT，真机 0.7.1->0.7.2 增量在比对哈希一步崩）。读 resources
+// 下真实文件必须用 original-fs 绕开；从 asar 内拷 helper 仍用 fs。
+let ofs = fs
+try { ofs = require('original-fs') } catch { /* 非 Electron 验收环境 */ }
 const path = require('path')
 const crypto = require('crypto')
 const { spawn } = require('child_process')
@@ -66,7 +71,7 @@ async function fetchManifest(fetchFn = fetch, signal, opts = {}) {
 }
 
 function sha256File(p) {
-  return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')
+  return crypto.createHash('sha256').update(ofs.readFileSync(p)).digest('hex')
 }
 
 // 区分「清单可达且无新版」与「清单不可达」：前者调用方直接报已最新，
@@ -109,7 +114,9 @@ async function installDeltaUpdate(app, manifest, onProgress, signal, opts = {}) 
   const plan = []
   const todo = manifest.files.filter((f) => {
     const target = path.join(resources, f.path)
-    return !(fs.existsSync(target) && sha256File(target) === f.sha256)
+    // 本地文件读不了/不存在一律当需要更新，绝不在比对阶段崩掉增量
+    try { return !(ofs.existsSync(target) && sha256File(target) === f.sha256) }
+    catch { return true }
   })
   const total = todo.reduce((n, f) => n + (f.size || 0), 0)
   let transferred = 0

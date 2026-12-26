@@ -201,6 +201,8 @@ const rateLabel = computed(() => {
   // 缓冲已满/全片已缓存时下载速率本就为 0，如实标状态不装 0 B/s 故障
   if (v < 1024 && cacheEof.value) return `已全片缓存 · 缓冲 ${Math.round(bufferSec.value || 0)}s`
   if (v < 1024 && cacheIdle.value && (bufferSec.value || 0) >= 10) return `缓冲已满 ${Math.round(bufferSec.value)}s`
+  if (v < 1024 && paused.value) return bufferSec.value != null ? `缓冲 ${Math.round(bufferSec.value)}s` : ''
+  if (v < 1024) return '' // 起播首秒速率采样为 0 不是真网速，显示测速中不装 0 B/s（0.7.3）
   const speed = '↓ ' + (v >= 1048576 ? `${(v / 1048576).toFixed(1)} MB/s`
     : v >= 1024 ? `${(v / 1024).toFixed(0)} KB/s`
       : `${Math.round(v)} B/s`)
