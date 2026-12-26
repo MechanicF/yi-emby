@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" alt="壹Emby" width="96" height="96"></p>
+
 # 壹Emby (YiEmby)
 
 **官网：[emby.1e.lol](https://emby.1e.lol)** · [直接下载 Windows 版](https://dl.1e.lol/yi-emby/YiEmby_x64-setup.exe) · [GitHub Releases](https://github.com/MechanicF/yi-emby/releases)
