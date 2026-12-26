@@ -31,9 +31,9 @@
 
 当前最新版 **v0.7.0**（Windows 10 / 11 · 64 位）：
 
-- **安装版（推荐，约 119 MB）**：[直接下载](https://dl.1e.lol/yi-emby/YiEmby_x64-setup.exe)，
+- **安装版（推荐，约 191 MB）**：[直接下载](https://dl.1e.lol/yi-emby/YiEmby_x64-setup.exe)，
   双击安装到当前用户目录，支持应用内更新。
-- **便携版（约 156 MB）**：[直接下载](https://dl.1e.lol/yi-emby/YiEmby_portable.zip)，
+- **便携版（约 233 MB）**：[直接下载](https://dl.1e.lol/yi-emby/YiEmby_portable.zip)，
   解压即用，不写注册表。
 - 也可以去 [GitHub Releases](https://github.com/MechanicF/yi-emby/releases)
   下载同一版本或查看全部版本。
