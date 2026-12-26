@@ -1603,21 +1603,21 @@ onBeforeUnmount(() => {
         <span class="p-spacer" />
 
         <button
-          class="p-chip" :class="{ on: danmuOn }" :title="danmuChipTitle"
+          class="p-chip chip-danmu" :class="{ on: danmuOn }" :title="danmuChipTitle"
           aria-label="弹幕开关" :aria-pressed="danmuOn" @click="toggleMenu('danmu')"
         >弹幕 {{ danmuOn ? '开' : '关' }}</button>
         <button
-          class="p-chip" :class="{ on: anime4kState !== 'off' && anime4kState !== 'auto' }"
+          class="p-chip chip-a4k" :class="{ on: anime4kState !== 'off' && anime4kState !== 'auto' }"
           title="Anime4K (A 循环切换)" aria-label="Anime4K 档位" :aria-expanded="openMenu === 'anime4k'" @click="toggleMenu('anime4k')"
-        >Anime4K · {{ anime4kLabel }}</button>
-        <button class="p-chip" :class="{ on: curSubtitle !== -1 }" title="双字幕" aria-label="字幕与双字幕" :aria-expanded="openMenu === 'subtitle'" @click="toggleMenu('subtitle')">
+        ><span class="a4k-prefix">Anime4K · </span>{{ anime4kLabel }}</button>
+        <button class="p-chip chip-sub" :class="{ on: curSubtitle !== -1 }" title="双字幕" aria-label="字幕与双字幕" :aria-expanded="openMenu === 'subtitle'" @click="toggleMenu('subtitle')">
           {{ subtitleLabel }}
         </button>
-        <button class="p-chip" title="音轨" aria-label="音轨" :aria-expanded="openMenu === 'audio'" @click="toggleMenu('audio')">{{ audioLabel }}</button>
-        <button class="p-chip" title="截图 (P)" aria-label="截图" :disabled="screenshotBusy" @click="screenshot">
-          📷 {{ screenshotBusy ? '截图中…' : '截图' }}
+        <button class="p-chip chip-audio" title="音轨" aria-label="音轨" :aria-expanded="openMenu === 'audio'" @click="toggleMenu('audio')">{{ audioLabel }}</button>
+        <button class="p-chip chip-shot" title="截图 (P)" aria-label="截图" :disabled="screenshotBusy" @click="screenshot">
+          📷<span class="shot-label"> {{ screenshotBusy ? '截图中…' : '截图' }}</span>
         </button>
-        <button class="p-chip" title="倍速" aria-label="播放速度" :aria-expanded="openMenu === 'speed'" @click="toggleMenu('speed')">{{ speed }}×</button>
+        <button class="p-chip chip-speed" title="倍速" aria-label="播放速度" :aria-expanded="openMenu === 'speed'" @click="toggleMenu('speed')">{{ speed }}×</button>
         <div class="vol-wrap">
           <button class="p-btn" title="音量 (↑/↓，M 静音)" :aria-label="volume ? '静音' : '取消静音'" @click="setVolume(volume ? 0 : 80)">
             {{ volume === 0 ? '🔇' : volume < 50 ? '🔉' : '🔊' }}
@@ -1628,7 +1628,7 @@ onBeforeUnmount(() => {
           />
         </div>
         <button
-          v-if="queueItems.length > 1" class="p-chip" :class="{ on: queueOpen }"
+          v-if="queueItems.length > 1" class="p-chip chip-queue" :class="{ on: queueOpen }"
           title="选集队列 (Q)" aria-label="选集队列" :aria-expanded="queueOpen" @click="toggleQueue"
         >队列</button>
         <button class="p-btn" title="全屏 (F)" aria-label="全屏" @click="toggleFullscreen">⛶</button>
@@ -1740,6 +1740,41 @@ onBeforeUnmount(() => {
 .p-controls .skip-intro { min-height: 36px; padding: 8px 16px; white-space: nowrap; flex: 0 0 auto; }
 .vol-wrap { flex: 0 1 auto; min-width: 0; }
 .vol-wrap input[type="range"] { width: 64px; min-width: 36px; }
+/* 小屏底栏适配（beta.12 真机：窄窗控件挤爆截断）：
+   控件总宽约 1100px+，此前 nowrap+横滚，右侧控件被截在屏外够不着。
+   三档收纳、不藏功能：1180 藏集名+收紧，1020 缩长标签，
+   880 起换两行全部露出（底栏变高、视频让位，好过截断）。 */
+@media (max-width: 1180px) {
+  .p-bottom { padding-left: 16px; padding-right: 16px; }
+  .p-controls { gap: 6px; }
+  .p-controls .p-now { display: none; }
+  .p-controls .p-chip { padding: 8px 10px; }
+  .vol-wrap input[type="range"] { width: 48px; }
+}
+@media (max-width: 1020px) {
+  .a4k-prefix, .shot-label { display: none; }
+  .p-controls .chip-sub, .p-controls .chip-audio { max-width: 104px; }
+  .vol-wrap input[type="range"] { width: 40px; min-width: 32px; }
+  .seek-row { gap: 8px; }
+  .p-time { min-width: 40px; }
+}
+@media (max-width: 880px) {
+  .p-controls {
+    flex-wrap: wrap; height: auto; min-height: 46px;
+    overflow: visible; row-gap: 2px; padding-bottom: 2px;
+  }
+  .p-controls .p-spacer { display: none; }
+  .p-controls .p-btn:last-child { margin-left: auto; }
+}
+@media (max-width: 640px) {
+  .p-bottom { padding-left: 8px; padding-right: 8px; }
+  .p-controls .p-btn { width: 36px; height: 36px; flex-basis: 36px; }
+  .p-controls .p-btn.play-main { width: 44px; height: 44px; flex-basis: 44px; }
+  .p-controls .p-chip { padding: 6px 8px; font-size: 12px; min-height: 32px; }
+  .p-controls .skip-intro { padding: 8px 10px; }
+  .p-controls .chip-sub, .p-controls .chip-audio { max-width: 84px; }
+}
+
 
 /* 时轴预览：底栏内覆盖（原 .preview-zone.open 展开 118px 挤视频） */
 .preview-zone {
