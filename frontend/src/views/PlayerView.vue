@@ -91,9 +91,19 @@ const screenshotBusy = ref(false)
 const engine = ref(store.settings?.playback_engine === 'wid' ? 'wid' : 'texture')
 const textureDiag = ref(null)
 let diagGenFloor = -1 // 切集前诊断代次：旧代 diag 迟到不回填新集徽标
+let lastDiagAt = 0
+let diagWaitSince = 0 // 本集开始等 diag 的时刻：代次重置逃逸用
+const diagStale = ref(false) // diag 断流 >3.5s 明示，不拿「-fps」装有数据（0.7.1）
 const textureDrawn = ref(0)
 let textureDrawnTimer = null
 const engineLabel = computed(() => engine.value === 'texture' ? '纹理引擎' : '兼容引擎')
+const engineBadgeText = computed(() => {
+  if (engine.value !== 'texture') return engineLabel.value
+  const d = textureDiag.value
+  if (!d) return '纹理引擎 · 诊断中…'
+  if (diagStale.value) return '纹理引擎 · 诊断中断'
+  return `纹理引擎 · ${d.hwdecCurrent || '软解'} · ${d.vfFps || '-'}fps · 丢帧${d.frameDrop || 0}`
+})
 // 暂停图标即时反馈：意图先行显示，快照确认后 pendingPause 清空回事实源。
 // 此前图标只等快照，快照迟到时点暂停看似无反应（beta.3 真机）。
 const displayPaused = computed(() => pendingPause.value ?? paused.value)
@@ -323,9 +333,14 @@ function reportRectBurst() {
 }
 let resizeTrailTimer = null
 function onWindowResize() {
+  if (openMenu.value) anchorMenu(openMenu.value, document.querySelector(MENU_CHIPS[openMenu.value]))
   reportRect()
   clearTimeout(resizeTrailTimer)
-  resizeTrailTimer = setTimeout(reportRectBurst, 250)
+  resizeTrailTimer = setTimeout(() => {
+    reportRectBurst()
+    // wid 浮层菜单是原生窗，缩放后须重锚（DS P3），DOM 菜单已即时 anchor
+    if (openMenu.value && useOverlayMenu.value) showOverlayMenu()
+  }, 250)
 }
 // 0.6.23 周期兜底校正：播放页存活且页面可见时每 1.5s 强制重贴一次。
 // 子窗被系统/驱动在任何未预见时机撑满或移位，最迟 1.5s 自愈；
@@ -440,6 +455,7 @@ async function start(item, { startTicks = 0, sourceId = null, voOverride = null,
   // 切集诊断重置：旧集 hwdec/fps/丢帧/速率不残留到新集徽标
   diagGenFloor = textureDiag.value?.generation ?? diagGenFloor
   textureDiag.value = null
+  lastDiagAt = 0; diagStale.value = false; diagWaitSince = Date.now()
   clearDanmu(startTicks / 10_000_000)
   // 0.3.0：播放页不取色（G 只进详情氛围）
   try {
@@ -603,7 +619,12 @@ function toggleA4kOpt(kind, value) {
   }
   pokeUi()
 }
-function toggleMenu(name) { hideOverlayMenu(); openMenu.value = openMenu.value === name ? null : name; if (openMenu.value) queueOpen.value = false; pokeUi() }
+function toggleMenu(name, ev) {
+  hideOverlayMenu()
+  openMenu.value = openMenu.value === name ? null : name
+  if (openMenu.value) { queueOpen.value = false; anchorMenu(name, ev?.currentTarget) }
+  pokeUi()
+}
 
 async function screenshot() {
   openMenu.value = null; hideOverlayMenu()
@@ -1130,6 +1151,19 @@ const bottomEl = ref(null)
 // 控件全无效：浮层窗在纹理模式透明常驻右下、菜单不显形还吞点击。
 const hasOverlayMenu = typeof window !== 'undefined' && !!window.yiemby?.menu
 const useOverlayMenu = computed(() => hasOverlayMenu && engine.value === 'wid')
+// 菜单锚定触发按钮（0.7.1 真机：五菜单写死右对齐，与按钮偏移
+// 数百像素，Anime4K/字幕/弹幕各错各的）。中心对齐按钮、超屏收回。
+const MENU_WIDTHS = { danmu: 520, anime4k: 560, subtitle: 560, audio: 400, speed: 400 }
+const MENU_CHIPS = { danmu: '.chip-danmu', anime4k: '.chip-a4k', subtitle: '.chip-sub', audio: '.chip-audio', speed: '.chip-speed' }
+const menuAnchor = ref({ left: 16, width: 520, cx: 0 })
+function anchorMenu(name, el) {
+  const width = Math.min(MENU_WIDTHS[name] || 520, Math.max(160, window.innerWidth - 32)) // 极窄窗也不许溢出右侧（DS P2）
+  const r = el?.getBoundingClientRect?.()
+  const cx = r ? r.x + r.width / 2 : window.innerWidth - 22 - width / 2
+  const left = Math.min(Math.max(16, cx - width / 2), Math.max(16, window.innerWidth - width - 16))
+  menuAnchor.value = { left: Math.round(left), width, cx: Math.round(cx) }
+}
+const menuStyle = computed(() => ({ left: menuAnchor.value.left + 'px', width: menuAnchor.value.width + 'px' }))
 function hideOverlayMenu() { if (hasOverlayMenu) window.yiemby.menu.hide().catch(() => {}) }
 function menuModel(name) {
   const sub = (tr, kind) => [tr.codec, tr.channels ? tr.channels + ' 声道' : '', tr.is_external ? '外挂' : ''].filter(Boolean).join(' · ')
@@ -1217,9 +1251,13 @@ function menuModel(name) {
 async function showOverlayMenu() {
   if (!useOverlayMenu.value || !openMenu.value) { hideOverlayMenu(); return }
   const bottomH = bottomEl.value?.offsetHeight || 120
+  const model = menuModel(openMenu.value)
+  // 与 DOM 菜单同一锚定：中心对齐触发按钮，右缘不超屏（0.7.1）
+  const panelW = Math.min(560, window.innerWidth - 44, Math.max(240, Number(model.width) || 420))
+  const menuRightX = Math.min(window.innerWidth - 16, Math.max(panelW + 16, menuAnchor.value.cx + panelW / 2))
   await window.yiemby.menu.show({
-    ...menuModel(openMenu.value),
-    anchor: { right: 22, bottom: bottomH + 10 },
+    ...model,
+    anchor: { right: Math.round(window.innerWidth - menuRightX), bottom: bottomH + 10 },
   }).catch(() => {})
 }
 watch(openMenu, async (m) => {
@@ -1347,8 +1385,16 @@ onMounted(async () => {
   unlisteners.push(await api.on('menu-action', ({ payload }) => { if (!disposed) onMenuAction(payload) }))
   unlisteners.push(await api.on('texture-diag', ({ payload }) => {
     if (disposed || !payload) return
-    if (payload.generation != null && textureDiag.value && payload.generation < textureDiag.value.generation) return // 旧集迟到 diag（无当前 diag 时一律接受，防代次重置误杀）
+    if (payload.generation != null && payload.generation <= diagGenFloor) {
+      // 旧集迟到 diag 不回填新集；但 sidecar 重启会让 generation 从头
+      // 计数（DS P2）：本集等 diag 超 6s 还一条没收到，判定代次重置，
+      // 放行并下调 floor，徽标不许永久卡在「诊断中…」。
+      if (!textureDiag.value && diagWaitSince && Date.now() - diagWaitSince > 6000) diagGenFloor = payload.generation - 1
+      else return
+    }
+    if (payload.generation != null && textureDiag.value && payload.generation < textureDiag.value.generation) return
     textureDiag.value = payload
+    lastDiagAt = Date.now(); diagStale.value = false
     // 速率第二路：diag 直带主进程原始值，快照链万一断徽标仍有数
     if (payload.cacheSpeedBps != null || payload.bufferSec != null) {
       updateRate({ cache_speed_bps: payload.cacheSpeedBps ?? 0, buffer_sec: payload.bufferSec ?? 0, cache_idle: payload.cacheIdle, cache_eof: payload.cacheEof })
@@ -1371,6 +1417,7 @@ onMounted(async () => {
     if (!disposed && payload?.message) toast(payload.message)
   }))
   textureDrawnTimer = setInterval(() => {
+    if (engine.value === 'texture' && lastDiagAt && Date.now() - lastDiagAt > 3500) diagStale.value = true
     textureDrawn.value = window.yiemby?.textureStats?.().drawn ?? textureDrawn.value
     // diag 事件万一断流，本地 drawn 计数独立兜底清加载层
     if (starting.value && textureDrawn.value > drawnBaseline) clearStarting()
@@ -1438,7 +1485,7 @@ onBeforeUnmount(() => {
       <button class="p-capsule back" title="返回 (Esc)" aria-label="返回" @click="exit">‹ {{ title }}<template v-if="subtitle"> · {{ subtitle }}</template></button>
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
-      <span v-else class="p-capsule static engine-badge" :title="textureDiagTitle">{{ engineLabel }}<template v-if="engine === 'texture'"> · {{ textureDiag?.hwdecCurrent || '-' }} · {{ textureDiag?.vfFps || '-' }}fps · 丢帧{{ textureDiag?.frameDrop || 0 }}</template></span>
+      <span v-else class="p-capsule static engine-badge" :title="textureDiagTitle">{{ engineBadgeText }}</span>
       <!-- 速率徽标常驻（beta.6）：缓冲时不再隐藏防时有时无，无数据占位 -- -->
       <span v-if="!error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel || '↓ -- · 缓冲 --s' }}</span>
       <WindowControls class="on-dark" />
@@ -1604,20 +1651,20 @@ onBeforeUnmount(() => {
 
         <button
           class="p-chip chip-danmu" :class="{ on: danmuOn }" :title="danmuChipTitle"
-          aria-label="弹幕开关" :aria-pressed="danmuOn" @click="toggleMenu('danmu')"
+          aria-label="弹幕开关" :aria-pressed="danmuOn" @click="toggleMenu('danmu', $event)"
         >弹幕 {{ danmuOn ? '开' : '关' }}</button>
         <button
           class="p-chip chip-a4k" :class="{ on: anime4kState !== 'off' && anime4kState !== 'auto' }"
-          title="Anime4K (A 循环切换)" aria-label="Anime4K 档位" :aria-expanded="openMenu === 'anime4k'" @click="toggleMenu('anime4k')"
+          title="Anime4K (A 循环切换)" aria-label="Anime4K 档位" :aria-expanded="openMenu === 'anime4k'" @click="toggleMenu('anime4k', $event)"
         ><span class="a4k-prefix">Anime4K · </span>{{ anime4kLabel }}</button>
-        <button class="p-chip chip-sub" :class="{ on: curSubtitle !== -1 }" title="双字幕" aria-label="字幕与双字幕" :aria-expanded="openMenu === 'subtitle'" @click="toggleMenu('subtitle')">
+        <button class="p-chip chip-sub" :class="{ on: curSubtitle !== -1 }" title="双字幕" aria-label="字幕与双字幕" :aria-expanded="openMenu === 'subtitle'" @click="toggleMenu('subtitle', $event)">
           {{ subtitleLabel }}
         </button>
-        <button class="p-chip chip-audio" title="音轨" aria-label="音轨" :aria-expanded="openMenu === 'audio'" @click="toggleMenu('audio')">{{ audioLabel }}</button>
+        <button class="p-chip chip-audio" title="音轨" aria-label="音轨" :aria-expanded="openMenu === 'audio'" @click="toggleMenu('audio', $event)">{{ audioLabel }}</button>
         <button class="p-chip chip-shot" title="截图 (P)" aria-label="截图" :disabled="screenshotBusy" @click="screenshot">
           📷<span class="shot-label"> {{ screenshotBusy ? '截图中…' : '截图' }}</span>
         </button>
-        <button class="p-chip chip-speed" title="倍速" aria-label="播放速度" :aria-expanded="openMenu === 'speed'" @click="toggleMenu('speed')">{{ speed }}×</button>
+        <button class="p-chip chip-speed" title="倍速" aria-label="播放速度" :aria-expanded="openMenu === 'speed'" @click="toggleMenu('speed', $event)">{{ speed }}×</button>
         <div class="vol-wrap">
           <button class="p-btn" title="音量 (↑/↓，M 静音)" :aria-label="volume ? '静音' : '取消静音'" @click="setVolume(volume ? 0 : 80)">
             {{ volume === 0 ? '🔇' : volume < 50 ? '🔉' : '🔊' }}
@@ -1638,10 +1685,13 @@ onBeforeUnmount(() => {
            不进 mpv 矩形；覆盖控件行，故自带关闭钮（Esc 亦可关） -->
       <div
         v-if="openMenu && !useOverlayMenu" ref="menuEl" class="menu-strip popover"
-        :class="{ tuner: openMenu === 'speed' || openMenu === 'anime4k' }"
+        :style="menuStyle"
       >
+        <div class="ms-head">
+          <span class="ms-title">{{ { anime4k: 'ANIME4K 超分', danmu: '弹幕', speed: '播放速度', audio: '音轨', subtitle: '字幕' }[openMenu] }}<template v-if="openMenu === 'danmu'"> · {{ danmuStatus === 'loading' ? '匹配中…' : danmuStatus === 'ok' ? `已匹配 ${danmuCount} 条` : danmuStatus === 'none' ? '未匹配' : danmuStatus }}</template></span>
+          <button class="ms-close" aria-label="关闭菜单" @click="openMenu = null; pokeUi()">✕</button>
+        </div>
         <template v-if="openMenu === 'anime4k'">
-          <span class="ms-title">ANIME4K 超分</span>
           <Anime4kPicker
             :model-value="anime4kState" :restore="a4kRestore" :enhance="a4kEnhance"
             @update:model-value="setAnime4k"
@@ -1650,40 +1700,55 @@ onBeforeUnmount(() => {
           />
         </template>
         <template v-else-if="openMenu === 'danmu'">
-          <span class="ms-title">弹幕 · {{ danmuStatus === 'loading' ? '匹配中…' : danmuStatus === 'ok' ? `已匹配 ${danmuCount} 条` : danmuStatus === 'none' ? '未匹配' : danmuStatus }}</span>
-          <button :class="{ on: danmuOn }" @click="toggleDanmu">{{ danmuOn ? '关闭弹幕' : '开启弹幕' }}</button>
-          <button @click="loadDanmu(current, { force: true })">重新匹配</button>
-          <button
-            v-for="c in danmuCandidates.slice(0, 8)" :key="c.episode_id"
-            :class="{ on: String(danmuCurrentId) === String(c.episode_id) }"
-            :title="[c.episode_title, c.reason].filter(Boolean).join(' · ')"
-            @click="switchDanmuCandidate(c.episode_id)"
-          >{{ c.anime_title || '未命名源' }}{{ danmuTried[c.episode_id] != null ? ` · ${danmuTried[c.episode_id]}条` : '' }}</button>
-          <button @click="adjustDanmu('danmu-opacity-down')">透明度 − {{ Math.round(danmuSettings.opacity * 100) }}%</button>
-          <button @click="adjustDanmu('danmu-opacity-up')">透明度 ＋</button>
-          <button @click="adjustDanmu('danmu-font-down')">字号 − {{ danmuSettings.fontSize }}px</button>
-          <button @click="adjustDanmu('danmu-font-up')">字号 ＋</button>
-          <button @click="adjustDanmu('danmu-speed-down')">速度 − {{ danmuSettings.speed.toFixed(2) }}×</button>
-          <button @click="adjustDanmu('danmu-speed-up')">速度 ＋</button>
-          <button :class="{ on: danmuSettings.antiOcclusion }" :aria-pressed="danmuSettings.antiOcclusion" @click="adjustDanmu('danmu-anti-toggle')">防遮挡 {{ danmuSettings.antiOcclusion ? '开' : '关' }}</button>
-          <button :class="{ on: danmuSettings.bufferSync }" :aria-pressed="danmuSettings.bufferSync" @click="adjustDanmu('danmu-bufsync-toggle')">缓冲同步 {{ danmuSettings.bufferSync ? '开' : '关' }}</button>
+          <div class="ms-row ms-row-2">
+            <button :class="{ on: danmuOn }" @click="toggleDanmu">{{ danmuOn ? '关闭弹幕' : '开启弹幕' }}</button>
+            <button @click="loadDanmu(current, { force: true })">重新匹配</button>
+          </div>
+          <template v-if="danmuCandidates.length">
+            <span class="ms-sub">匹配源</span>
+            <div class="ms-chips">
+              <button
+                v-for="c in danmuCandidates.slice(0, 8)" :key="c.episode_id"
+                :class="{ on: String(danmuCurrentId) === String(c.episode_id) }"
+                :title="[c.episode_title, c.reason].filter(Boolean).join(' · ')"
+                @click="switchDanmuCandidate(c.episode_id)"
+              >{{ c.anime_title || '未命名源' }}{{ danmuTried[c.episode_id] != null ? ` · ${danmuTried[c.episode_id]}条` : '' }}</button>
+            </div>
+          </template>
+          <div class="ms-adjust">
+            <span class="ms-sub">透明度 {{ Math.round(danmuSettings.opacity * 100) }}%</span>
+            <button aria-label="透明度减小" @click="adjustDanmu('danmu-opacity-down')">−</button>
+            <button aria-label="透明度增大" @click="adjustDanmu('danmu-opacity-up')">＋</button>
+            <span class="ms-sub">字号 {{ danmuSettings.fontSize }}px</span>
+            <button aria-label="字号减小" @click="adjustDanmu('danmu-font-down')">−</button>
+            <button aria-label="字号增大" @click="adjustDanmu('danmu-font-up')">＋</button>
+            <span class="ms-sub">速度 {{ danmuSettings.speed.toFixed(2) }}×</span>
+            <button aria-label="速度减小" @click="adjustDanmu('danmu-speed-down')">−</button>
+            <button aria-label="速度增大" @click="adjustDanmu('danmu-speed-up')">＋</button>
+          </div>
+          <div class="ms-row ms-row-2">
+            <button :class="{ on: danmuSettings.antiOcclusion }" :aria-pressed="danmuSettings.antiOcclusion" @click="adjustDanmu('danmu-anti-toggle')">防遮挡 {{ danmuSettings.antiOcclusion ? '开' : '关' }}</button>
+            <button :class="{ on: danmuSettings.bufferSync }" :aria-pressed="danmuSettings.bufferSync" @click="adjustDanmu('danmu-bufsync-toggle')">缓冲同步 {{ danmuSettings.bufferSync ? '开' : '关' }}</button>
+          </div>
         </template>
         <template v-else-if="openMenu === 'speed'">
-          <span class="ms-title">播放速度</span>
-          <button v-for="s in SPEEDS" :key="s" :class="{ on: speed === s }" :aria-pressed="speed === s" :aria-label="`${s} 倍速`" @click="setSpeed(s)">{{ s }}×</button>
+          <div class="ms-chips ms-speeds">
+            <button v-for="s in SPEEDS" :key="s" :class="{ on: speed === s }" :aria-pressed="speed === s" :aria-label="`${s} 倍速`" @click="setSpeed(s)">{{ s }}×</button>
+          </div>
         </template>
         <template v-else-if="openMenu === 'audio'">
-          <span class="ms-title">音轨</span>
           <span v-if="!mediaSource?.audio_tracks?.length" class="ms-empty">无可选音轨信息</span>
-          <button
-            v-for="tr in mediaSource?.audio_tracks || []" :key="tr.index"
-            :class="{ on: curAudio === tr.index }" :aria-pressed="curAudio === tr.index"
-            :title="trackLabel(tr, '音轨')" @click="setAudio(tr.index)"
-          >{{ trackLabel(tr, '音轨') }}<small>{{ [tr.codec, tr.channels ? tr.channels + ' 声道' : ''].filter(Boolean).join(' · ') }}</small></button>
+          <div v-else class="ms-list">
+            <button
+              v-for="tr in mediaSource?.audio_tracks || []" :key="tr.index"
+              :class="{ on: curAudio === tr.index }" :aria-pressed="curAudio === tr.index"
+              :title="trackLabel(tr, '音轨')" @click="setAudio(tr.index)"
+            >{{ trackLabel(tr, '音轨') }}<small>{{ [tr.codec, tr.channels ? tr.channels + ' 声道' : ''].filter(Boolean).join(' · ') }}</small></button>
+          </div>
         </template>
         <template v-else-if="openMenu === 'subtitle'">
           <div class="ms-group">
-            <span class="ms-title">主字幕</span>
+            <span class="ms-sub">主字幕</span>
             <div class="ms-chips">
               <button :class="{ on: curSubtitle === -1 }" :aria-pressed="curSubtitle === -1" @click="setSubtitle(-1)">关闭</button>
               <button
@@ -1694,9 +1759,8 @@ onBeforeUnmount(() => {
               <span v-if="!mediaSource?.subtitle_tracks?.length" class="ms-empty">无字幕轨</span>
             </div>
           </div>
-          <div class="ms-divider" />
           <div class="ms-group">
-            <span class="ms-title">副字幕</span>
+            <span class="ms-sub">副字幕</span>
             <div class="ms-chips">
               <button :class="{ on: curSecondary === -1 }" :aria-pressed="curSecondary === -1" @click="setSecondary(-1)">关闭</button>
               <button
@@ -1707,9 +1771,7 @@ onBeforeUnmount(() => {
               <span v-if="!mediaSource?.subtitle_tracks?.length" class="ms-empty">无字幕轨</span>
             </div>
           </div>
-          <button class="ms-done" @click="openMenu = null; pokeUi()">完成</button>
         </template>
-        <button v-if="openMenu !== 'subtitle'" class="ms-done" aria-label="关闭菜单" @click="openMenu = null; pokeUi()">关闭 ✕</button>
       </div>
     </footer>
   </div>
@@ -1787,13 +1849,46 @@ onBeforeUnmount(() => {
 
 /* 菜单条：底栏内覆盖（原在布局流里展开挤视频），内部滚动 */
 .menu-strip.popover {
-  position: absolute; right: 22px; left: auto;
-  width: min(560px, calc(100% - 44px));
-  bottom: calc(100% + 10px); /* 向上展开覆盖视频区下沿 */
-  margin-top: 0; max-height: 72vh; overflow-y: auto; padding: 16px 16px;
-  align-content: flex-start; z-index: 20;
+  position: absolute; /* left/width 由 menuStyle 按触发按钮锚定（0.7.1） */
+  bottom: calc(100% + 8px); /* 向上展开覆盖视频区下沿 */
+  margin-top: 0; max-height: 72vh; overflow-y: auto; padding: 16px;
+  display: flex; flex-direction: column; align-items: stretch; gap: 12px;
+  z-index: 20;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
 }
+.menu-strip.popover .ms-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,.09);
+}
+.menu-strip.popover .ms-title { margin-right: 0; }
+.menu-strip.popover .ms-close {
+  min-height: 28px; width: 28px; padding: 0; flex: 0 0 auto;
+  display: inline-flex; align-items: center; justify-content: center; text-align: center;
+}
+.menu-strip.popover .ms-sub {
+  font-size: 11px; letter-spacing: 1px; color: var(--faint); font-weight: 600; white-space: nowrap;
+}
+.menu-strip.popover .ms-row { display: grid; gap: 8px; }
+.menu-strip.popover .ms-row-2 { grid-template-columns: 1fr 1fr; }
+.menu-strip.popover .ms-row button { text-align: center; }
+.menu-strip.popover .ms-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.menu-strip.popover .ms-speeds button { flex: 1 1 0; text-align: center; padding: 4px 8px; }
+.menu-strip.popover .ms-list { display: grid; gap: 8px; }
+.menu-strip.popover .ms-list button { width: 100%; }
+.menu-strip.popover .ms-adjust {
+  display: grid; grid-template-columns: 1fr 44px 44px; gap: 8px; align-items: center;
+  padding-top: 12px; border-top: 1px solid rgba(255,255,255,.09);
+}
+.menu-strip.popover .ms-adjust button { text-align: center; padding: 4px 0; }
+.menu-strip.popover .ms-group {
+  display: grid; grid-template-columns: 56px 1fr; gap: 8px 16px; align-items: start;
+}
+.menu-strip.popover .ms-group + .ms-group {
+  padding-top: 12px; border-top: 1px solid rgba(255,255,255,.09);
+}
+.menu-strip.popover .ms-group .ms-sub { padding-top: 10px; }
+.menu-strip.popover .a4k-picker { width: 100%; }
+.menu-strip.popover .a4k-btn { text-align: center; }
 .trick-preview.time-only { width: auto; min-width: 64px; }
 .trick-preview.time-only .trick-time { padding: 4px 16px 8px; font-size: 12.5px; }
 .loading-pill { display: inline-flex; align-items: center; gap: 8px; }

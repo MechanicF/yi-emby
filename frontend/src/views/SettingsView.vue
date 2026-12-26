@@ -522,6 +522,8 @@ onMounted(() => { resetAccent(); load() })
           <div class="about-name">壹Emby</div>
           <div class="about-ver">{{ api.appVersion ? `v${api.appVersion}` : (api.isMock ? '演示模式' : '版本未知') }}</div>
         </div>
+        <h3>日志位置</h3>
+        <p>主进程日志：<code>%APPDATA%\壹Emby\logs\main.log</code>；播放日志：<code>%APPDATA%\lol.1e.nepemby\logs\yiemby.log</code>。反馈播放问题时把这两个文件发来即可。</p>
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
         <div style="display:flex;align-items:center;gap: 16px;flex-wrap:wrap">

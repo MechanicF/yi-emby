@@ -21,9 +21,20 @@ const path = require('node:path')
 const fs = require('node:fs')
 const { app, BrowserWindow, ipcMain, screen, session, shell, globalShortcut, crashReporter, powerSaveBlocker, dialog, Notification, sharedTexture, protocol, net } = require('electron')
 const log = require('electron-log/main')
+// main.log 路径显式固定（0.7.1）：此前靠 electron-log 默认解析，
+// app 名在 ready 后才设置，日志目录随包名漂移，用户找不到。
+// 只固定日志文件路径，不动 app 名设置时机（DS P1：提前 setName
+// 会改 userData 目录，旧窗口状态/更新暂存像凭空消失）。
+// 固定为 %APPDATA%\壹Emby\logs\main.log，设置→关于同步明示。
 log.initialize()
 log.transports.file.level = 'info'
 log.transports.file.maxSize = 5 * 1024 * 1024
+try {
+  const logDir = path.join(app.getPath('appData'), '壹Emby', 'logs')
+  fs.mkdirSync(logDir, { recursive: true })
+  log.transports.file.resolvePathFn = () => path.join(logDir, 'main.log')
+  log.info(`[main] 日志文件 ${path.join(logDir, 'main.log')}`)
+} catch (e) { try { log.error('[main] 固定日志路径失败:', e.message) } catch {} }
 log.errorHandler.startCatching({ showDialog: false })
 const { SidecarClient } = require('./sidecar')
 const { loadWindowState, trackWindowState } = require('./window-state')

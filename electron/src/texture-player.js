@@ -450,6 +450,12 @@ class TexturePlayer {
     const fps = num('estimated-vf-fps') ?? num('container-fps') ?? drawnFps ?? num('estimated-display-fps') ?? num('display-fps')
     const hwdecCur = p('hwdec-current')
     const hwdecShow = hwdecCur && hwdecCur !== 'no' ? hwdecCur : (this.plan?.hwdec || hwdecCur || '')
+    // diag 摘要进 main.log（10s 一行，0.7.1）：徽标再不对，
+    // 发 main.log 即可判 diag 是没生成、属性为空还是前端没收到。
+    this._diagLogTick = (this._diagLogTick || 0) + 1
+    if (this._diagLogTick % 10 === 1) {
+      this.log(`[texture] diag gen=${this.generation} hwdec=${hwdecShow || '-'} fps=${fps == null ? '-' : Math.round(fps * 10) / 10} drop=${num('frame-drop-count') ?? '-'} frames=${this.diag.frames} rate=${Math.round(this._lastRate?.cacheSpeed ?? 0)}B/s buffer=${(this._lastRate?.bufferSec ?? 0).toFixed(1)}s`)
+    }
     this.sendEvent('texture-diag', {
       engine: 'texture',
       generation: this.generation,
