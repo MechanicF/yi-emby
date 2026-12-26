@@ -1684,8 +1684,9 @@ button.p-capsule:hover { border-color: var(--border-strong); background: rgba(25
 }
 .a4k-switch.on .a4k-pill { background: var(--accent); border-color: var(--accent); }
 .a4k-switch.on .a4k-pill i { transform: translateX(16px); background: var(--on-accent); }
-/* 播放菜单内：宽度封顶，按钮底色适配深色玻璃 */
-.menu-strip .a4k-picker { width: min(560px, 92vw); }
+/* 播放菜单内：picker 必须吃满菜单内容盒（0.7.2：此前写死
+   min(560px,92vw)，比菜单内容盒还宽 32px，是溢出元凶之一） */
+.menu-strip .a4k-picker { width: 100%; min-width: 0; }
 .menu-strip .a4k-btn, .menu-strip .a4k-switch { background: rgba(255, 255, 255, 0.06); }
 .menu-strip .a4k-btn.on { background: var(--accent); }
 .menu-strip .a4k-switch.on { background: var(--accent-soft); }
@@ -2372,3 +2373,35 @@ html.motion-js .reveal { transform: translateY(14px); transition-duration: .42s;
 .img-fade { opacity: 1; }
 .cast img { background: var(--surface-2); }
 .shared-fly { box-shadow: 0 10px 28px rgba(10,8,4,.28); }
+
+/* ---------- 0.7.2 播放菜单内部布局重做 ----------
+   PlayerView 的 scoped 样式进不了 Anime4kPicker 子组件内部，
+   此前 .a4k-btn 居中规则从未生效；.menu-strip button 的
+   max-width:340px 又把 span-2「关闭」截短（右缘空 61px）。
+   菜单内部规则统一放全局，按内容盒约束。 */
+.menu-strip.popover button { max-width: 100%; min-width: 0; }
+.menu-strip.popover .a4k-picker { width: 100%; min-width: 0; }
+.menu-strip.popover .a4k-row { grid-template-columns: 118px repeat(2, minmax(0, 1fr)); }
+.menu-strip.popover .a4k-group { min-width: 0; }
+.menu-strip.popover .a4k-group b {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.menu-strip.popover .a4k-group small { max-width: 100%; overflow-wrap: break-word; }
+.menu-strip.popover .a4k-btn {
+  text-align: center; max-width: none; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.menu-strip.popover .a4k-switch { max-width: none; min-width: 0; }
+.menu-strip.popover .a4k-switch-label { min-width: 0; overflow: hidden; }
+.menu-strip.popover .a4k-switch-label small {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.menu-strip.popover .a4k-notes { overflow-wrap: break-word; }
+.menu-strip.popover .ms-chips button {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .menu-strip.popover .a4k-row { grid-template-columns: 96px repeat(2, minmax(0, 1fr)); }
+  .menu-strip.popover .a4k-switches { grid-template-columns: minmax(0, 1fr); }
+  .menu-strip.popover .ms-group { grid-template-columns: 48px minmax(0, 1fr); }
+}

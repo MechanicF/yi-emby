@@ -102,7 +102,14 @@ const engineBadgeText = computed(() => {
   const d = textureDiag.value
   if (!d) return '纹理引擎 · 诊断中…'
   if (diagStale.value) return '纹理引擎 · 诊断中断'
-  return `纹理引擎 · ${d.hwdecCurrent || '软解'} · ${d.vfFps || '-'}fps · 丢帧${d.frameDrop || 0}`
+  // 起播/缓冲期 diag 已到但属性还没落地（真机 main.log：前 30s
+  // frames=0、fps 空、hwdec 只有请求值 auto-safe）：如实显示状态，
+  // 不许拼出「auto-safe · -fps」这种占位样徽标（0.7.2）。
+  if (!d.vfFps || !(d.frames > 0)) return starting.value || buffering.value ? '纹理引擎 · 缓冲中…' : '纹理引擎 · 诊断中…'
+  const hw = d.hwdecActual && d.hwdecActual !== 'no' ? d.hwdecActual
+    : d.hwdecActual === 'no' ? '软解' : ''
+  const fps = Math.round(parseFloat(d.vfFps)) || d.vfFps
+  return `纹理引擎${hw ? ' · ' + hw : ''} · ${fps}fps · 丢帧${d.frameDrop || 0}`
 })
 // 暂停图标即时反馈：意图先行显示，快照确认后 pendingPause 清空回事实源。
 // 此前图标只等快照，快照迟到时点暂停看似无反应（beta.3 真机）。
@@ -1486,8 +1493,9 @@ onBeforeUnmount(() => {
       <span class="p-spacer" data-tauri-drag-region />
       <span v-if="api.isMock" class="p-capsule static">演示播放</span>
       <span v-else class="p-capsule static engine-badge" :title="textureDiagTitle">{{ engineBadgeText }}</span>
-      <!-- 速率徽标常驻（beta.6）：缓冲时不再隐藏防时有时无，无数据占位 -- -->
-      <span v-if="!error" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel || '↓ -- · 缓冲 --s' }}</span>
+      <!-- 速率徽标：有真实数据才显示数值；起播测速期明示状态，
+           不再用「↓ -- · 缓冲 --s」占位装有数据（0.7.2 真机反馈） -->
+      <span v-if="!error && (rateLabel || starting || buffering)" class="p-capsule static rate-badge" title="实时下载速率 / 缓冲时长">{{ rateLabel || '↓ 测速中…' }}</span>
       <WindowControls class="on-dark" />
     </header>
 
@@ -1689,8 +1697,11 @@ onBeforeUnmount(() => {
       >
         <div class="ms-head">
           <span class="ms-title">{{ { anime4k: 'ANIME4K 超分', danmu: '弹幕', speed: '播放速度', audio: '音轨', subtitle: '字幕' }[openMenu] }}<template v-if="openMenu === 'danmu'"> · {{ danmuStatus === 'loading' ? '匹配中…' : danmuStatus === 'ok' ? `已匹配 ${danmuCount} 条` : danmuStatus === 'none' ? '未匹配' : danmuStatus }}</template></span>
-          <button class="ms-close" aria-label="关闭菜单" @click="openMenu = null; pokeUi()">✕</button>
+          <button class="ms-close" aria-label="关闭菜单" @click="openMenu = null; pokeUi()">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
         </div>
+        <div class="ms-body">
         <template v-if="openMenu === 'anime4k'">
           <Anime4kPicker
             :model-value="anime4kState" :restore="a4kRestore" :enhance="a4kEnhance"
@@ -1772,6 +1783,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
+        </div>
       </div>
     </footer>
   </div>
@@ -1847,24 +1859,43 @@ onBeforeUnmount(() => {
 .trick-preview { width: 136px; bottom: 4px; }
 .trick-time { padding: 3px 0 4px; font-size: 11px; }
 
-/* 菜单条：底栏内覆盖（原在布局流里展开挤视频），内部滚动 */
+/* 菜单条（0.7.2 重做）：标题行固定 + 内容区独立滚动。
+   根因：此前继承 .menu-strip 的 flex-wrap:wrap，菜单高度一受
+   max-height 限制就把标题/内容折成左右两列，内容整列溢出
+   右缘被截断（960 宽实测 22 个元素溢出、picker 超 148px）。 */
 .menu-strip.popover {
   position: absolute; /* left/width 由 menuStyle 按触发按钮锚定（0.7.1） */
   bottom: calc(100% + 8px); /* 向上展开覆盖视频区下沿 */
-  margin-top: 0; max-height: 72vh; overflow-y: auto; padding: 16px;
-  display: flex; flex-direction: column; align-items: stretch; gap: 12px;
+  margin-top: 0; max-height: min(72vh, calc(100vh - 120px));
+  overflow: hidden; padding: 0;
+  display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch;
+  box-sizing: border-box;
   z-index: 20;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
 }
 .menu-strip.popover .ms-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  padding-bottom: 8px; border-bottom: 1px solid rgba(255,255,255,.09);
+  flex: 0 0 auto;
+  display: grid; grid-template-columns: minmax(0, 1fr) 28px; align-items: center; gap: 16px;
+  padding: 12px 16px 8px; border-bottom: 1px solid rgba(255,255,255,.09);
 }
-.menu-strip.popover .ms-title { margin-right: 0; }
+.menu-strip.popover .ms-title {
+  margin-right: 0; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .menu-strip.popover .ms-close {
-  min-height: 28px; width: 28px; padding: 0; flex: 0 0 auto;
+  min-height: 28px; height: 28px; width: 28px; padding: 0; flex: 0 0 auto;
   display: inline-flex; align-items: center; justify-content: center; text-align: center;
+  line-height: 0;
 }
+.menu-strip.popover .ms-close svg { display: block; }
+.menu-strip.popover .ms-body {
+  flex: 1 1 auto; min-height: 0; min-width: 0;
+  overflow-y: auto; overflow-x: hidden;
+  padding: 12px 16px 16px;
+  display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 12px;
+  scrollbar-width: thin; scrollbar-gutter: stable;
+}
+.menu-strip.popover .ms-body > * { flex: 0 0 auto; min-width: 0; max-width: 100%; }
 .menu-strip.popover .ms-sub {
   font-size: 11px; letter-spacing: 1px; color: var(--faint); font-weight: 600; white-space: nowrap;
 }

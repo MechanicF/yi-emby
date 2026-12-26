@@ -469,6 +469,10 @@ class TexturePlayer {
       importErr: this.diag.importErr,
       sendErr: this.diag.sendErr,
       hwdecCurrent: hwdecShow,
+      // 真实 hwdec 与请求值分开（0.7.2）：徽标只显示真实值，
+      // 请求值 auto-safe 不许冒充已生效的硬解方式。
+      hwdecActual: hwdecCur || '',
+      hwdecRequested: this.plan?.hwdec || '',
       videoCodec: p('video-codec'),
       vfFps: fps == null ? '' : String(Math.round(fps * 10) / 10),
       displayFps: p('estimated-display-fps') || p('display-fps'),

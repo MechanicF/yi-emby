@@ -1,6 +1,6 @@
 {
   "name": "yi-emby-electron",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "description": "壹Emby Electron（纹理引擎 + 兼容引擎回退）",
   "main": "src/main.js",

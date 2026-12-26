@@ -28,20 +28,23 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
   body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;background:transparent;overflow:hidden;padding:${PAD}px}
   .panel{background:rgba(22,22,25,.94);border:1px solid rgba(255,255,255,.16);
     border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.45),0 2px 8px rgba(0,0,0,.35);padding:14px;
-    max-height:calc(100vh - ${PAD * 2}px);overflow-y:auto;scrollbar-width:none;
+    max-height:calc(100vh - ${PAD * 2}px);overflow:hidden;
+    display:flex;flex-direction:column;flex-wrap:nowrap;
     animation:pop .16s cubic-bezier(.22,.9,.26,1);transform-origin:bottom right}
-  .panel::-webkit-scrollbar{display:none;width:0;height:0}
   @keyframes pop{from{opacity:0;transform:translateY(6px) scale(.98)}}
-  .title{font-size:11px;letter-spacing:2px;color:rgba(255,255,255,.45);font-weight:600;margin:2px 2px 10px}
+  .title{flex:0 0 auto;font-size:11px;letter-spacing:2px;color:rgba(255,255,255,.45);font-weight:600;margin:2px 2px 10px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .grid{flex:1 1 auto;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:none}
+  .grid::-webkit-scrollbar{display:none;width:0;height:0}
   .hd{font-size:11px;letter-spacing:1.6px;color:rgba(255,255,255,.45);font-weight:600;margin:12px 2px 6px}
   .hd:first-of-type{margin-top:0}
   .hd span{letter-spacing:0;font-weight:400;color:rgba(255,255,255,.38);margin-left:8px}
   .note{flex-basis:100%;font-size:11.5px;line-height:1.65;color:rgba(255,255,255,.45);margin-top:10px}
-  .grid{display:flex;flex-wrap:wrap;gap:8px}
-  .grid.a4k{display:grid;grid-template-columns:104px 1fr 1fr;gap:6px;align-items:stretch}
-  .grid.a4k .hd{margin:0;align-self:center;line-height:1.35}
-  .grid.a4k .hd span{display:block;margin:1px 0 0;font-size:10.5px}
-  .grid.a4k button{text-align:center;min-height:34px;padding:6px 10px}
+  .grid{display:flex;flex-wrap:wrap;gap:8px;align-content:flex-start}
+  .grid.a4k{display:grid;grid-template-columns:104px minmax(0,1fr) minmax(0,1fr);gap:6px;align-items:stretch;align-content:start}
+  .grid.a4k .hd{margin:0;align-self:center;line-height:1.35;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .grid.a4k .hd span{display:block;margin:1px 0 0;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .grid.a4k button{text-align:center;min-height:34px;padding:6px 10px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .grid.a4k .span2{grid-column:span 2}
   .grid.a4k .note{grid-column:1/-1;margin-top:4px}
   .grid.list{display:grid;grid-template-columns:1fr;gap:6px}
