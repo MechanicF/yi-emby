@@ -78,20 +78,26 @@ files = []
 # 顺带补上，全量回退通道才有配置可用。
 for name, src in [("app.asar", f"{dist}/win-unpacked/resources/app.asar"),
                   ("yiemby-sidecar.exe", f"{dist}/win-unpacked/resources/yiemby-sidecar.exe"),
+                  ("libmpv-2.dll", f"{dist}/win-unpacked/resources/libmpv-2.dll"),
                   ("app-update.yml", f"{dist}/win-unpacked/resources/app-update.yml")]:
     d = open(src, "rb").read()
     open(f"{dist}/{name}", "wb").write(d)
     files.append({"path": name,
                   "url": f"https://github.com/MechanicF/yi-emby/releases/download/v{ver}/{name}",
                   "sha256": hashlib.sha256(d).hexdigest(), "size": len(d)})
-canon = json.dumps({"version": ver, "files": files}, separators=(",", ":"))
-# 与 hot-update.js canonical 一致：JSON.stringify({version, files}) 无空格
+# 0.7.0 升级了 Electron 运行时与播放内核：清单带 requiresFull 标记，
+# 0.6.x 旧版 canonical 不含标记字段必然验签失败、自然回退完整安装包
+# 并常驻中文原因，绝不假增量装坏旧运行时；0.7.0 起新版识别标记。
+# minDeltaFrom=0.7.0 表示 0.7.0 之后版本可正常增量。
+extra = {"requiresFull": True, "minDeltaFrom": "0.7.0", "electron": "45"}
+canon = json.dumps({"version": ver, "files": files, **extra}, separators=(",", ":"))
+# 与 hot-update.js canonical 一致：字段顺序 version/files/requiresFull/minDeltaFrom/electron
 open("/tmp/yi-manifest-canon.json", "w").write(canon)
 sig = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey",
                       os.path.expanduser("~/.config/yi-emby/update-signing.pem"),
                       "-rawin", "-in", "/tmp/yi-manifest-canon.json"],
                      capture_output=True, check=True).stdout
-json.dump({"version": ver, "files": files,
+json.dump({"version": ver, "files": files, **extra,
            "signature": base64.b64encode(sig).decode()},
           open(f"{dist}/manifest.json", "w"), indent=2)
 print("manifest", ver, [f["size"] for f in files])

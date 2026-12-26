@@ -23,7 +23,17 @@ function cmpVersion(a, b) {
 }
 
 function canonical(m) {
-  return JSON.stringify({ version: m.version, files: m.files })
+  // 0.7.0：requiresFull/minDeltaFrom/electron 纳入签名。旧版（0.6.x）
+  // canonical 只含 version+files，对带标记的清单验签必然失败，
+  // 于是自然回退完整安装包并常驻中文原因——绝不假增量只换
+  // app.asar/sidecar，把旧 Electron 运行时装坏。无标记的旧清单
+  // 字段为 undefined，JSON 自动省略，与旧口径完全一致。
+  return JSON.stringify({
+    version: m.version, files: m.files,
+    requiresFull: m.requiresFull, // DS P2: 保留 false, 否则与签名端 canonical 不一致
+    minDeltaFrom: m.minDeltaFrom || undefined,
+    electron: m.electron || undefined,
+  })
 }
 
 function verifyManifest(m) {
@@ -63,7 +73,20 @@ function sha256File(p) {
 // 不再误走全量通道（0.6.11 真机 app-update.yml ENOENT 的触发路径）。
 async function checkDeltaUpdateDetailed(app, fetchFn, signal, opts = {}) {
   const manifest = await fetchManifest(fetchFn, signal, opts)
-  return { manifest, hasUpdate: cmpVersion(manifest.version, app.getVersion()) > 0 }
+  const current = app.getVersion()
+  const hasUpdate = cmpVersion(manifest.version, current) > 0
+  // 需完整安装判定（0.7.0）：清单标记 requiresFull 且当前版本低于
+  // minDeltaFrom，或清单 Electron 大版本与当前运行时不一致时，
+  // 增量替换文件不够（运行时/原生模块也要换），禁止假增量。
+  let blockedReason = null
+  if (hasUpdate && manifest.requiresFull &&
+      cmpVersion(current, manifest.minDeltaFrom || manifest.version) < 0) {
+    blockedReason = '本次更新升级了播放内核，需下载完整安装包（增量替换不够）'
+  } else if (hasUpdate && manifest.electron &&
+      String(manifest.electron).split('.')[0] !== String(process.versions.electron || '').split('.')[0]) {
+    blockedReason = '本次更新升级了运行环境，需下载完整安装包（增量替换不够）'
+  }
+  return { manifest, hasUpdate, blockedReason }
 }
 
 async function checkDeltaUpdate(app, fetchFn) {

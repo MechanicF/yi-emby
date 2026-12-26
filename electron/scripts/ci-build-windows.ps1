@@ -1,6 +1,6 @@
-# 壹Emby 纹理测试版 Windows 出包（GitHub Actions windows runner）
-# 产物：electron/dist-electron/*.exe（NSIS + portable），更新通道禁用，
-# 不走生产 pack-win.sh（签名增量 manifest 与测试版无关）。
+# 壹Emby Windows 出包（GitHub Actions windows runner）
+# 产物：electron/dist-electron/*.exe（NSIS + portable）+ win-unpacked.zip
+# （NC 用 pack-win.sh 组正式版七资产：portable zip/latest.yml/签名 manifest）。
 $ErrorActionPreference = 'Stop'
 $Root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 Set-Location $Root
@@ -72,4 +72,6 @@ if (-not (Get-ChildItem 'dist-electron\win-unpacked\resources\libmpv-2.dll' -Err
 if (-not (Get-ChildItem 'dist-electron\win-unpacked\resources\mpv\mpv.exe' -ErrorAction SilentlyContinue)) {
   throw 'mpv.exe missing in win-unpacked/resources/mpv'
 }
+Compress-Archive -Path 'dist-electron\win-unpacked\*' -DestinationPath 'dist-electron\win-unpacked.zip' -Force
+Get-Item 'dist-electron\win-unpacked.zip' | Select-Object Name, Length
 Write-Host 'CI_BUILD_OK'

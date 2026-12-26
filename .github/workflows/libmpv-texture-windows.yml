@@ -1,9 +1,9 @@
 name: libmpv-texture-windows
-# 纹理测试版 Windows 出包。
+# Windows 出包（main 推送触发）。
 on:
   workflow_dispatch:
   push:
-    branches: [libmpv-texture]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -24,5 +24,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: YiEmby-${{ steps.ver.outputs.v }}-win-x64
-          path: electron/dist-electron/*.exe
+          path: |
+            electron/dist-electron/*.exe
+            electron/dist-electron/win-unpacked.zip
           retention-days: 14

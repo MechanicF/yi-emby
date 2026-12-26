@@ -628,7 +628,12 @@ function registerIpc() {
           })
         }
       }
-      if (delta) log.info(`[update] delta manifest ok version=${delta.manifest.version} current=${app.getVersion()} hasUpdate=${delta.hasUpdate}`)
+      if (delta) log.info(`[update] delta manifest ok version=${delta.manifest.version} current=${app.getVersion()} hasUpdate=${delta.hasUpdate}${delta.blockedReason ? ` blocked=${delta.blockedReason}` : ''}`)
+      if (delta?.blockedReason) {
+        // 0.7.0 防假增量：原因常驻 notice，跳过增量直接完整包，禁静默
+        setUpdateNotice(delta.blockedReason)
+        emitUpdate({ stage: delta.blockedReason, transferred: 0, total: 0, percent: 0 })
+      }
       if (!delta) {
         // DS P2：check_update 同样禁止静默回退，检查阶段就写明原因。
         setUpdateNotice(`增量清单拉取失败（${friendlyUpdateError(deltaCheckError, 'check')}），改用完整安装包`)
@@ -636,7 +641,7 @@ function registerIpc() {
         emitUpdate( { stage: updateNotice, transferred: 0, total: 0, percent: 0 })
       }
       if (cmd === 'check_update') {
-        if (delta?.hasUpdate) return { version: delta.manifest.version, notes: '增量更新', notice: updateNotice }
+        if (delta?.hasUpdate) return { version: delta.manifest.version, notes: delta.blockedReason ? '完整安装包' : '增量更新', notice: updateNotice }
         if (delta) return updateNotice ? { version: null, notice: updateNotice } : null // 清单可达且已是最新，不碰全量通道
         try {
           emitUpdate( { stage: '正在检查完整更新包', transferred: 0, total: 0, percent: 0 })
@@ -654,7 +659,7 @@ function registerIpc() {
       }
       if (delta && !delta.hasUpdate) throw new Error('已是最新版本')
       let deltaFailed = false
-      if (delta?.hasUpdate) {
+      if (delta?.hasUpdate && !delta.blockedReason) {
         try {
           emitUpdate( { stage: '正在下载增量更新', transferred: 0, total: 0, percent: 0 })
           log.info(`[update] delta install start version=${delta.manifest.version} files=${delta.manifest.files.length}`)

@@ -370,8 +370,8 @@ onMounted(() => { resetAccent(); load() })
         <h3>视频设置</h3>
         <p>硬件解码与输出选项，下次播放生效。</p>
         <div class="setting-row">
-          <div class="sr-info"><b>播放引擎</b><small>纹理引擎：画面进界面层，控件/弹幕可叠加（测试版默认）；兼容引擎：旧子窗口方式。纹理启动失败会自动回退兼容引擎并提示。下次播放生效</small></div>
-          <UiSelect v-model="form.playback_engine" :options="[{value:'texture',label:'纹理引擎（测试）'},{value:'wid',label:'兼容引擎'}]" aria-label="播放引擎" />
+          <div class="sr-info"><b>播放引擎</b><small>纹理引擎（默认）：画面进界面层，控件/弹幕可直接叠加；兼容引擎：旧子窗口方式。纹理启动失败会自动回退兼容引擎并提示。下次播放生效</small></div>
+          <UiSelect v-model="form.playback_engine" :options="[{value:'texture',label:'纹理引擎'},{value:'wid',label:'兼容引擎'}]" aria-label="播放引擎" />
         </div>
         <div class="setting-row">
           <div class="sr-info"><b>HDR 输出</b><small>纹理引擎以 HDR 管线输出（需显示器开启 HDR）；初始化失败自动降级 SDR 并提示</small></div>
