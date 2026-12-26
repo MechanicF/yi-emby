@@ -1,7 +1,7 @@
 # Third-party components
 
 - Anime4K shaders v4.0.1 by bloc97 — MIT License (https://github.com/bloc97/Anime4K), bundled in src-tauri/resources/shaders/.
-- mpv Windows build by shinchiro/mpv-winbuild-cmake — mpv is GPL/LGPL; bundled as a separate mpv.exe process in release packages, not linked into this app. Source: https://github.com/mpv-player/mpv
+- mpv v0.42.0-269-gafd386480 (shinchiro/mpv-winbuild-cmake release 20261210, built 2026-12-10; libplacebo v7.414.0, FFmpeg N-129782-ga08586ab6) — mpv is GPL/LGPL. Since 0.7.0 the texture engine loads libmpv-2.dll in-process via electron-libmpv; the compatibility engine runs the bundled mpv.exe as a separate process. Both come from the same pinned build (electron/scripts/ci-build-windows.ps1); update this line whenever the pin changes. Source: https://github.com/mpv-player/mpv
 - Electron — MIT License (https://www.electronjs.org). electron-updater / electron-log — MIT.
 - Vue 3 — MIT License (https://vuejs.org).
 - TanStack Virtual (@tanstack/vue-virtual) — MIT License (https://tanstack.com/virtual), media-library grid virtualization.
