@@ -93,7 +93,7 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
 <template>
   <div class="page">
     <div class="kicker">— 搜索全部服务器</div>
-    <h1 style="margin-bottom:20px">想看什么？</h1>
+    <h1 style="margin-bottom:24px">想看什么？</h1>
     <form class="search-box glass" @submit.prevent="submitNow">
       <span class="ico">⌕</span>
       <input ref="inputEl" v-model="query" type="text" placeholder="在所有已添加服务器中搜索…"
@@ -103,7 +103,7 @@ onMounted(() => { resetAccent(); if (query.value.trim()) submitNow(); else input
     <EmptyState v-if="!searched" title="在全部服务器中搜索"
       desc="输入片名，并行搜索所有已添加的服务器，结果按服务器分组，单集按剧集折叠并去重显示。" />
     <template v-else>
-      <p class="sub" style="margin-bottom:18px">找到 {{ totalCount }} 个结果{{ anyLoading ? '，其余服务器搜索中…' : '' }}</p>
+      <p class="sub" style="margin-bottom:16px">找到 {{ totalCount }} 个结果{{ anyLoading ? '，其余服务器搜索中…' : '' }}</p>
       <section v-for="g in displayGroups" :key="g.server.id" class="search-group">
         <div class="search-group-head">
           <h3>{{ serverDisplayName(g.server) }}</h3>

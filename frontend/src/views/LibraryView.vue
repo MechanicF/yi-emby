@@ -197,7 +197,7 @@ onBeforeUnmount(() => {
         />
       </div>
       <div ref="sentinel" style="height:8px" />
-      <div v-if="loadingMore" class="spinner" style="margin:36px auto" />
+      <div v-if="loadingMore" class="spinner" style="margin:32px auto" />
       <p v-else-if="items.length && items.length >= total" class="list-end">
         — 已显示全部 {{ total }} 部 —
       </p>

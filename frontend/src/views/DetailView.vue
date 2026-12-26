@@ -753,7 +753,7 @@ async function switchVersion(v) {
           <div v-if="episodesLoading" class="ep-row" aria-hidden="true">
             <div v-for="i in 5" :key="i" class="ep-card" :style="{ '--i': i - 1 }">
               <div class="thumb skel" />
-              <div class="skel-line" style="width:70%;margin:12px" />
+              <div class="skel-line" style="width:70%;margin:16px" />
             </div>
           </div>
           <EmptyState v-else-if="episodesError" title="集列表加载失败" :desc="episodesError">

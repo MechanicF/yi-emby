@@ -1478,7 +1478,7 @@ onBeforeUnmount(() => {
             <p class="load-meta">{{ starting ? '正在加载影片…' : '缓冲中…' }}<template v-if="rateLabel"> {{ rateLabel }}</template></p>
             <template v-if="loadStuck">
               <p class="load-meta">画面长时间未出现，可能是线路卡住或解码异常</p>
-              <div style="display:flex;gap:12px">
+              <div style="display:flex;gap:16px">
                 <button class="btn primary" @click="start(current, { startTicks: Math.round(position * 10_000_000) })">重试播放</button>
                 <button class="btn" @click="exit">返回</button>
               </div>
@@ -1489,7 +1489,7 @@ onBeforeUnmount(() => {
           <div class="box glass">
             <h2>播放失败</h2>
             <p>{{ error }}</p>
-            <div style="display:flex;gap:12px;justify-content:center">
+            <div style="display:flex;gap: 16px;justify-content:center">
               <button class="btn primary" @click="start(current, { startTicks: Math.round(position * 10_000_000) })">重试</button>
               <button class="btn" @click="exit">返回</button>
             </div>
@@ -1723,7 +1723,7 @@ onBeforeUnmount(() => {
    所以预览缩小后与菜单一起做底栏内部覆盖层，代价是展开时短暂
    遮住控件行——hover 预览/开菜单时本来就不点控件，可接受；
    换来的是零常驻高度预留（固定预留 118px 会永久吃掉视频高度）。 */
-.p-bottom { position: relative; flex: 0 0 auto; padding: 2px 22px 8px; }
+.p-bottom { position: relative; flex: 0 0 auto; padding: 2px 24px 8px; }
 /* 进度条贴近控件行：此前 seek36+controls52+padding 约 112px，时间/
    进度条离按钮太远（beta.4 真机）。收紧 seek28 + controls46。 */
 .seek-row { height: 28px; min-height: 28px; }
@@ -1737,7 +1737,7 @@ onBeforeUnmount(() => {
 .p-controls::-webkit-scrollbar { display: none; }
 .p-controls .p-chip { min-width: 0; flex-shrink: 1; }
 .p-controls .p-now { min-width: 0; flex-shrink: 1; }
-.p-controls .skip-intro { min-height: 36px; padding: 7px 16px; white-space: nowrap; flex: 0 0 auto; }
+.p-controls .skip-intro { min-height: 36px; padding: 8px 16px; white-space: nowrap; flex: 0 0 auto; }
 .vol-wrap { flex: 0 1 auto; min-width: 0; }
 .vol-wrap input[type="range"] { width: 64px; min-width: 36px; }
 
@@ -1755,17 +1755,17 @@ onBeforeUnmount(() => {
   position: absolute; right: 22px; left: auto;
   width: min(560px, calc(100% - 44px));
   bottom: calc(100% + 10px); /* 向上展开覆盖视频区下沿 */
-  margin-top: 0; max-height: 72vh; overflow-y: auto; padding: 12px 14px;
+  margin-top: 0; max-height: 72vh; overflow-y: auto; padding: 16px 16px;
   align-content: flex-start; z-index: 20;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
 }
 .trick-preview.time-only { width: auto; min-width: 64px; }
-.trick-preview.time-only .trick-time { padding: 5px 12px 6px; font-size: 12.5px; }
+.trick-preview.time-only .trick-time { padding: 4px 16px 8px; font-size: 12.5px; }
 .loading-pill { display: inline-flex; align-items: center; gap: 8px; }
 .spinner.small {
   width: 14px; height: 14px; border-width: 2px; margin: 0; flex: 0 0 auto;
 }
-.menu-strip button { min-height: 34px; padding: 5px 12px; }
+.menu-strip button { min-height: 34px; padding: 4px 16px; }
 
 .rate-badge { font-variant-numeric: tabular-nums; white-space: nowrap; }
 

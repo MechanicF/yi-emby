@@ -55,6 +55,6 @@
 }
 
 /* cmdk 分组标题（任意变体选择器在无 preflight 下不稳定，直接写） */
-[cmdk-group-heading] { padding: 6px 10px; font-size: 12px; color: var(--muted); }
+[cmdk-group-heading] { padding: 8px 8px; font-size: 12px; color: var(--muted); }
 [cmdk-input] { border: none !important; box-shadow: none !important; background: transparent !important; }
 [cmdk-input]:focus-visible { outline: none !important; }

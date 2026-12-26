@@ -261,7 +261,7 @@ async function clearCacheKind(kind, label) {
 const subPreviewStyle = () => {
   const st = form.value.sub_style
   const base = { fontFamily: form.value.sub_font || 'sans-serif', color: form.value.sub_color }
-  if (st === 'box') return { ...base, background: 'rgba(0,0,0,.6)', padding: '2px 10px', borderRadius: '4px' }
+  if (st === 'box') return { ...base, background: 'rgba(0,0,0,.6)', padding: '2px 8px', borderRadius: '4px' }
   if (st === 'outline') return { ...base, textShadow: '1px 0 2px #000,-1px 0 2px #000,0 1px 2px #000,0 -1px 2px #000' }
   return base
 }
@@ -284,7 +284,7 @@ onMounted(() => { resetAccent(); load() })
   <div class="page settings-page">
     <div class="kicker">— 设置</div>
     <h1>设置</h1>
-    <p class="sub" style="margin-bottom:30px">播放与记录偏好，保存后立即生效。</p>
+    <p class="sub" style="margin-bottom:32px">播放与记录偏好，保存后立即生效。</p>
     <div v-if="loading" class="spinner" />
     <div v-else class="settings-layout">
       <nav class="settings-nav" aria-label="设置分类">
@@ -524,7 +524,7 @@ onMounted(() => { resetAccent(); load() })
         </div>
         <h3>软件更新</h3>
         <p>通过 GitHub Releases 检查新版，签名校验后下载安装并自动重启。</p>
-        <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap: 16px;flex-wrap:wrap">
           <UiButton variant="secondary" :disabled="updateBusy" @click="checkUpdate">
             {{ updateBusy ? '处理中…' : (updateFailed ? '重试更新' : '检查更新') }}
           </UiButton>
@@ -532,11 +532,11 @@ onMounted(() => { resetAccent(); load() })
           <UiButton v-if="updateFailed && !updateBusy" variant="secondary" @click="openManualDownload">手动下载最新版</UiButton>
           <span v-if="updateMsg" style="color:var(--muted);font-size:13px">{{ updateMsg }}</span>
         </div>
-        <div v-if="updateProgress && (updateBusy || updateFailed || updateProgress.total)" style="margin-top:12px;max-width:520px">
+        <div v-if="updateProgress && (updateBusy || updateFailed || updateProgress.total)" style="margin-top: 16px;max-width:520px">
           <div style="height:8px;border-radius:99px;background:var(--surface-2);overflow:hidden">
             <div :style="{ width: Math.min(100, updateProgress.percent || 0) + '%', height: '100%', background: 'var(--accent, #2456e6)', transition: 'width .25s' }" />
           </div>
-          <div style="color:var(--muted);font-size:12.5px;margin-top:6px">
+          <div style="color:var(--muted);font-size:12.5px;margin-top:8px">
             {{ updateProgress.stage }}
             <template v-if="updateProgress.total"> · {{ fmtMB(updateProgress.transferred) }} / {{ fmtMB(updateProgress.total) }} · {{ (updateProgress.percent || 0).toFixed(1) }}%<template v-if="updateProgress.bytesPerSecond"> · {{ fmtMB(updateProgress.bytesPerSecond) }}/s</template></template>
           </div>

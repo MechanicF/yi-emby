@@ -61,7 +61,7 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
   z-index: 1200;
   width: min(380px, calc(100vw - 32px));
   box-sizing: border-box;
-  padding: 16px 18px 14px;
+  padding: 16px 16px 16px;
   border: 1px solid var(--border, #d8dee8);
   border-radius: 16px;
   background: var(--surface, #fff);
@@ -71,17 +71,17 @@ const title = computed(() => version.value ? `正在更新到 ${version.value}` 
 .update-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
 .update-head b { font-size: 15px; }
 .update-percent { color: var(--accent, #2456e6); font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.update-stage { margin-top: 5px; color: var(--muted, #64748b); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
-.update-notice { margin-top: 8px; padding: 7px 10px; border-left: 3px solid var(--accent, #2456e6); border-radius: 0 8px 8px 0; background: var(--surface-2, #eef2f8); color: var(--text, #111827); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
-.update-track { height: 8px; margin-top: 12px; overflow: hidden; border-radius: 99px; background: var(--surface-2, #e5eaf2); }
+.update-stage { margin-top: 4px; color: var(--muted, #64748b); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.update-notice { margin-top: 8px; padding: 8px 8px; border-left: 3px solid var(--accent, #2456e6); border-radius: 0 8px 8px 0; background: var(--surface-2, #eef2f8); color: var(--text, #111827); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.update-track { height: 8px; margin-top: 16px; overflow: hidden; border-radius: 99px; background: var(--surface-2, #e5eaf2); }
 .update-fill { height: 100%; border-radius: inherit; background: var(--accent, #2456e6); transition: width .25s ease; }
 .update-fill.indeterminate { width: 38%; animation: update-slide 1.15s ease-in-out infinite; }
-.update-meta { margin-top: 7px; color: var(--muted, #64748b); font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.update-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.update-meta { margin-top: 8px; color: var(--muted, #64748b); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.update-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .update-actions button {
   border: 1px solid var(--border, #d8dee8);
   border-radius: 9px;
-  padding: 6px 11px;
+  padding: 8px 8px;
   background: var(--surface, #fff);
   color: var(--text, #111827);
   cursor: pointer;

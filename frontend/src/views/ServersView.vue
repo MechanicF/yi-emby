@@ -127,14 +127,14 @@ onMounted(async () => {
         <h1>欢迎使用 壹Emby</h1>
         <p>纯粹的 Emby 桌面播放器：高清直播放、Anime4K 画质增强、DuckLog 观看记录。添加你自己的 Emby 服务器即可开始，账号密码只用于登录验证，不会保存密码。</p>
       </div>
-      <div class="card glass" style="max-width:520px;margin:0 auto">
+      <div class="card glass" style="max-width:520px;margin: 0 auto">
         <h3 style="margin-bottom:16px">添加服务器</h3>
         <form @submit.prevent="add">
           <div class="field"><label>名称（可选，不填自动用服务器名）</label><input v-model="form.name" placeholder="例如：家里 NAS" /></div>
           <div class="field"><label>服务器地址</label><input v-model="form.address" placeholder="http://192.168.1.10:8096" /></div>
           <div class="field"><label>用户名</label><input v-model="form.username" autocomplete="username" /></div>
           <div class="field"><label>密码</label><input v-model="form.password" type="password" autocomplete="current-password" /></div>
-          <button class="btn primary" style="width:100%;justify-content:center;padding:11px" :disabled="adding">
+          <button class="btn primary" style="width:100%;justify-content:center;padding:8px" :disabled="adding">
             {{ adding ? '正在验证登录…' : '添加并连接' }}
           </button>
         </form>
@@ -175,7 +175,7 @@ onMounted(async () => {
               @click="remove(srv)" @blur="confirmRemoveId = null"
             >{{ confirmRemoveId === srv.id ? '确认删除？' : '删除' }}</button>
           </div>
-          <p v-if="api.isMock" style="color:var(--faint);font-size:13px;margin-top:14px">
+          <p v-if="api.isMock" style="color:var(--faint);font-size:13px;margin-top: 16px">
             演示模式：以上为 mock 服务器，添加/切换/删除均可在浏览器里试。
           </p>
         </div>
@@ -195,7 +195,7 @@ onMounted(async () => {
               <input v-model="form.password" type="password" autocomplete="current-password" />
               <span class="hint">仅用于登录验证，密码不落盘保存</span>
             </div>
-            <button class="btn primary" style="width:100%;justify-content:center;padding:11px" :disabled="adding">
+            <button class="btn primary" style="width:100%;justify-content:center;padding:8px" :disabled="adding">
               {{ adding ? '正在验证登录…' : '添加服务器' }}
             </button>
           </form>

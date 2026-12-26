@@ -85,17 +85,17 @@ function open(v) {
 </template>
 
 <style scoped>
-.cat-head { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 22px; }
+.cat-head { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
 .cat-title { font-family: var(--serif); font-size: 34px; font-weight: 600; }
 .cat-sub { color: var(--muted); font-size: 13px; }
 .cat-spacer { flex: 1; }
 .cat-search, .cat-sort {
-  min-height: 38px; padding: 0 14px; border-radius: 999px;
+  min-height: 38px; padding: 0 16px; border-radius: 999px;
   background: var(--surface); border: 1px solid var(--border-strong);
   font-size: 13.5px; color: var(--text);
 }
 .cat-grid {
-  display: grid; gap: 18px;
+  display: grid; gap: 16px;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
 }
 .cat-card {
@@ -126,7 +126,7 @@ function open(v) {
 }
 .cat-meta {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 12px 18px; color: var(--muted); font-size: 13px;
+  padding: 16px 16px; color: var(--muted); font-size: 13px;
 }
 .cat-enter { color: var(--accent); font-weight: 600; }
 .skeleton-card { aspect-ratio: 16 / 11; background: var(--surface-2); }

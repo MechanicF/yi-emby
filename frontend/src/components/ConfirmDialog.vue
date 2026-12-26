@@ -37,7 +37,7 @@ const { visible, title, message, confirmText, cancelText, danger } = storeToRefs
 .confirm-card {
   width: min(400px, calc(100vw - 48px));
   box-sizing: border-box;
-  padding: 20px 22px 16px;
+  padding: 24px 24px 16px;
   border: 1px solid var(--border, #d8dee8);
   border-radius: 16px;
   background: var(--surface, #fff);
@@ -56,7 +56,7 @@ const { visible, title, message, confirmText, cancelText, danger } = storeToRefs
 .confirm-btn {
   border: 1px solid var(--border, #d8dee8);
   border-radius: 9px;
-  padding: 7px 14px;
+  padding: 8px 16px;
   background: var(--surface, #fff);
   color: var(--text, #111827);
   cursor: pointer;
